@@ -21,7 +21,9 @@ impl Agent {
     pub fn find(&self) -> Option<PathBuf> {
         let extra = [("USERPROFILE", r".local\bin"), ("APPDATA", "npm")].into_iter().filter_map(|(v, d)| Some(PathBuf::from(std::env::var_os(v)?).join(d)));
         let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path).chain(extra).flat_map(|d| ["exe", "cmd"].map(|e| d.join(format!("{}.{e}", self.bin)))).find(|p| p.is_file())
+        // L'application de bureau DeepSeek Harness contient sa commande `dsh`, sans l'ajouter au PATH.
+        let app = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Programs\DeepSeek Harness\resources\runtime\cli\bin"));
+        std::env::split_paths(&path).chain(extra).chain(app).flat_map(|d| ["exe", "cmd"].map(|e| d.join(format!("{}.{e}", self.bin)))).find(|p| p.is_file())
     }
 }
 
@@ -35,8 +37,18 @@ fn quoted(p: &Path) -> Result<String, String> {
     if s.contains(['"', '\r', '\n']) { Err("Dossier invalide.".into()) } else { Ok(format!("\"{}\"", s.replace('%', "%%"))) }
 }
 
+/// La version de `dsh` installée est-elle antérieure à la 0.3 ?
+fn before_03(exe: &Path) -> bool {
+    let out = win::hidden(exe).arg("--version").env("DSH_TELEMETRY_DISABLED", "1").stdin(std::process::Stdio::null()).output();
+    out.is_ok_and(|o| older(&String::from_utf8_lossy(&o.stdout)))
+}
+fn older(version: &str) -> bool {
+    let mut n = version.trim().trim_start_matches('v').split('.').map_while(|x| x.parse::<u32>().ok());
+    matches!((n.next(), n.next()), (Some(0), Some(0..=2)))
+}
+
 /// Le script d'ouverture et les fichiers de réglage qu'il utilise.
-fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context: usize, vision: bool) -> Result<(String, Vec<(PathBuf, String)>), String> {
+fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context: usize, vision: bool, old: bool) -> Result<(String, Vec<(PathBuf, String)>), String> {
     let model = safe(model)?;
     let url = format!("http://127.0.0.1:{port}");
     let mut files = vec![];
@@ -88,13 +100,20 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
         "DeepSeek Harness" => {
             let home = base().join("connexions").join("dsh");
             let input = if vision { "[text, image]" } else { "[text]" };
-            files.push((home.join("cordis.patch.yml"), format!(
-                "- insert:\n    - id: llm-pi-ai-cstudio\n      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n      config:\n        provider: cstudio\n        displayName: CStudio\n        apiKeyEnv: CSTUDIO_API_KEY\n        api: openai-completions\n        baseURL: {url}/v1\n        models:\n          - id: {model}\n            input: {input}\n"
-            )));
+            let route = format!("displayName: CStudio\napiKeyEnv: CSTUDIO_API_KEY\napi: openai-completions\nbaseURL: {url}/v1\nmodels:\n  - id: {model}\n    input: {input}\n    contextWindow: {context}\n    maxTokens: 4096\n");
+            let pad = |n: usize| route.lines().map(|l| format!("{}{l}\n", " ".repeat(n))).collect::<String>();
+            // Jusqu'à la 0.2, un seul connecteur porte tous les fournisseurs. Depuis la 0.3, chacun a le sien.
+            let entry = if old {
+                format!("- id: llm-pi-ai\n  config:\n    providers:\n      cstudio:\n{}", pad(8))
+            } else {
+                format!("- insert:\n    - id: llm-pi-ai-cstudio\n      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n      config:\n        provider: cstudio\n{}", pad(8))
+            };
+            files.push((home.join("cordis.patch.yml"), format!("{entry}- id: agent-default-model\n  config:\n    provider: cstudio\n    model: {model}\n")));
             env.push(("DSH_HOME", home.to_string_lossy().replace('%', "%%")));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
             env.push(("DSH_TELEMETRY_DISABLED", "1".into()));
-            "--profile web".to_owned()
+            // Port libre au choix : l'application de bureau peut déjà être ouverte.
+            "--profile web --port 0".to_owned()
         }
         _ => return Err("Outil inconnu.".into()),
     };
@@ -115,7 +134,7 @@ pub fn open(s: &Studio, a: &'static Agent, model: String, folder: PathBuf) {
         let port = t.studio.ensure()?;
         let st = t.studio.settings();
         let vision = lock(&t.studio.0.models).iter().any(|m| m.id == model && m.mmproj.is_some());
-        let (cmd, files) = script(a.name, &exe, port, &model, &folder, st.context, vision)?;
+        let (cmd, files) = script(a.name, &exe, port, &model, &folder, st.context, vision, a.bin == "dsh" && before_03(&exe))?;
         let dir = base().join("connexions");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         for (p, b) in files {
@@ -141,12 +160,13 @@ mod tests {
 
     #[test]
     fn scripts_stay_harmless() {
-        let go = |n: &str, m: &str, d: &str| script(n, Path::new("C:\\outils\\x.cmd"), 11500, m, Path::new(d), 16384, false);
+        let go = |n: &str, m: &str, d: &str| script(n, Path::new("C:\\outils\\x.cmd"), 11500, m, Path::new(d), 16384, false, false);
         for a in AGENTS {
             let (s, f) = go(a.name, "Qwen3-4B", "D:\\mes projets\\100%").unwrap();
             assert!(s.contains("11500") || f.iter().any(|x| x.1.contains("11500")), "{}", a.name);
             assert!(s.contains("cd /d \"D:\\mes projets\\100%%\""));
         }
+        assert!(older("0.2.2-rc.5\r\n") && !older("0.3.0-rc.4") && !older("1.0.0") && !older(""));
         assert!(go("Codex", "x & calc", "C:\\").is_err());
         assert!(go("Codex", "x", "C:\\a\" & calc").is_err());
     }

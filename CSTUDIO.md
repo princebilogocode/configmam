@@ -44,7 +44,7 @@ Qwen3-Coder-30B-A3B Q4_K_M (18,6 Go) sur la machine de référence, qui a 16 Go 
 
 - En mode Fidèle, llama.cpp est plus rapide. Le gain vient du budget d'erreur.
 - Comparé mot à mot au modèle complet, Équilibré choisit le même mot 96 fois sur 100. Rapide laisse parfois une faute d'orthographe.
-- La vitesse dépend de la RAM libre : avec 1 Go libre au lieu de 4, elle tombe vers 2 tokens/s (mesure faite en réglage Rapide).
+- La vitesse dépend de la RAM libre. Ces chiffres valent avec 4 Go libres ou plus. Avec beaucoup de logiciels ouverts et moins de 1 Go libre, le même modèle est tombé à 0,9 token/s en Équilibré.
 - Strata n'a pas été mesuré : cette carte est sous son minimum.
 
 Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
