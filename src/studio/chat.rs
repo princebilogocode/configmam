@@ -125,14 +125,26 @@ pub fn messages(t: &Talk, room: usize) -> (Vec<Value>, f32) {
     (out, part)
 }
 
-/// Envoie la discussion et remplit `live` au fil de la réponse.
-pub fn ask(s: &Studio, t: &Talk, model: String, live: Arc<Mutex<Live>>, stop: Arc<AtomicBool>) {
+/// Arrête tout de suite, même pendant la lecture de la question, quand aucun mot n'arrive encore.
+pub fn halt(s: &Studio, stop: &AtomicBool) {
+    stop.store(true, Relaxed);
+    let s = s.clone();
+    std::thread::spawn(move || {
+        if let Some(port) = s.port() {
+            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({})), Duration::from_secs(5));
+        }
+    });
+}
+
+/// Envoie la discussion et remplit `live` au fil de la réponse. Sans carte rapide, on joint moins de texte :
+/// à 30 morceaux de mots par seconde, 24 000 caractères demandent quatre minutes de lecture.
+pub fn ask(s: &Studio, t: &Talk, model: String, fast: bool, live: Arc<Mutex<Live>>, stop: Arc<AtomicBool>) {
     let room = s.settings().context * 2; // la moitié du contexte, à quatre caractères par morceau de mot
-    let (msgs, part) = messages(t, room.min(24_000));
+    let (msgs, part) = messages(t, room.min(if fast { 24_000 } else { 8_000 }));
     *lock(&live) = Live { busy: true, note: "Démarrage".into(), since: Some(Instant::now()), msg: Msg { model: model.clone(), part, ..Default::default() } };
     let s = s.clone();
     std::thread::spawn(move || {
-        let r = stream(&s, &json!({"model": model, "messages": msgs, "stream": true, "max_tokens": 4096}), &live, &stop);
+        let r = stream(&s, &json!({"model": model, "messages": msgs, "stream": true, "return_progress": true, "max_tokens": 4096, "chat_template_kwargs": {"enable_thinking": s.settings().think}}), &live, &stop);
         let mut l = lock(&live);
         l.busy = false;
         if let Err(e) = r {
@@ -172,6 +184,10 @@ fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Re
         let Ok(v) = serde_json::from_str::<Value>(d.trim()) else { continue };
         if let Some(m) = message(&v) {
             return Err(m);
+        }
+        if let (Some(a), Some(b @ 1..)) = (v["prompt_progress"]["processed"].as_u64(), v["prompt_progress"]["total"].as_u64()) {
+            lock(live).note = format!("Lecture de la question, {} %", a * 100 / b);
+            s.0.ctx.request_repaint();
         }
         let d = &v["choices"][0]["delta"];
         let (a, b) = (d["content"].as_str().unwrap_or(""), d["reasoning_content"].as_str().unwrap_or(""));

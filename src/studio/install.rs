@@ -83,6 +83,14 @@ pub fn best(f: &Fit, installed: [bool; 3], can: [bool; 3], b: &Budget) -> (usize
     (CSTUDIO, "rien d'autre à installer, et il prend le moteur de ta carte")
 }
 
+/// Où ce modèle se trouve déjà.
+pub fn already(i: &Item, s: &Studio, l: Option<&ai::Local>) -> [bool; 3] {
+    let full = |n: &str| if n.rsplit('/').next().unwrap_or(n).contains(':') { n.to_lowercase() } else { format!("{}:latest", n.to_lowercase()) };
+    let ollama = i.ollama.as_deref().map(full).is_some_and(|n| l.is_some_and(|l| l.models.iter().any(|m| full(&m.0) == n)));
+    let id = i.id();
+    [ollama, false, lock(&s.0.models).iter().any(|m| m.id == id)]
+}
+
 /// Présence des trois destinations sur ce PC.
 pub fn present(l: Option<&ai::Local>) -> [bool; 3] {
     let at = |n: &str| ai::TOOLS.iter().position(|t| t.name == n).and_then(|i| l?.installed.get(i).copied()).unwrap_or(false);
@@ -209,14 +217,19 @@ fn ollama_pull(t: &Ticket, id: &str) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(300));
         }
     }
-    let (code, r) = send(11434, "POST", "/api/pull", Some(&json!({"model": id})), Duration::from_secs(120))?;
+    let (code, r) = send(11434, "POST", "/api/pull", Some(&json!({"model": id})), Duration::from_secs(1800))?; // sa vérification finale est longue et muette
     let mut ok = false;
+    let mut checking = false;
     for l in r.lines() {
         let Ok(v) = serde_json::from_str::<Value>(&l.map_err(|e| format!("Ollama ne répond plus : {e}"))?) else { continue };
         if let Some(m) = message(&v) {
             return Err(format!("Ollama : {m}"));
         }
         ok |= v["status"] == "success";
+        if !checking && v["status"].as_str().is_some_and(|s| s.starts_with("verifying")) {
+            checking = true;
+            t.note("Vérification par Ollama, parfois plusieurs minutes");
+        }
         if !t.progress(v["completed"].as_u64().unwrap_or(0), v["total"].as_u64().unwrap_or(0)) {
             return Err(win::STOPPED.into()); // fermer la connexion met Ollama en pause
         }

@@ -50,10 +50,12 @@ pub struct Settings {
     pub model: String,
     pub image: String,
     pub voice: String,
+    /// Laisser le modèle réfléchir avant de répondre.
+    pub think: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { models: PathBuf::new(), disks: vec![], tolerance: 0.2, keep: 1.0, context: 16384, model: String::new(), image: String::new(), voice: String::new() }
+        Settings { models: PathBuf::new(), disks: vec![], tolerance: 0.2, keep: 1.0, context: 16384, model: String::new(), image: String::new(), voice: String::new(), think: false }
     }
 }
 

@@ -397,6 +397,10 @@ impl App {
             let mut code = self.desk.talk.code;
             segmented(ui, &mut code, &[(false, "Discussion"), (true, "Code")]);
             self.desk.talk.code = code;
+            let mut think = s.settings().think;
+            if ui.checkbox(&mut think, "Réfléchir").on_hover_text("Certains modèles réfléchissent avant de répondre : c'est plus juste, mais bien plus long.").changed() {
+                s.change(|s| s.think = think);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!busy, Button::new("Nouvelle")).clicked() {
                     self.desk.talk = Talk { code, ..Talk::new() };
@@ -521,7 +525,7 @@ impl App {
                     let ready = !model.is_empty() && !self.desk.input.trim().is_empty();
                     if busy {
                         if ui.button("Arrêter").clicked() {
-                            self.desk.stop.store(true, Ordering::Relaxed);
+                            chat::halt(&s, &self.desk.stop);
                         }
                     } else {
                         let b = Button::new(RichText::new("Envoyer").color(p.bg)).fill(if ready { p.brand } else { p.dim });
@@ -535,6 +539,7 @@ impl App {
     }
 
     fn send(&mut self, model: String) {
+        let fast = self.hw.get().is_some_and(|h| h.gpus.iter().any(|g| g.discrete && g.vram > 5 << 30));
         let d = &mut self.desk;
         d.errors.clear();
         let text = std::mem::take(&mut d.input).trim().to_owned();
@@ -544,7 +549,7 @@ impl App {
         d.talk.msgs.push(Msg { user: true, text, joined: std::mem::take(&mut d.joined), ..Default::default() });
         d.talk.save();
         d.stop = Arc::new(AtomicBool::new(false));
-        chat::ask(&d.studio, &d.talk, model, d.live.clone(), d.stop.clone());
+        chat::ask(&d.studio, &d.talk, model, fast, d.live.clone(), d.stop.clone());
     }
 
     fn bubble(&mut self, ui: &mut Ui, m: &Msg, i: usize, copied: &mut Option<String>) {
@@ -1022,13 +1027,16 @@ impl App {
             ui.add_enabled(false, Button::new(RichText::new("En cours").size(12.5)).min_size(vec2(BTN.min(ui.available_width()), 28.0)));
             return;
         }
-        let here = install::present(lock(&self.local).as_ref());
+        let (here, had) = {
+            let l = lock(&self.local);
+            (install::present(l.as_ref()), install::already(it, &s, l.as_ref()))
+        };
         let can = [it.ollama.is_some(), true, true];
         let (top, why) = install::best(f, here, can, b);
-        let r = ui.add(Button::new(RichText::new("Installer").size(12.5)).fill(p.track).min_size(vec2(BTN.min(ui.available_width()), 28.0)));
+        let r = ui.add(Button::new(if had.contains(&true) { RichText::new("Installé").size(12.5).color(p.ok) } else { RichText::new("Installer").size(12.5) }).fill(p.track).min_size(vec2(BTN.min(ui.available_width()), 28.0)));
         if r.clicked() {
             let mut d = [false; 3];
-            d[top] = true;
+            d[top] = !had[top];
             self.desk.dest = (key.clone(), d);
         }
         let frame = Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(14)).shadow(ui.visuals().popup_shadow);
@@ -1038,9 +1046,11 @@ impl App {
             ui.spacing_mut().item_spacing.y = 7.0;
             ui.label(RichText::new("Installer dans").font(semi(14.0)));
             for i in [CSTUDIO, install::OLLAMA, install::LMSTUDIO] {
-                let ok = here[i] && can[i];
+                let ok = here[i] && can[i] && !had[i];
                 let mut t = NAMES[i].to_owned();
-                if i == top {
+                if had[i] {
+                    t += ", déjà installé";
+                } else if i == top {
                     t += ", conseillé";
                 } else if !here[i] {
                     t += ", pas installé sur ce PC";
@@ -1056,7 +1066,8 @@ impl App {
             if self.desk.free.1 == 0 || self.desk.free.0.elapsed() > Duration::from_secs(3) {
                 self.desk.free = (Instant::now(), studio::free_space(&s.dirs()[0]));
             }
-            small(ui, format!("{} à télécharger une seule fois, {} libres sur {}.", gb(it.size), gb(self.desk.free.1 as f32 / 1e9), s.dirs()[0].components().next().map_or(String::new(), |c| c.as_os_str().to_string_lossy().into_owned())), p.dim);
+            let what = if had[install::OLLAMA] { "Repris d'Ollama, sans rien télécharger".to_owned() } else { format!("{} à télécharger une seule fois", gb(it.size)) };
+            small(ui, format!("{what}, {} libres sur {}.", gb(self.desk.free.1 as f32 / 1e9), s.dirs()[0].components().next().map_or(String::new(), |c| c.as_os_str().to_string_lossy().into_owned())), p.dim);
             ui.add_space(3.0);
             let any = self.desk.dest.1.iter().any(|x| *x);
             if ui.add_enabled(any, Button::new(RichText::new("Installer maintenant").color(p.bg)).fill(if any { p.brand } else { p.dim })).clicked() {
