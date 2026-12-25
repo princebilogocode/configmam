@@ -1,4 +1,7 @@
-<img src="docs/logo.svg" alt="configmam" width="260">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/configmam-horizontal-dark.svg">
+  <img src="assets/logo/configmam-horizontal.svg" alt="configmam" width="260">
+</picture>
 
 Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine, trie les modèles qui tiennent dans sa mémoire et les lance avec Ollama. Il montre aussi, en direct, quel logiciel utilise quoi, et désinstalle les logiciels avec leurs restes.
 
