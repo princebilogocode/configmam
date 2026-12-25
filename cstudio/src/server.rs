@@ -25,7 +25,8 @@ pub struct Config {
     pub threads: usize,
     /// Mémoire à laisser au reste du PC.
     pub keep_free: u64,
-    pub fluid: bool,
+    /// Part d'erreur admise pour lire moins sur le disque ; 0 : modèle exact.
+    pub tolerance: f32,
     /// Minutes sans demande avant de rendre toute la mémoire.
     pub idle_minutes: u64,
     /// Taille de conversation demandée à llama.cpp.
@@ -356,7 +357,8 @@ impl Server {
                 }
             }
             Runner::Ours(e) => {
-                a.options.mode = if self.cfg.fluid { Mode::Fluid } else { Mode::Faithful };
+                a.options.mode = if self.cfg.tolerance > 0.0 { Mode::Fluid } else { Mode::Faithful };
+                a.options.tolerance = self.cfg.tolerance;
                 let mut w: Box<dyn Writer> = match api {
                     Api::Chat => Box::new(ChatOut::new(c, &a)),
                     Api::Messages => Box::new(MessagesOut::new(c, &a)),
@@ -387,7 +389,7 @@ impl Server {
         let mut first: Option<Instant> = None;
         let mut n = 0;
         let mut pinged = Instant::now();
-        let r = e.generate(&ids, &a.options, &mut |t| {
+        let r = e.generate(&ids, &a.options, &mut |t, rep| {
             if self.cancel.load(Relaxed) {
                 return false;
             }
@@ -398,6 +400,11 @@ impl Server {
                 }
             }
             if t.is_empty() {
+                let mut s = self.status.lock().unwrap();
+                s.stats = rep.experts;
+                if first.is_none() {
+                    s.done = rep.read; // avancement de la lecture
+                }
                 return true;
             }
             n += 1;
@@ -406,6 +413,7 @@ impl Server {
                 let mut s = self.status.lock().unwrap();
                 s.phase = "réponse";
                 s.done = n;
+                s.stats = rep.experts;
                 s.prompt_speed = s.prompt as f32 / f.duration_since(start).as_secs_f32().max(1e-3);
                 if n > 1 {
                     s.speed = (n - 1) as f32 / f.elapsed().as_secs_f32().max(1e-3);

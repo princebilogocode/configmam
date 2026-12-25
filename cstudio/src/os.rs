@@ -155,6 +155,54 @@ impl Direct {
     }
 }
 
+/// Débit d'un disque en Mo/s dans les conditions du moteur : lectures éparpillées de 640 Ko, six à la fois.
+/// Écrit puis efface un fichier d'essai de 256 Mo dans `dir`.
+pub fn disk_speed(dir: &Path) -> std::io::Result<f64> {
+    use std::io::Write;
+    const CHUNK: usize = 640 << 10;
+    const COUNT: usize = 400;
+    std::fs::create_dir_all(dir)?;
+    let p = dir.join(format!("mesure-{}.tmp", std::process::id()));
+    let run = || {
+        let mut f = std::fs::File::create(&p)?;
+        // contenu imprévisible : certains SSD compressent
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut b = vec![0u8; CHUNK];
+        for _ in 0..COUNT {
+            for w in b.chunks_exact_mut(8) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                w.copy_from_slice(&x.to_le_bytes());
+            }
+            f.write_all(&b)?;
+        }
+        f.sync_all()?;
+        drop(f);
+        let f = Direct::open(&p)?;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    let Some(mut r) = Region::new(CHUNK) else { return };
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // 149 est premier avec 400 : chaque morceau est lu une fois, dans le désordre
+                        if i >= COUNT || f.read((i * 149 % COUNT * CHUNK) as u64, &mut r).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Ok((COUNT * CHUNK) as f64 / 1e6 / t.elapsed().as_secs_f64())
+    };
+    let r = run();
+    let _ = std::fs::remove_file(&p);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

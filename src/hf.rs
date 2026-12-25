@@ -27,6 +27,17 @@ pub struct Quant {
     pub parts: u32,
     /// Étiquette comprise par « ollama run hf.co/... ». Absente si le modèle est en plusieurs morceaux.
     pub tag: Option<String>,
+    pub files: Vec<File>,
+    /// Module de vision qui accompagne le modèle.
+    pub mmproj: Option<File>,
+}
+
+/// Un fichier d'un dépôt et son empreinte.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub path: String,
+    pub size: u64,
+    pub sha: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -73,9 +84,20 @@ struct ApiFile {
     path: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    lfs: Option<ApiLfs>,
+}
+#[derive(Deserialize)]
+struct ApiLfs {
+    oid: String,
+}
+impl From<ApiFile> for File {
+    fn from(f: ApiFile) -> File {
+        File { path: f.path, size: f.size, sha: f.lfs.map(|l| l.oid).filter(|o| o.len() == 64) }
+    }
 }
 
-fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
@@ -190,11 +212,21 @@ fn is_quant(t: &str) -> bool {
 fn parse_files(body: &str) -> Result<Vec<Quant>, String> {
     let v: Vec<ApiFile> = serde_json::from_str(body).map_err(|_| "Réponse inattendue de Hugging Face.".to_owned())?;
     // (nom sans le numéro de morceau, taille, morceaux, à la racine)
-    let mut g: Vec<(String, u64, u32, bool)> = Vec::new();
+    let mut g: Vec<(String, u64, u32, bool, Vec<File>)> = Vec::new();
+    // Le module de vision le plus précis qui reste léger.
+    let mut eyes: Vec<File> = vec![];
     for f in v {
         let Some(stem) = f.path.strip_suffix(".gguf") else { continue };
         let file = stem.rsplit('/').next().unwrap_or(stem);
         let low = stem.to_lowercase();
+        // Un chemin inattendu ne doit jamais devenir un nom de fichier.
+        if f.path.contains("..") || f.path.contains('\\') || f.path.contains(':') {
+            continue;
+        }
+        if low.contains("mmproj") {
+            eyes.push(f.into());
+            continue;
+        }
         // Modules d'appoint (vision, accélération), pas des modèles complets.
         if ["mmproj", "imatrix", "dflash", "/mtp-", "patch", "draft"].iter().any(|x| low.contains(x)) || low.starts_with("mtp") {
             continue;
@@ -207,10 +239,12 @@ fn parse_files(body: &str) -> Result<Vec<Quant>, String> {
             Some(x) => {
                 x.1 += f.size;
                 x.2 += 1;
+                x.4.push(f.into());
             }
-            None => g.push((base.to_owned(), f.size, 1, !f.path.contains('/'))),
+            None => g.push((base.to_owned(), f.size, 1, !f.path.contains('/'), vec![f.into()])),
         }
     }
+    eyes.sort_by_key(|f| (!f.path.to_lowercase().contains("f16") || f.path.to_lowercase().contains("bf16"), f.size));
     let label = |s: &str| {
         let t = s.rsplit(['-', '.']).find(|t| is_quant(t));
         t.map(str::to_owned)
@@ -220,7 +254,7 @@ fn parse_files(body: &str) -> Result<Vec<Quant>, String> {
         .iter()
         .zip(&labels)
         .filter(|(x, _)| x.1 > 0)
-        .map(|((base, size, parts, root), l)| {
+        .map(|((base, size, parts, root, files), l)| {
             let unique = l.is_some() && labels.iter().filter(|o| *o == l).count() == 1;
             // Étiquette ambiguë : Ollama accepte aussi le nom complet du fichier.
             let tag = if unique { l.clone() } else { Some(format!("{base}.gguf")) };
@@ -229,6 +263,12 @@ fn parse_files(body: &str) -> Result<Vec<Quant>, String> {
                 size: *size as f32 / 1e9,
                 parts: *parts,
                 tag: tag.filter(|t| *parts == 1 && *root && id_ok(t)),
+                files: {
+                    let mut f = files.clone();
+                    f.sort_by(|a, b| a.path.cmp(&b.path));
+                    f
+                },
+                mmproj: eyes.first().cloned(),
             }
         })
         .collect();
@@ -280,6 +320,8 @@ mod tests {
         assert_eq!((v[0].name.as_str(), v[0].tag.as_deref()), ("Q4_K_M", Some("Q4_K_M")));
         assert_eq!(v[1].tag.as_deref(), Some("M-7B-UD-Q8_0.gguf"));
         assert_eq!((v[3].size, v[3].parts, v[3].tag.clone()), (14.0, 2, None));
+        assert!(v[3].files.len() == 2 && v[3].files[0].path.contains("00001-of"));
+        assert_eq!(v[0].mmproj.as_ref().unwrap().path, "mmproj-F16.gguf");
     }
 
     /// Demande Internet : vérifie que l'API répond toujours comme prévu.

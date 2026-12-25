@@ -1,0 +1,179 @@
+//! Les moteurs officiels téléchargés selon la carte : llama.cpp (texte, vision), stable-diffusion.cpp (images),
+//! sherpa-onnx (voix) et whisper.cpp (transcription). Versions et empreintes figées : rien d'autre n'est exécuté.
+
+use super::*;
+
+pub struct Pack {
+    pub kind: &'static str,
+    pub variant: &'static str,
+    url: &'static str,
+    size: u64,
+    sha: &'static str,
+}
+const fn pk(kind: &'static str, variant: &'static str, url: &'static str, size: u64, sha: &'static str) -> Pack {
+    Pack { kind, variant, url, size, sha }
+}
+
+macro_rules! llama { ($f:literal) => { concat!("https://github.com/ggml-org/llama.cpp/releases/download/b13712/", $f) }; }
+macro_rules! sd { ($f:literal) => { concat!("https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/", $f) }; }
+
+static PACKS: &[Pack] = &[
+    pk("llama", "cpu", llama!("llama-b13712-bin-win-cpu-x64.zip"), 27791311, "6581956c33d377e206cb29090cbc36266412b47c2e9a20f710739e7f1ab3957a"),
+    pk("llama", "vulkan", llama!("llama-b13712-bin-win-vulkan-x64.zip"), 31192005, "af10159ab94a14ed420f0b47107d6e912bf9385e6729e8991a0d27692c9e865b"),
+    pk("llama", "cuda12", llama!("llama-b13712-bin-win-cuda-12.4-x64.zip"), 392403386, "2389ac1a959867e9bcc5ece85aef6c23cc681d407cb8a379d69816aa8c99d338"),
+    pk("llama", "cuda12", llama!("cudart-llama-bin-win-cuda-12.4-x64.zip"), 391443627, "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"),
+    pk("llama", "cuda13", llama!("llama-b13712-bin-win-cuda-13.5-x64.zip"), 229816896, "a9e90f33388c6c58017137243b78a17caaf465fe9e1d93f1ffcc80cf48675304"),
+    pk("llama", "cuda13", llama!("cudart-llama-bin-win-cuda-13.5-x64.zip"), 426314199, "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"),
+    pk("sd", "cpu", sd!("sd-master-0a45f1e-bin-win-cpu-x64.zip"), 20744200, "c607a9bff99c0c654561e666a26d95d266e559fca16b997b6eae28b244c137d8"),
+    pk("sd", "vulkan", sd!("sd-master-0a45f1e-bin-win-vulkan-x64.zip"), 32977078, "c5243240d92027d2b59e835e8e863d83bfad5494b2ba551707189767ef56b8f8"),
+    pk("sd", "cuda12", sd!("sd-master-0a45f1e-bin-win-cuda12-x64.zip"), 450331959, "b5af0f0f6ef5e758646ff217bada1ac2a922890c9ffab1871120efcd1a9f51c7"),
+    pk("sd", "cuda12", sd!("cudart-sd-bin-win-cu12-x64.zip"), 563452046, "fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d"),
+    pk("voix", "cpu", "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release.tar.bz2", 33731595, "111d4a471e049b65137bef589837f4fdcab4d4732cc4e4a7f2412f16063d41bc"),
+    pk("ecoute", "cpu", "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", 9168428, "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"),
+];
+
+/// Le moteur qui convient à cette machine. CUDA pèse près d'1 Go : réservé aux cartes qui en profitent vraiment.
+pub fn variant(kind: &str, h: &Hw) -> &'static str {
+    if matches!(kind, "voix" | "ecoute") {
+        return "cpu";
+    }
+    if let Some(g) = h.best_gpu().filter(|g| g.nvidia && g.vram >= 5 << 30) {
+        let driver: f32 = g.driver.parse().unwrap_or(0.0);
+        match g.cuda {
+            Some(c) if c >= (7, 5) && driver >= 580.0 && kind == "llama" => return "cuda13",
+            Some(c) if c >= (6, 0) && driver >= 551.0 => return "cuda12",
+            _ => {}
+        }
+    }
+    if h.gpus.is_empty() { "cpu" } else { "vulkan" }
+}
+
+pub fn label(v: &str) -> &'static str {
+    match v {
+        "cuda12" | "cuda13" => "NVIDIA CUDA",
+        "vulkan" => "Vulkan",
+        _ => "processeur",
+    }
+}
+
+pub fn size(kind: &str, variant: &str) -> u64 {
+    PACKS.iter().filter(|p| p.kind == kind && p.variant == variant).map(|p| p.size).sum()
+}
+
+/// Dossier du moteur installé et son type.
+pub fn find(kind: &str) -> Option<(PathBuf, &'static str)> {
+    ["cuda13", "cuda12", "vulkan", "cpu"].into_iter().map(|v| (base().join("moteurs").join(format!("{kind}-{v}")), v)).find(|(d, _)| d.join("pret").is_file())
+}
+
+/// Chemin d'un programme du moteur, où que l'archive l'ait rangé.
+pub fn exe(kind: &str, name: &str) -> Option<PathBuf> {
+    let (d, _) = find(kind)?;
+    let sub = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    let dirs: Vec<PathBuf> = std::iter::once(d.clone()).chain(sub).collect();
+    dirs.iter().flat_map(|d| [d.join(name), d.join("bin").join(name)]).find(|p| p.is_file())
+}
+
+fn tar() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join(r"System32\tar.exe")
+}
+
+/// Décompresse une archive vérifiée avec l'outil livré avec Windows.
+pub fn extract(archive: &Path, dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let o = win::hidden(tar()).arg("-xf").arg(archive).arg("-C").arg(dir).output().map_err(|e| format!("Décompression impossible : {e}"))?;
+    if o.status.success() { Ok(()) } else { Err(format!("Archive illisible : {}", String::from_utf8_lossy(&o.stderr).trim())) }
+}
+/// Un seul fichier d'une archive ZIP, sur la sortie standard.
+pub fn member(archive: &Path, name: &str) -> Option<Vec<u8>> {
+    let o = win::hidden(tar()).arg("-xOf").arg(archive).arg(name).output().ok()?;
+    (o.status.success() && !o.stdout.is_empty()).then_some(o.stdout)
+}
+
+/// Installe le moteur voulu ; s'il ne démarre pas sur cette machine, celui du processeur prend le relais.
+pub fn install(t: &Ticket, kind: &str, h: &Hw) -> Result<(), String> {
+    if find(kind).is_some() {
+        return Ok(());
+    }
+    let v = variant(kind, h);
+    match get(t, kind, v) {
+        Err(e) if v != "cpu" && !t.stopped() && e.starts_with("Ce moteur") => get(t, kind, "cpu"),
+        r => r,
+    }
+}
+
+fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
+    let root = base().join("moteurs");
+    let dir = root.join(format!("{kind}-{v}"));
+    for p in PACKS.iter().filter(|p| p.kind == kind && p.variant == v) {
+        let file = root.join(p.url.rsplit('/').next().unwrap_or("moteur.zip"));
+        t.fetch(&format!("Téléchargement du moteur {}", label(v)), p.url, &file, p.size, Some(p.sha))?;
+        t.note("Installation du moteur");
+        extract(&file, &dir)?;
+        let _ = std::fs::remove_file(&file);
+    }
+    std::fs::write(dir.join("pret"), "").map_err(|e| e.to_string())?;
+    let (name, args): (&str, &[&str]) = match kind {
+        "llama" => ("llama-server.exe", &["--list-devices"]),
+        "sd" => ("sd-cli.exe", &["--list-devices"]),
+        "voix" => ("sherpa-onnx-offline-tts.exe", &["--help"]),
+        _ => ("whisper-cli.exe", &["--help"]),
+    };
+    let ok = exe(kind, name).and_then(|x| win::hidden(x).args(args).output().ok()).is_some_and(|o| o.status.success() || matches!(kind, "voix" | "ecoute") && o.status.code().is_some_and(|c| (0..256).contains(&c)));
+    if !ok {
+        let _ = std::fs::remove_file(dir.join("pret"));
+        return Err("Ce moteur ne démarre pas sur cette machine.".into());
+    }
+    Ok(())
+}
+
+/// Premier lancement : mesure les disques, choisit le plus rapide, puis prend le moteur de la carte.
+pub fn first_run(t: &Ticket, h: &Hw) -> Result<String, String> {
+    if t.studio.settings().models.as_os_str().is_empty() {
+        t.note("Mesure de tes disques");
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let mut disks = vec![];
+        for v in h.volumes.iter().filter(|v| v.free > 12 << 30) {
+            let path = if v.letter.eq_ignore_ascii_case(&sys) { base().join("modeles") } else { PathBuf::from(format!("{}\\CStudio", v.letter)) };
+            let new = !path.exists();
+            let speed = cstudio::os::disk_speed(&path).unwrap_or(0.0);
+            if new {
+                let _ = std::fs::remove_dir(&path); // refuse de lui-même un dossier non vide
+            }
+            if speed > 0.0 {
+                disks.push(Disk { letter: v.letter.clone(), path, speed: speed as f32 });
+            }
+            if t.stopped() {
+                return Err(win::STOPPED.into());
+            }
+        }
+        disks.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+        let best = disks.first().ok_or("Aucun disque n'a 12 Go libres pour les modèles.")?.path.clone();
+        std::fs::create_dir_all(&best).map_err(|e| e.to_string())?;
+        t.studio.change(|s| (s.models, s.disks) = (best, disks));
+    }
+    install(t, "llama", h)?;
+    Ok("Prêt".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::GpuInfo;
+
+    #[test]
+    fn picks_the_engine_for_the_card() {
+        let gpu = |vram: u64, driver: &str, cuda, nvidia| Hw { gpus: vec![GpuInfo { vram: vram << 30, driver: driver.into(), discrete: true, nvidia, cuda, ..Default::default() }], ..Default::default() };
+        assert_eq!(variant("llama", &Hw::default()), "cpu");
+        assert_eq!(variant("llama", &gpu(2, "582.53", Some((5, 0)), true)), "vulkan");
+        assert_eq!(variant("llama", &gpu(8, "591.10", Some((8, 6)), true)), "cuda13");
+        assert_eq!(variant("sd", &gpu(8, "591.10", Some((8, 6)), true)), "cuda12");
+        assert_eq!(variant("llama", &gpu(6, "560.00", Some((6, 1)), true)), "cuda12");
+        assert_eq!(variant("sd", &gpu(16, "32.0", None, false)), "vulkan");
+        assert_eq!(variant("voix", &gpu(8, "591.10", Some((8, 6)), true)), "cpu");
+        for k in ["llama", "sd", "voix", "ecoute"] {
+            for v in ["cpu", "vulkan", "cuda12", "cuda13"] {
+                assert_eq!(size(k, v) > 0, !matches!((k, v), ("sd", "cuda13") | ("voix" | "ecoute", "vulkan" | "cuda12" | "cuda13")), "{k} {v}");
+            }
+        }
+    }
+}

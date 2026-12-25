@@ -41,6 +41,8 @@ pub struct Report {
     pub prompt: usize,
     /// Tokens du début repris de l'échange précédent.
     pub reused: usize,
+    /// Tokens du début déjà lus.
+    pub read: usize,
     pub prompt_time: Duration,
     pub tokens: usize,
     pub time: Duration,
@@ -99,7 +101,7 @@ impl Engine {
     }
 
     /// Continue `prompt`. `emit` reçoit chaque morceau de texte et rend faux pour arrêter.
-    pub fn generate(&mut self, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Result<Report, String> {
+    pub fn generate(&mut self, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str, &Report) -> bool) -> Result<Report, String> {
         let r = self.go(prompt, o, emit);
         if r.is_err() {
             self.past.clear(); // mémoire de conversation dans un état inconnu
@@ -107,7 +109,7 @@ impl Engine {
         r
     }
 
-    fn go(&mut self, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str) -> bool) -> Result<Report, String> {
+    fn go(&mut self, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str, &Report) -> bool) -> Result<Report, String> {
         let ctx = self.model.cfg.ctx;
         if prompt.is_empty() || prompt.len() >= ctx {
             return Err(format!("texte trop long : {} tokens, ce modèle en accepte {ctx}", prompt.len()));
@@ -130,7 +132,9 @@ impl Engine {
             let end = at + part.len() == prompt.len();
             logits = self.model.forward(part, at, need, end as usize)?;
             self.past.extend_from_slice(part);
-            if !emit("") {
+            rep.read = self.past.len();
+            rep.experts = self.model.experts.as_ref().map(|e| e.stats);
+            if !emit("", &rep) {
                 rep.prompt_time = start.elapsed();
                 return Ok(rep);
             }
@@ -148,11 +152,13 @@ impl Engine {
                 break;
             }
             rep.tokens += 1;
-            if !emit(&text.push(self.tok.bytes(next))) || rep.tokens >= o.max || self.past.len() + 1 >= ctx {
+            rep.experts = self.model.experts.as_ref().map(|e| e.stats);
+            if !emit(&text.push(self.tok.bytes(next)), &rep) || rep.tokens >= o.max || self.past.len() + 1 >= ctx {
                 break;
             }
             let room = (o.max - rep.tokens).min(ctx - self.past.len() - 2);
-            let draft = self.draft(next, (width.round() as usize).min(o.draft).min(room))?;
+            // En mode fluide, un passage de vérification coûte presque autant que la proposition : on se contente de recopier.
+            let draft = self.draft(next, (width.round() as usize).min(o.draft).min(room), o.mode == Mode::Faithful)?;
             rep.drafted += draft.len();
             let mut batch = vec![next];
             batch.extend(&draft);
@@ -170,7 +176,7 @@ impl Engine {
                     break;
                 }
                 rep.tokens += 1;
-                if !emit(&text.push(self.tok.bytes(next))) {
+                if !emit(&text.push(self.tok.bytes(next)), &rep) {
                     stop = true;
                     break;
                 }
@@ -181,14 +187,14 @@ impl Engine {
                 break;
             }
         }
-        emit(&text.finish());
+        emit(&text.finish(), &rep);
         rep.time = start.elapsed();
         rep.experts = self.model.experts.as_ref().map(|e| e.stats);
         Ok(rep)
     }
 
     /// Propose la suite : d'abord en recopiant un passage déjà vu, sinon avec les experts en mémoire.
-    fn draft(&mut self, next: u32, n: usize) -> Result<Vec<u32>, String> {
+    fn draft(&mut self, next: u32, n: usize, guess: bool) -> Result<Vec<u32>, String> {
         if n == 0 {
             return Ok(vec![]);
         }
@@ -197,7 +203,7 @@ impl Engine {
         if let Some(d) = lookup(&seq, n) {
             return Ok(d);
         }
-        if self.model.experts.is_none() {
+        if !guess || self.model.experts.is_none() {
             return Ok(vec![]);
         }
         let mut out = vec![];

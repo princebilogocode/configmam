@@ -70,6 +70,15 @@ pub fn hidden(program: impl Into<PathBuf>) -> Command {
     c
 }
 
+/// Attend la fin d'un autre processus.
+pub fn wait_exit(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    // SAFETY: descripteur rendu à Child, qui le ferme.
+    if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Child(h).wait();
+    }
+}
+
 struct Net(*mut c_void);
 impl Drop for Net {
     fn drop(&mut self) {

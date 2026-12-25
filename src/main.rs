@@ -11,6 +11,7 @@ mod icons;
 mod installed;
 mod procs;
 mod setup;
+mod studio;
 mod sys;
 mod theme;
 mod win;
@@ -50,6 +51,7 @@ fn main() {
     match raw.as_slice() {
         [a, x] if a == "--arreter" => std::process::exit(procs::run_elevated(x)),
         [a, x] if a == "--nettoyer" => std::process::exit(installed::run_elevated(x)),
+        [a, file, port] if a == "--cstudio" => std::process::exit(studio::serve(file, port)),
         _ => {}
     }
     prefer_integrated_gpu();

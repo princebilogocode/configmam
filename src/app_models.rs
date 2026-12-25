@@ -4,6 +4,7 @@ use super::*;
 use crate::ai::{Spec, Suits};
 use crate::hf::{self, Quant, Query, Repo};
 use crate::setup::{self, Step};
+use crate::studio::install::{self, Item};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,7 +136,18 @@ impl App {
 
     pub fn launch(&mut self, ui: &mut Ui, m: &'static Model, salt: &str) {
         if m.tool == Tool::Ollama {
-            self.run_button(ui, m.id, m.uses & ai::EMBED != 0, salt);
+            let embed = m.uses & ai::EMBED != 0;
+            let there = lock(&self.local).as_ref().is_some_and(|l| l.models.iter().any(|x| x.0 == m.id));
+            let hw = self.hw.clone();
+            match hw.get() {
+                Some(h) if !there && !embed => {
+                    let s = self.shared.get();
+                    let b = Budget::new(h, s.ram_total.saturating_sub(s.ram_used));
+                    let f = install::with_disk(ai::fit(m, &b, self.ctx_k), m.id);
+                    self.install_button(ui, &Item::library(m.name, m.id, m.size), &f, h, &b);
+                }
+                _ => self.run_button(ui, m.id, embed, salt),
+            }
         } else {
             let b = Button::new(RichText::new("Ouvrir la page").size(12.5));
             if ui.add_sized([BTN, 28.0], b).on_hover_text(m.id).clicked() {
@@ -277,6 +289,7 @@ impl App {
     // ------------------------------------------------------------ modèles
 
     pub fn models_card(&mut self, ui: &mut Ui, b: &Budget) {
+        self.text_jobs(ui);
         if self.jump && lock(&self.local).is_some() {
             self.jump = false;
             ui.scroll_to_cursor(Some(Align::TOP));
@@ -346,7 +359,7 @@ impl App {
                     let n = format!("{} {}", m.name, m.id).to_lowercase();
                     words.iter().all(|w| n.contains(w))
                 })
-                .map(|m| (*m, ai::fit(m, b, self.ctx_k)))
+                .map(|m| (*m, install::with_disk(ai::fit(m, b, self.ctx_k), if m.tool == Tool::Ollama { m.id } else { "" })))
                 .filter(|(_, f)| !self.hide || f.level > Level::No)
                 .collect();
             v.sort_by(|(a, fa), (c, fc)| {
@@ -437,7 +450,7 @@ impl App {
                 } else {
                     f
                 }
-            });
+            }).map(|f| install::with_disk(f, &r.id));
             if self.hide && fit.is_some_and(|f| f.level == Level::No) {
                 continue;
             }
@@ -562,7 +575,7 @@ impl App {
                 .iter()
                 .map(|q| {
                     let (t, a) = r.params.unwrap_or((q.size / 0.6, q.size / 0.6));
-                    ai::estimate(&Spec { params: t, active: a, size: q.size, uses: ai::CHAT, min_vram: 0.0, overhead: 0.4 }, b, self.ctx_k)
+                    install::with_disk(ai::estimate(&Spec { params: t, active: a, size: q.size, uses: ai::CHAT, min_vram: 0.0, overhead: 0.4 }, b, self.ctx_k), if q.files.len() == 1 { &r.id } else { "" })
                 })
                 .collect();
             // La plus grosse version encore agréable est la meilleure en qualité.
@@ -574,11 +587,15 @@ impl App {
                 let (_, br) = line(ui, &Line { name: &q.name, sub: &sub, fit: Some(f), min_vram: 0.0, unknown: false }, Sense::hover());
                 let Some(br) = br.filter(|_| f.level > Level::No) else { continue };
                 let mut u = ui.new_child(UiBuilder::new().id_salt((&r.id, i)).max_rect(br));
-                match &q.tag {
-                    Some(t) if !r.gated => self.run_button(&mut u, &format!("hf.co/{}:{t}", r.id), false, "hf"),
+                let hw = self.hw.clone();
+                match hw.get() {
+                    Some(h) if !r.gated && !q.files.is_empty() => {
+                        u.set_min_size(br.size());
+                        self.install_button(&mut u, &Item::hub(&r.id, q), f, h, b);
+                    }
                     _ => {
                         let b = Button::new(RichText::new("Ouvrir la page").size(12.5));
-                        if u.add_sized(br.size(), b).on_hover_text("Ollama ne prend pas les modèles en plusieurs fichiers. Utilise LM Studio ou llama.cpp.").clicked() {
+                        if u.add_sized(br.size(), b).on_hover_text("L'auteur demande un compte Hugging Face pour ce modèle.").clicked() {
                             ui.ctx().open_url(OpenUrl::new_tab(format!("{page}/tree/main")));
                         }
                     }

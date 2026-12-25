@@ -17,6 +17,8 @@ use crate::theme::*;
 mod installed_page;
 #[path = "app_models.rs"]
 mod models_page;
+#[path = "app_studio.rs"]
+mod studio_page;
 use installed_page::{Act, By, Removal, Shelf, Stop, soft_menu};
 use models_page::{Cache, Hub, Source};
 
@@ -27,6 +29,7 @@ enum Page {
     Installed,
     Machine,
     Ai,
+    Studio,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +77,7 @@ pub struct App {
     hub_open: Option<String>,
     /// Descendre jusqu'aux modèles à l'ouverture (--page modeles ou huggingface).
     jump: bool,
+    desk: studio_page::Desk,
 }
 
 const BTN: f32 = 148.0;
@@ -113,6 +117,7 @@ impl App {
                 Some("logiciels") => Page::Apps,
                 Some("machine") => Page::Machine,
                 Some("installer") => Page::Installed,
+                Some("cstudio") => Page::Studio,
                 Some("ia" | "modeles" | "huggingface") => Page::Ai,
                 _ => Page::Live,
             },
@@ -139,6 +144,7 @@ impl App {
             hub_typing: (String::new(), Instant::now()),
             hub_open: None,
             jump: matches!(page, Some("modeles" | "huggingface")),
+            desk: studio_page::Desk::new(ctx.clone()),
         };
         app.scan(&ctx);
         app
@@ -185,6 +191,7 @@ impl App {
             (Page::Installed, "Installer"),
             (Page::Machine, "Ma machine"),
             (Page::Ai, "IA en local"),
+            (Page::Studio, "CStudio"),
         ] {
             let on = self.page == page;
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
@@ -546,9 +553,13 @@ impl eframe::App for App {
             .frame(Frame::new().fill(p.side).inner_margin(Margin::same(14)))
             .show(ui, |ui| self.nav(ui));
         CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 24, right: 10, top: 18, bottom: 0 })).show(ui, |ui| {
-            if matches!(self.page, Page::Apps | Page::Installed) {
+            if matches!(self.page, Page::Apps | Page::Installed | Page::Studio) {
                 ui.set_width(ui.available_width() - 14.0);
-                if self.page == Page::Apps { self.apps(ui, &s) } else { self.installed_page(ui) }
+                match self.page {
+                    Page::Apps => self.apps(ui, &s),
+                    Page::Installed => self.installed_page(ui),
+                    _ => self.studio_page(ui),
+                }
                 return;
             }
             let id = self.page as u8;
@@ -652,6 +663,9 @@ fn soft_row(ui: &mut Ui, icons: &mut Icons, a: &Soft, value: &str, frac: f32, co
 }
 
 fn speed(f: &Fit) -> String {
+    if f.disk {
+        return "par CStudio".into();
+    }
     match f.speed {
         Some(v) if v >= 10.0 => format!("≈ {v:.0} tokens/s"),
         Some(v) => format!("≈ {} tokens/s", format!("{v:.1}").replace('.', ",")),
@@ -660,7 +674,9 @@ fn speed(f: &Fit) -> String {
 }
 
 fn place(f: &Fit) -> String {
-    if f.gpu >= 1.0 {
+    if f.disk {
+        "réparti jusqu'au SSD".into()
+    } else if f.gpu >= 1.0 {
         "sur la carte graphique".into()
     } else if f.gpu > 0.0 {
         format!("{:.0} % GPU, le reste en RAM", f.gpu * 100.0)

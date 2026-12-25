@@ -201,6 +201,8 @@ pub struct Fit {
     /// RAM à libérer avant de lancer, en Go.
     pub free_up: f32,
     pub min_vram: bool,
+    /// Dépasse la mémoire : CStudio en laisse une partie sur le SSD.
+    pub disk: bool,
 }
 
 /// Fraction du débit mémoire théorique atteinte en pratique par llama.cpp.
@@ -238,7 +240,7 @@ pub fn estimate(m: &Spec, b: &Budget, ctx_k: f32) -> Fit {
     let gpu = (b.vram / need).min(1.0);
     let gpu = if gpu < 0.1 { 0.0 } else { gpu };
     let in_ram = need * (1.0 - gpu);
-    let mut f = Fit { level: Level::No, need, gpu, speed: None, free_up: 0.0, min_vram: false };
+    let mut f = Fit { level: Level::No, need, gpu, speed: None, free_up: 0.0, min_vram: false, disk: false };
 
     if m.min_vram > 0.0 && b.vram + 0.5 < m.min_vram {
         f.min_vram = true;

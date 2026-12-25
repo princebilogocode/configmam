@@ -43,7 +43,7 @@ fn main() -> Result<(), String> {
                 mode: if a.iter().any(|x| x == "--fluide") { Mode::Fluid } else { Mode::Faithful },
                 ..Default::default()
             };
-            let r = e.generate(&ids, &o, &mut |s| {
+            let r = e.generate(&ids, &o, &mut |s, _| {
                 print!("{s}");
                 std::io::stdout().flush().is_ok()
             })?;
@@ -100,7 +100,7 @@ fn main() -> Result<(), String> {
             llama: opt("--llama").map(Into::into),
             threads,
             keep_free: (num("--libre", 1.0) * 1e9) as u64,
-            fluid: a.iter().any(|x| x == "--fluide"),
+            tolerance: num("--tolerance", 0.2) as f32,
             idle_minutes: 10,
             context: 8192,
         })?,

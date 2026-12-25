@@ -60,6 +60,8 @@ pub fn render(template: Option<&str>, messages: &[Value], tools: &[Value], think
     if let Some(t) = template {
         let mut env = Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        // Comme en Python, où « none » ne se parcourt pas : beaucoup de gabarits testent ainsi la présence d'outils.
+        env.add_test("iterable", |v: &minijinja::Value| !v.is_none() && v.try_iter().is_ok());
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.add_function("raise_exception", |m: String| -> Result<String, Error> { Err(Error::new(ErrorKind::InvalidOperation, m)) });
@@ -69,7 +71,7 @@ pub fn render(template: Option<&str>, messages: &[Value], tools: &[Value], think
         return env
             .get_template("chat")
             .and_then(|t| t.render(context! { messages => rest, tools => tools, add_generation_prompt => true, enable_thinking => think, bos_token => "", eos_token => "" }))
-            .map_err(|e| format!("gabarit de dialogue : {e:#}"));
+            .map_err(|e| format!("gabarit de dialogue : {e}"));
     }
     let mut s = String::new();
     for m in &rest {
@@ -249,6 +251,15 @@ fn parse_call(t: &str, schemas: &[Value]) -> Option<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test écrit ainsi par les gabarits de Qwen3 Coder : sans outil, il ne doit pas échouer.
+    #[test]
+    fn templates_may_probe_missing_tools() {
+        let t = "{%- if tools is iterable and tools | length > 0 %}outils{% endif %}{{ messages[0].content }}";
+        let m = [json!({"role": "user", "content": "ok"})];
+        assert_eq!(render(Some(t), &m, &[], false).unwrap(), "ok");
+        assert_eq!(render(Some(t), &m, &[json!({"name": "x"})], false).unwrap(), "outilsok");
+    }
 
     fn feed(p: &mut Parser, s: &str) -> Vec<Event> {
         let mut out: Vec<Event> = vec![];

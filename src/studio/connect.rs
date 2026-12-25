@@ -1,0 +1,140 @@
+//! Ouvre un outil de code branché sur CStudio. Les réglages passent par sa session ou par un fichier à nous :
+//! la configuration habituelle de l'outil n'est jamais modifiée.
+
+use super::*;
+
+pub struct Agent {
+    pub name: &'static str,
+    pub what: &'static str,
+    bin: &'static str,
+    /// Commande officielle d'installation.
+    pub get: &'static str,
+}
+pub static AGENTS: &[Agent] = &[
+    Agent { name: "Claude Code", what: "L'agent d'Anthropic, dans le terminal", bin: "claude", get: "irm https://claude.ai/install.ps1 | iex" },
+    Agent { name: "opencode", what: "Agent libre, dans le terminal", bin: "opencode", get: "npm install -g opencode-ai" },
+    Agent { name: "Codex", what: "L'agent d'OpenAI, dans le terminal", bin: "codex", get: "npm install -g @openai/codex" },
+    Agent { name: "DeepSeek Harness", what: "L'agent de DeepSeek, dans le navigateur", bin: "dsh", get: "npm install -g @deepseek-ai/dsh@0.3.0-rc.4" },
+];
+
+impl Agent {
+    pub fn find(&self) -> Option<PathBuf> {
+        let extra = [("USERPROFILE", r".local\bin"), ("APPDATA", "npm")].into_iter().filter_map(|(v, d)| Some(PathBuf::from(std::env::var_os(v)?).join(d)));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path).chain(extra).flat_map(|d| ["exe", "cmd"].map(|e| d.join(format!("{}.{e}", self.bin)))).find(|p| p.is_file())
+    }
+}
+
+/// Une valeur placée dans un fichier .cmd : seuls des caractères sans effet passent.
+fn safe(s: &str) -> Result<&str, String> {
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { Err("Nom de modèle invalide.".into()) } else { Ok(s) }
+}
+/// Un chemin entre guillemets dans un fichier .cmd. Windows interdit déjà les guillemets dans les noms.
+fn quoted(p: &Path) -> Result<String, String> {
+    let s = p.to_string_lossy();
+    if s.contains(['"', '\r', '\n']) { Err("Dossier invalide.".into()) } else { Ok(format!("\"{}\"", s.replace('%', "%%"))) }
+}
+
+/// Le script d'ouverture et les fichiers de réglage qu'il utilise.
+fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context: usize, vision: bool) -> Result<(String, Vec<(PathBuf, String)>), String> {
+    let model = safe(model)?;
+    let url = format!("http://127.0.0.1:{port}");
+    let mut files = vec![];
+    let mut env: Vec<(&str, String)> = vec![];
+    let args = match name {
+        "Claude Code" => {
+            env.push(("ANTHROPIC_BASE_URL", url));
+            env.push(("ANTHROPIC_AUTH_TOKEN", "cstudio".into()));
+            env.push(("ANTHROPIC_API_KEY", String::new()));
+            for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"] {
+                env.push((k, model.into()));
+            }
+            env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()));
+            env.push(("API_TIMEOUT_MS", "3600000".into()));
+            // Moins d'outils et de consignes à relire : un modèle local démarre bien plus vite.
+            "--bare --tools Bash,Read,Edit,Write".to_owned()
+        }
+        "opencode" => {
+            let f = base().join("connexions").join("opencode.json");
+            let v = json!({
+                "$schema": "https://opencode.ai/config.json",
+                "provider": {"cstudio": {"npm": "@ai-sdk/openai-compatible", "name": "CStudio", "options": {"baseURL": format!("{url}/v1"), "apiKey": "cstudio", "timeout": false},
+                    "models": {model: {"name": model, "limit": {"context": context, "output": 4096}}}}},
+                "model": format!("cstudio/{model}"), "small_model": format!("cstudio/{model}"),
+            });
+            files.push((f.clone(), serde_json::to_string_pretty(&v).unwrap_or_default()));
+            env.push(("OPENCODE_CONFIG", f.to_string_lossy().replace('%', "%%")));
+            String::new()
+        }
+        "Codex" => {
+            env.push(("CSTUDIO_API_KEY", "cstudio".into()));
+            format!(
+                "-c model_provider=cstudio -c model_providers.cstudio.name=CStudio -c model_providers.cstudio.base_url={url}/v1 -c model_providers.cstudio.wire_api=responses -c model_providers.cstudio.env_key=CSTUDIO_API_KEY -c model_context_window={context} -m {model}"
+            )
+        }
+        "DeepSeek Harness" => {
+            let home = base().join("connexions").join("dsh");
+            let input = if vision { "[text, image]" } else { "[text]" };
+            files.push((home.join("cordis.patch.yml"), format!(
+                "- insert:\n    - id: llm-pi-ai-cstudio\n      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n      config:\n        provider: cstudio\n        displayName: CStudio\n        apiKeyEnv: CSTUDIO_API_KEY\n        api: openai-completions\n        baseURL: {url}/v1\n        models:\n          - id: {model}\n            input: {input}\n"
+            )));
+            env.push(("DSH_HOME", home.to_string_lossy().replace('%', "%%")));
+            env.push(("CSTUDIO_API_KEY", "cstudio".into()));
+            env.push(("DSH_TELEMETRY_DISABLED", "1".into()));
+            "--profile web".to_owned()
+        }
+        _ => return Err("Outil inconnu.".into()),
+    };
+    let mut s = String::from("@echo off\r\nchcp 65001 >nul\r\n");
+    s += &format!("title {name} avec CStudio\r\n");
+    for (k, v) in env {
+        s += &format!("set \"{k}={v}\"\r\n");
+    }
+    s += &format!("cd /d {}\r\ncall {} {args}\r\n", quoted(folder)?, quoted(exe)?);
+    Ok((s, files))
+}
+
+/// Démarre le moteur puis ouvre l'outil dans `folder`.
+pub fn open(s: &Studio, a: &'static Agent, model: String, folder: PathBuf) {
+    s.start("connexion", a.name, move |t| {
+        let exe = a.find().ok_or("Cet outil n'est pas installé.")?;
+        t.note("Démarrage du moteur");
+        let port = t.studio.ensure()?;
+        let st = t.studio.settings();
+        let vision = lock(&t.studio.0.models).iter().any(|m| m.id == model && m.mmproj.is_some());
+        let (cmd, files) = script(a.name, &exe, port, &model, &folder, st.context, vision)?;
+        let dir = base().join("connexions");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for (p, b) in files {
+            std::fs::create_dir_all(p.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
+            std::fs::write(p, b).map_err(|e| e.to_string())?;
+        }
+        let f = dir.join(format!("{}.cmd", clean_name(a.name)));
+        std::fs::write(&f, cmd).map_err(|e| e.to_string())?;
+        t.note("Chargement du modèle");
+        call(port, "POST", "/cstudio/charger", Some(&json!({"model": model})), Duration::from_secs(600))?;
+        win::open("cmd.exe", &format!("/k \"\"{}\"\"", f.display()), false)?;
+        Ok("Ouvert dans une nouvelle fenêtre. Garde configmam ouvert.".into())
+    });
+}
+
+fn clean_name(s: &str) -> String {
+    s.to_lowercase().replace(' ', "-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_stay_harmless() {
+        let go = |n: &str, m: &str, d: &str| script(n, Path::new("C:\\outils\\x.cmd"), 11500, m, Path::new(d), 16384, false);
+        for a in AGENTS {
+            let (s, f) = go(a.name, "Qwen3-4B", "D:\\mes projets\\100%").unwrap();
+            assert!(s.contains("11500") || f.iter().any(|x| x.1.contains("11500")), "{}", a.name);
+            assert!(s.contains("cd /d \"D:\\mes projets\\100%%\""));
+        }
+        assert!(go("Codex", "x & calc", "C:\\").is_err());
+        assert!(go("Codex", "x", "C:\\a\" & calc").is_err());
+    }
+}
