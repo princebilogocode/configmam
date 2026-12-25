@@ -77,19 +77,19 @@ pub static ASSETS: &[Asset] = &[
         args: &["--diffusion-model", "{0}", "--llm", "{1}", "--vae", "{2}", "--cfg-scale", "1"],
     },
     Asset {
-        id: "siwis", name: "Siwis, français", what: "Voix féminine claire, bien plus rapide que la parole.", kind: Kind::Voice, steps: 0, need: 0.4,
+        id: "siwis", name: "Siwis, français", what: "Voix féminine claire.", kind: Kind::Voice, steps: 0, need: 0.4,
         files: &[("vits-piper-fr_FR-siwis-medium", tts!("vits-piper-fr_FR-siwis-medium.tar.bz2"), 67207459, "375909aa30842b3a4efa10b1beb1d761af792960ae6873b4d53889f96c66195b")],
-        args: &["--vits-model={0}\\fr_FR-siwis-medium.onnx", "--vits-tokens={0}\\tokens.txt", "--vits-data-dir={0}\\espeak-ng-data"],
+        args: &["{0}", "fr_FR-siwis-medium.onnx"],
     },
     Asset {
         id: "tom", name: "Tom, français", what: "Voix masculine posée.", kind: Kind::Voice, steps: 0, need: 0.4,
         files: &[("vits-piper-fr_FR-tom-medium", tts!("vits-piper-fr_FR-tom-medium.tar.bz2"), 67202955, "3d8258ef8466b5d5f2cc46c06e1415d3d01c9cbaeed8b6d5b3d152073672472c")],
-        args: &["--vits-model={0}\\fr_FR-tom-medium.onnx", "--vits-tokens={0}\\tokens.txt", "--vits-data-dir={0}\\espeak-ng-data"],
+        args: &["{0}", "fr_FR-tom-medium.onnx"],
     },
     Asset {
         id: "amy", name: "Amy, anglais", what: "Voix féminine américaine.", kind: Kind::Voice, steps: 0, need: 0.4,
         files: &[("vits-piper-en_US-amy-medium", tts!("vits-piper-en_US-amy-medium.tar.bz2"), 67223746, "9a5d1fc497f85e8022b785bff5f8105203b1e33099ee6265203efc70b0cb0264")],
-        args: &["--vits-model={0}\\en_US-amy-medium.onnx", "--vits-tokens={0}\\tokens.txt", "--vits-data-dir={0}\\espeak-ng-data"],
+        args: &["{0}", "en_US-amy-medium.onnx"],
     },
     Asset {
         id: "whisper-base", name: "Whisper base", what: "Rapide, pour un son net.", kind: Kind::Listen, steps: 0, need: 0.5,
@@ -276,7 +276,7 @@ fn follow(mut c: std::process::Command, line: &mut dyn FnMut(&str) -> bool) -> R
         return Ok(());
     }
     let m = last.to_lowercase();
-    Err(if m.contains("memory") || m.contains("alloc") { "Mémoire insuffisante. Choisis une image plus petite ou ferme un logiciel gourmand.".into() } else { format!("Le moteur s'est arrêté. {}", last.trim()) })
+    Err(if m.contains("memory") || m.contains("alloc") { "Mémoire insuffisante. Choisis une image plus petite ou ferme un logiciel gourmand.".into() } else { format!("Le moteur s'est arrêté. {}", last.trim().trim_start_matches("error: ")) })
 }
 
 /// « 3/6 » dans une barre d'avancement de stable-diffusion.cpp.
@@ -323,7 +323,7 @@ pub fn paint_args(p: &Paint, at: &Path, out: &Path) -> Vec<String> {
 
 pub fn paint(s: &Studio, p: Paint) {
     s.start("image", "Image", move |t| {
-        let exe = engines::exe("sd", "sd-cli.exe").ok_or("Installe d'abord un modèle d'images.")?;
+        let exe = engines::ready(t, "sd", "sd-cli.exe")?.ok_or("Installe d'abord un modèle d'images.")?;
         let at = t.studio.has(&p.model).ok_or("Ce modèle n'est plus là.")?;
         t.note("Chargement du modèle");
         t.studio.free_memory(); // le modèle de texte et l'image se gêneraient
@@ -336,15 +336,10 @@ pub fn paint(s: &Studio, p: Paint) {
         let (mut drawing, mut finishing) = (false, false);
         let since = Instant::now();
         follow(c, &mut |l| {
-            if l.contains("sampling using") || l.contains("generating image") {
-                drawing = true;
-            }
-            if let Some((a, b)) = step(l).filter(|x| x.1 == p.steps as u64 || p.from.is_some()).filter(|_| drawing) {
-                t.edit(|j| (j.note, j.done, j.total) = ("Dessin".into(), a, b));
-                t.studio.0.ctx.request_repaint();
-            } else if !finishing && drawing && (l.contains("decoding") || l.contains("sampling completed")) {
-                finishing = true;
-                t.edit(|j| (j.note, j.done, j.total) = ("Finition".into(), 0, 0));
+            drawing |= l.contains("sampling started");
+            finishing |= l.contains("sample completed");
+            if let Some((a, b)) = step(l).filter(|_| drawing) {
+                t.edit(|j| (j.note, j.done, j.total) = (if finishing { "Finition" } else { "Dessin" }.into(), a, b));
                 t.studio.0.ctx.request_repaint();
             }
             !t.stopped()
@@ -359,19 +354,21 @@ pub fn paint(s: &Studio, p: Paint) {
 
 pub fn speak(s: &Studio, voice: String, text: String, speed: f32) {
     s.start("voix", "Voix", move |t| {
-        let exe = engines::exe("voix", "sherpa-onnx-offline-tts.exe").ok_or("Installe d'abord une voix.")?;
+        let dll = engines::ready(t, "voix", "sherpa-onnx-c-api.dll")?.ok_or("Installe d'abord une voix.")?;
         let at = t.studio.has(&voice).ok_or("Cette voix n'est plus là.")?;
-        let a = asset(&voice).ok_or("Voix inconnue.")?;
+        let a = asset(&voice).ok_or("Voix inconnue.")?.args(&at);
         t.note("Lecture du texte");
         let dir = out_dir(Kind::Voice);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let out = dir.join(format!("voix-{}.wav", stamp()));
-        let mut c = win::hidden(&exe);
-        c.args(a.args(&at)).arg(format!("--vits-length-scale={:.2}", 1.0 / speed.clamp(0.5, 2.0))).arg(format!("--num-threads={}", cstudio::os::physical_cores())).arg(format!("--output-filename={}", out.display()));
-        // « -- » n'est pas compris : un texte qui commence par un tiret passerait pour une option.
-        c.arg(text.trim().trim_start_matches('-').split_whitespace().collect::<Vec<_>>().join(" "));
+        let ask = base().join("voix.json");
+        std::fs::write(&ask, json!({"dll": dll, "dir": a[0], "model": a[1], "text": text.trim(), "speed": speed, "out": out}).to_string()).map_err(|e| e.to_string())?;
+        let mut c = win::hidden(std::env::current_exe().map_err(|e| e.to_string())?);
+        c.arg("--cstudio-voix").arg(&ask);
         let since = Instant::now();
-        follow(c, &mut |_| !t.stopped())?;
+        let r = follow(c, &mut |_| !t.stopped());
+        let _ = std::fs::remove_file(&ask);
+        r?;
         if !out.is_file() {
             return Err("Le moteur n'a rendu aucun son.".into());
         }
@@ -380,9 +377,107 @@ pub fn speak(s: &Studio, voice: String, text: String, speed: f32) {
     });
 }
 
+/// Processus à part : charge la bibliothèque de voix, lit le texte, écrit le fichier son.
+pub fn speak_process(file: &str) -> i32 {
+    let run = || -> Result<(), String> {
+        let v: Value = serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let f = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        // Chemins relatifs : la bibliothèque lit mal les dossiers accentués.
+        std::env::set_current_dir(f("dir")).map_err(|e| e.to_string())?;
+        let (sound, rate) = synth(Path::new(&f("dll")), &f("model"), &f("text"), v["speed"].as_f64().unwrap_or(1.0) as f32)?;
+        std::fs::write(f("out"), wav(&sound, rate)).map_err(|e| e.to_string())
+    };
+    run().map_or_else(
+        |e| {
+            eprintln!("error: {e}");
+            1
+        },
+        |()| 0,
+    )
+}
+
+/// SherpaOnnxOfflineTtsConfig de la version 1.13.8, seule version que nous installons.
+#[repr(C)]
+struct VoiceConfig {
+    model: *const i8,
+    lexicon: *const i8,
+    tokens: *const i8,
+    data_dir: *const i8,
+    noise_scale: f32,
+    noise_scale_w: f32,
+    length_scale: f32,
+    dict_dir: *const i8,
+    threads: i32,
+    debug: i32,
+    provider: *const i8,
+    /// Les autres familles de voix, inutilisées.
+    others: [usize; 43],
+    rule_fsts: *const i8,
+    max_sentences: i32,
+    rule_fars: *const i8,
+    silence_scale: f32,
+}
+const _: () = assert!(size_of::<VoiceConfig>() == 448);
+
+#[repr(C)]
+struct Sound {
+    samples: *const f32,
+    n: i32,
+    rate: i32,
+}
+
+fn synth(dll: &Path, model: &str, text: &str, speed: f32) -> Result<(Vec<f32>, u32), String> {
+    use std::ffi::{CString, c_void};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    use windows::core::{HSTRING, s};
+    let c = |t: &str| CString::new(t.replace('\0', " ")).map_err(|e| e.to_string());
+    let (model, tokens, data, cpu, text, none) = (c(model)?, c("tokens.txt")?, c("espeak-ng-data")?, c("cpu")?, c(text)?, c("")?);
+    let e = none.as_ptr();
+    let cfg = VoiceConfig {
+        model: model.as_ptr(), lexicon: e, tokens: tokens.as_ptr(), data_dir: data.as_ptr(), noise_scale: 0.667, noise_scale_w: 0.8, length_scale: 1.0, dict_dir: e,
+        threads: cstudio::os::physical_cores() as i32, debug: 0, provider: cpu.as_ptr(), others: [0; 43], rule_fsts: e, max_sentences: 1, rule_fars: e, silence_scale: 0.2,
+    };
+    // SAFETY: bibliothèque à l'empreinte vérifiée ; types repris de son en-tête c-api.h ; chaînes vivantes jusqu'à la fin.
+    unsafe {
+        let h = LoadLibraryExW(&HSTRING::from(dll), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("bibliothèque de voix : {}", e.message()))?;
+        let create = GetProcAddress(h, s!("SherpaOnnxCreateOfflineTts")).ok_or("bibliothèque de voix inattendue")?;
+        let generate = GetProcAddress(h, s!("SherpaOnnxOfflineTtsGenerate")).ok_or("bibliothèque de voix inattendue")?;
+        let create: unsafe extern "C" fn(*const VoiceConfig) -> *const c_void = std::mem::transmute(create);
+        let generate: unsafe extern "C" fn(*const c_void, *const i8, i32, f32) -> *const Sound = std::mem::transmute(generate);
+        let t = create(&cfg);
+        if t.is_null() {
+            return Err("cette voix n'a pas pu être chargée".into());
+        }
+        let r = generate(t, text.as_ptr(), 0, speed.clamp(0.5, 2.0));
+        if r.is_null() || (*r).n <= 0 || (*r).samples.is_null() {
+            return Err("rien à lire dans ce texte".into());
+        }
+        // Le processus s'arrête juste après : Windows reprend tout.
+        Ok((std::slice::from_raw_parts((*r).samples, (*r).n as usize).to_vec(), (*r).rate.max(1) as u32))
+    }
+}
+
+/// Son mono en 16 bits.
+fn wav(s: &[f32], rate: u32) -> Vec<u8> {
+    let n = (s.len() * 2) as u32;
+    let mut o = Vec::with_capacity(44 + s.len() * 2);
+    o.extend(b"RIFF");
+    o.extend((36 + n).to_le_bytes());
+    o.extend(b"WAVEfmt ");
+    o.extend(16u32.to_le_bytes());
+    o.extend([1, 0, 1, 0]);
+    o.extend(rate.to_le_bytes());
+    o.extend((rate * 2).to_le_bytes());
+    o.extend([2, 0, 16, 0]);
+    o.extend(b"data");
+    o.extend(n.to_le_bytes());
+    s.iter().for_each(|x| o.extend(((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
+    o
+}
+
 pub fn listen(s: &Studio, model: String, file: PathBuf) {
     s.start("ecoute", "Transcription", move |t| {
-        let exe = engines::exe("ecoute", "whisper-cli.exe").ok_or("Installe d'abord un modèle Whisper.")?;
+        let exe = engines::ready(t, "ecoute", "whisper-cli.exe")?.ok_or("Installe d'abord un modèle Whisper.")?;
         let at = t.studio.has(&model).ok_or("Ce modèle n'est plus là.")?;
         let a = asset(&model).ok_or("Modèle inconnu.")?;
         t.note("Écoute");
@@ -449,7 +544,7 @@ mod tests {
 
     #[test]
     fn follows_the_drawing() {
-        assert_eq!(step("  |=====>      | 3/6 - 2.10s/it"), Some((3, 6)));
+        assert_eq!(step("  |=====>      | 3/6 -   2.10s/it - ETA 00:07\u{1b}[K"), Some((3, 6)));
         assert_eq!(step("loading 3/6"), None);
     }
 
@@ -462,6 +557,12 @@ mod tests {
         }
         let p = Paint { model: "flux2-klein".into(), prompt: "un chat".into(), size: (512, 512), steps: 4, seed: 1, from: Some("C:\\x.png".into()), strength: 0.5 };
         assert!(paint_args(&p, Path::new("C:\\m"), Path::new("o.png")).contains(&"-r".to_owned()));
+    }
+
+    #[test]
+    fn writes_sound_files() {
+        let w = wav(&[0.0, 1.0, -2.0], 22050);
+        assert_eq!((w.len(), &w[..4], &w[46..50]), (50, &b"RIFF"[..], &[0xFF, 0x7F, 0x01, 0x80][..]));
     }
 
     #[test]

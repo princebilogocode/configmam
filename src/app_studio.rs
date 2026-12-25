@@ -44,6 +44,8 @@ pub struct Desk {
     pub dest: (String, [bool; 3]),
     erase: Option<(String, Instant)>,
     folder: Option<PathBuf>,
+    /// Boîte de choix ouverte : vrai pour un dossier.
+    picking: Option<(bool, std::sync::mpsc::Receiver<PathBuf>)>,
     free: (Instant, u64),
 }
 
@@ -73,8 +75,25 @@ impl Desk {
             dest: Default::default(),
             erase: None,
             folder: None,
+            picking: None,
             free: (Instant::now(), 0),
         }
+    }
+    fn choose(&mut self, folder: bool) {
+        if self.picking.is_none() {
+            self.picking = Some((folder, docs::pick(folder, self.studio.0.ctx.clone())));
+        }
+    }
+    /// Le fichier choisi, traité ensuite comme un fichier glissé dans la vue ouverte.
+    fn chosen(&mut self) -> Option<PathBuf> {
+        let (folder, r) = self.picking.take()?;
+        match r.try_recv() {
+            Ok(p) if folder => self.folder = Some(p),
+            Ok(p) => return Some(p).filter(|p| self.view != View::Image || docs::is_image(p)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.picking = Some((folder, r)),
+            Err(_) => {}
+        }
+        None
     }
     fn picture(&mut self, ctx: &Context, p: &Path, max: u32) -> Option<TextureHandle> {
         let at = p.metadata().and_then(|m| m.modified()).ok()?;
@@ -221,7 +240,8 @@ impl App {
                 std::thread::spawn(move || s.refresh());
             }
         }
-        for f in ui.ctx().input(|i| i.raw.dropped_files.clone()).into_iter().map(|f| f.path().to_owned()).filter(|f| f.is_file()) {
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for f in dropped.into_iter().map(|f| f.path().to_owned()).chain(self.desk.chosen()).filter(|f| f.is_file()) {
             match self.desk.view {
                 View::Voice => media::listen(&self.desk.studio, self.listener(), f),
                 View::Image if docs::is_image(&f) => self.desk.from = Some(f),
@@ -280,12 +300,20 @@ impl App {
 
     /// L'avancement d'une tâche, avec de quoi l'arrêter. Rend vrai si elle tourne.
     fn job_line(&self, ui: &mut Ui, key: &str) -> bool {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            self.job_lines(ui, key)
+        })
+        .inner
+    }
+    fn job_lines(&self, ui: &mut Ui, key: &str) -> bool {
         let p = pal(ui);
         let Some(j) = self.desk.studio.job(key) else { return false };
         match &j.state {
             State::Run => {
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
                 ui.horizontal(|ui| {
+                    ui.set_min_height(31.0);
                     let mut t = j.note.clone();
                     if j.total > 1 << 20 {
                         t += &format!(", {} sur {}", mem(j.done), mem(j.total));
@@ -354,6 +382,7 @@ impl App {
         let busy = lock(&live).busy;
 
         ui.horizontal(|ui| {
+            ui.set_min_height(31.0);
             if list.is_empty() {
                 ui.label(RichText::new("Aucun modèle installé").color(p.dim));
             } else {
@@ -484,9 +513,9 @@ impl App {
             let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             ui.add(TextEdit::multiline(&mut self.desk.input).id(id).frame(Frame::NONE).desired_rows(2).desired_width(f32::INFINITY).hint_text(RichText::new("Écris ta question").color(p.dim)));
             ui.horizontal(|ui| {
-                if ui.button("Joindre un fichier").clicked() && let Some(f) = docs::pick(false) {
+                if ui.button("Joindre un fichier").clicked() {
                     self.desk.errors.clear();
-                    self.join(f);
+                    self.desk.choose(false);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = !model.is_empty() && !self.desk.input.trim().is_empty();
@@ -644,6 +673,7 @@ impl App {
                 let usual = media::asset(&model).map_or(20, |a| a.steps);
                 let mut steps = if self.desk.steps == 0 { usual } else { self.desk.steps };
                 ui.horizontal(|ui| {
+                    ui.set_min_height(31.0);
                     ui.label("Étapes");
                     if ui.add(Slider::new(&mut steps, 1..=40)).on_hover_text(format!("{usual} conseillées pour ce modèle. Plus d'étapes, plus de détails et plus d'attente.")).changed() {
                         self.desk.steps = steps;
@@ -669,7 +699,7 @@ impl App {
                         }
                         None => {
                             if ui.button("Partir d'une image").clicked() {
-                                self.desk.from = docs::pick(false).filter(|f| docs::is_image(f));
+                                self.desk.choose(false);
                             }
                         }
                     }
@@ -683,7 +713,8 @@ impl App {
                     });
                 });
                 if self.job_line(ui, "image") && let Some(t) = self.desk.picture(ui.ctx(), &media::preview(), 512) {
-                    ui.add(Image::new(&t).max_size(vec2(360.0, 360.0)).corner_radius(8));
+                    let k = 360.0 / t.resolution_vec2().max_elem().max(1.0);
+                    ui.add(Image::new(&t).fit_to_exact_size(t.resolution_vec2() * k).corner_radius(8));
                 }
                 if let Some(j) = s.job("image").filter(|j| j.state == State::Done)
                     && let Some((path, time)) = j.note.split_once('\n')
@@ -711,6 +742,7 @@ impl App {
         self.asset_card(ui, h, Kind::Image, "Modèles d'images");
         card(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.set_min_height(31.0);
                 ui.label(RichText::new("Tu as déjà un modèle Stable Diffusion (.safetensors ou .gguf) ? Dépose-le dans ce dossier.").color(p.dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Ouvrir le dossier").clicked() {
@@ -864,8 +896,8 @@ impl App {
                     });
                     small(ui, "Fichiers wav, mp3, flac ou ogg. Tu peux aussi en glisser un ici.", p.dim);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(!s.running("ecoute"), Button::new("Choisir un fichier")).clicked() && let Some(f) = docs::pick(false) {
-                            media::listen(&s, cur.clone(), f);
+                        if ui.add_enabled(!s.running("ecoute"), Button::new("Choisir un fichier")).clicked() {
+                            self.desk.choose(false);
                         }
                     });
                 });
@@ -937,7 +969,7 @@ impl App {
                 row(ui, m.name, &sub, p.dim, 130.0, |ui| self.install_button(ui, &it, &f, h, &b));
             }
             let big = big_model();
-            if 18.6 + 1.5 > b.ram + b.vram {
+            if 18.6 + 1.5 > b.ram + b.vram && !list.iter().any(|m| m.id.to_lowercase().contains("qwen3-coder-30b") || m.id == big.id()) {
                 let f = install::with_disk(ai::estimate(&ai::Spec { params: 30.5, active: 3.3, size: 18.6, uses: ai::CODE, min_vram: 0.0, overhead: 0.4 }, &b, self.ctx_k), "Qwen3-Coder-30B-A3B");
                 row(ui, "Qwen3 Coder 30B", "Bien plus gros que ta mémoire : CStudio le répartit jusqu'au SSD. 18,6 Go à télécharger.", p.dim, 130.0, |ui| self.install_button(ui, &big, &f, h, &b));
             }
@@ -999,8 +1031,11 @@ impl App {
             d[top] = true;
             self.desk.dest = (key.clone(), d);
         }
-        Popup::menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let frame = Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(Margin::same(14)).shadow(ui.visuals().popup_shadow);
+        // Ni le style serré ni le texte justifié des menus : c'est un petit formulaire.
+        Popup::menu(&r).style(style::StyleModifier::default()).layout(Layout::top_down(Align::Min)).frame(frame).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(300.0);
+            ui.spacing_mut().item_spacing.y = 7.0;
             ui.label(RichText::new("Installer dans").font(semi(14.0)));
             for i in [CSTUDIO, install::OLLAMA, install::LMSTUDIO] {
                 let ok = here[i] && can[i];
@@ -1022,6 +1057,7 @@ impl App {
                 self.desk.free = (Instant::now(), studio::free_space(&s.dirs()[0]));
             }
             small(ui, format!("{} à télécharger une seule fois, {} libres sur {}.", gb(it.size), gb(self.desk.free.1 as f32 / 1e9), s.dirs()[0].components().next().map_or(String::new(), |c| c.as_os_str().to_string_lossy().into_owned())), p.dim);
+            ui.add_space(3.0);
             let any = self.desk.dest.1.iter().any(|x| *x);
             if ui.add_enabled(any, Button::new(RichText::new("Installer maintenant").color(p.bg)).fill(if any { p.brand } else { p.dim })).clicked() {
                 let (local, c) = (self.local.clone(), ui.ctx().clone());
@@ -1052,14 +1088,15 @@ impl App {
                 });
                 ui.add_space(4.0);
             };
+            // De droite à gauche : le premier choix est le plus à droite.
             line(ui, "Très gros modèles", "Rapide approche les parties secondaires et fait parfois une faute. Fidèle lit tout, bien plus lentement.", &mut |ui| {
                 ui.horizontal(|ui| segmented(ui, &mut g.tolerance, &[(0.3, "Rapide"), (0.2, "Équilibré"), (0.0, "Fidèle")]));
             });
             line(ui, "Mémoire laissée aux autres logiciels", "CStudio se fait plus petit dès qu'il reste moins que ça.", &mut |ui| {
-                ui.horizontal(|ui| segmented(ui, &mut g.keep, &[(0.5, "0,5 Go"), (1.0, "1 Go"), (2.0, "2 Go"), (4.0, "4 Go")]));
+                ui.horizontal(|ui| segmented(ui, &mut g.keep, &[(4.0, "4 Go"), (2.0, "2 Go"), (1.0, "1 Go"), (0.5, "0,5 Go")]));
             });
             line(ui, "Longueur de conversation", "Les outils de code demandent au moins 32K. Plus c'est long, plus il faut de mémoire.", &mut |ui| {
-                ui.horizontal(|ui| segmented(ui, &mut g.context, &[(8192, "8K"), (16384, "16K"), (32768, "32K"), (65536, "64K")]));
+                ui.horizontal(|ui| segmented(ui, &mut g.context, &[(65536, "64K"), (32768, "32K"), (16384, "16K"), (8192, "8K")]));
             });
             if !g.disks.is_empty() {
                 line(ui, "Disque des modèles", "Débit mesuré sur ce PC. Les modèles déjà installés restent où ils sont.", &mut |ui| {
@@ -1103,10 +1140,11 @@ impl App {
             ui.label(RichText::new("Outils de code").font(semi(15.0)));
             ui.label(RichText::new("Chaque outil s'ouvre branché sur ton modèle local, pour cette session seulement. Sa configuration habituelle ne change pas.").color(p.dim));
             ui.horizontal(|ui| {
+                ui.set_min_height(31.0);
                 ui.label("Dans le dossier");
                 let t = self.desk.folder.as_ref().map_or("Choisir".to_owned(), |f| shown(f));
-                if ui.button(t).clicked() && let Some(f) = docs::pick(true) {
-                    self.desk.folder = Some(f);
+                if ui.button(t).clicked() {
+                    self.desk.choose(true);
                 }
                 small(ui, if model.is_empty() { "Installe d'abord un modèle.".to_owned() } else { format!("avec {model}") }, p.dim);
             });
@@ -1149,6 +1187,7 @@ impl App {
             for (name, tail) in [("Compatible OpenAI", "/v1"), ("Compatible Anthropic", "")] {
                 let url = format!("http://127.0.0.1:{}{tail}", port.unwrap_or(11500));
                 ui.horizontal(|ui| {
+                    ui.set_min_height(31.0);
                     ui.label(name);
                     ui.label(RichText::new(&url).font(FontId::monospace(13.5)));
                     if ui.button(if self.just_copied(name) { "Copié" } else { "Copier" }).clicked() {

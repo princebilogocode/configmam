@@ -96,7 +96,7 @@ pub struct Inner {
     pub live: Mutex<Value>,
     seen: Mutex<Instant>,
     next: AtomicU64,
-    ctx: Context,
+    pub ctx: Context,
 }
 
 #[derive(Clone)]

@@ -208,25 +208,35 @@ pub fn passages(text: &str, question: &str, max: usize) -> (String, f32) {
 }
 
 /// Fenêtre « Ouvrir » de Windows.
-pub fn pick(folder: bool) -> Option<PathBuf> {
+///
+/// La boîte vit dans son propre fil et la fenêtre ne l'attend jamais : la boîte lui envoie des messages
+/// en s'ouvrant, et les deux se bloqueraient. Le choix arrive par le canal, qui se ferme si on annule.
+pub fn pick(folder: bool, ctx: eframe::egui::Context) -> std::sync::mpsc::Receiver<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    let (tx, rx) = std::sync::mpsc::channel();
+    // SAFETY: simple lecture de la fenêtre active de ce fil, passée comme nombre à l'autre.
+    let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }.0 as usize;
     std::thread::spawn(move || {
         // SAFETY: interfaces COM comptées ; la chaîne est copiée puis libérée.
-        unsafe {
+        let choose = || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let o = d.GetOptions().ok()?;
             d.SetOptions(o | FOS_FORCEFILESYSTEM | if folder { FOS_PICKFOLDERS } else { Default::default() }).ok()?;
-            d.Show(Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())).ok()?;
+            d.Show(Some(windows::Win32::Foundation::HWND(owner as *mut _))).ok()?;
             let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0.cast()));
             s.map(PathBuf::from)
+        };
+        if let Some(p) = choose() {
+            let _ = tx.send(p);
         }
-    })
-    .join()
-    .ok()?
+        drop(tx);
+        ctx.request_repaint();
+    });
+    rx
 }
 
 #[cfg(test)]

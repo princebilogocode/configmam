@@ -28,7 +28,8 @@ static PACKS: &[Pack] = &[
     pk("sd", "vulkan", sd!("sd-master-0a45f1e-bin-win-vulkan-x64.zip"), 32977078, "c5243240d92027d2b59e835e8e863d83bfad5494b2ba551707189767ef56b8f8"),
     pk("sd", "cuda12", sd!("sd-master-0a45f1e-bin-win-cuda12-x64.zip"), 450331959, "b5af0f0f6ef5e758646ff217bada1ac2a922890c9ffab1871120efcd1a9f51c7"),
     pk("sd", "cuda12", sd!("cudart-sd-bin-win-cu12-x64.zip"), 563452046, "fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d"),
-    pk("voix", "cpu", "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release.tar.bz2", 33731595, "111d4a471e049b65137bef589837f4fdcab4d4732cc4e4a7f2412f16063d41bc"),
+    // Pas la 2.x : elle ne sait plus convertir un texte français en phonèmes (espeak-ng en a été retiré).
+    pk("voix", "cpu", "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release.tar.bz2", 24805859, "6dffdc715a4465b989446a6105265d2cb345e7101591a17d35534b6758f6e8df"),
     pk("ecoute", "cpu", "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", 9168428, "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"),
 ];
 
@@ -60,9 +61,30 @@ pub fn size(kind: &str, variant: &str) -> u64 {
     PACKS.iter().filter(|p| p.kind == kind && p.variant == variant).map(|p| p.size).sum()
 }
 
+const VARIANTS: [&str; 4] = ["cuda13", "cuda12", "vulkan", "cpu"];
+
+fn home(kind: &str, v: &str) -> PathBuf {
+    base().join("moteurs").join(format!("{kind}-{v}"))
+}
+
+/// Contenu du marqueur : les empreintes des archives. Un moteur d'une autre version n'est donc plus reconnu.
+fn mark(kind: &str, v: &str) -> String {
+    PACKS.iter().filter(|p| p.kind == kind && p.variant == v).map(|p| p.sha).collect::<Vec<_>>().join("\n")
+}
+
 /// Dossier du moteur installé et son type.
 pub fn find(kind: &str) -> Option<(PathBuf, &'static str)> {
-    ["cuda13", "cuda12", "vulkan", "cpu"].into_iter().map(|v| (base().join("moteurs").join(format!("{kind}-{v}")), v)).find(|(d, _)| d.join("pret").is_file())
+    VARIANTS.into_iter().map(|v| (home(kind, v), v)).find(|(d, v)| std::fs::read_to_string(d.join("pret")).is_ok_and(|m| m == mark(kind, v)))
+}
+
+/// Le programme voulu, après remplacement du moteur si celui en place date d'une version précédente.
+pub fn ready(t: &Ticket, kind: &str, name: &str) -> Result<Option<PathBuf>, String> {
+    if find(kind).is_none()
+        && let Some(v) = VARIANTS.into_iter().find(|v| home(kind, v).join("pret").is_file())
+    {
+        get(t, kind, v)?;
+    }
+    Ok(exe(kind, name))
 }
 
 /// Chemin d'un programme du moteur, où que l'archive l'ait rangé.
@@ -70,7 +92,7 @@ pub fn exe(kind: &str, name: &str) -> Option<PathBuf> {
     let (d, _) = find(kind)?;
     let sub = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
     let dirs: Vec<PathBuf> = std::iter::once(d.clone()).chain(sub).collect();
-    dirs.iter().flat_map(|d| [d.join(name), d.join("bin").join(name)]).find(|p| p.is_file())
+    dirs.iter().flat_map(|d| [d.join(name), d.join("bin").join(name), d.join("lib").join(name)]).find(|p| p.is_file())
 }
 
 fn tar() -> PathBuf {
@@ -103,7 +125,10 @@ pub fn install(t: &Ticket, kind: &str, h: &Hw) -> Result<(), String> {
 
 fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
     let root = base().join("moteurs");
-    let dir = root.join(format!("{kind}-{v}"));
+    let dir = home(kind, v);
+    if dir.is_dir() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("L'ancien moteur est encore utilisé : {e}"))?;
+    }
     for p in PACKS.iter().filter(|p| p.kind == kind && p.variant == v) {
         let file = root.join(p.url.rsplit('/').next().unwrap_or("moteur.zip"));
         t.fetch(&format!("Téléchargement du moteur {}", label(v)), p.url, &file, p.size, Some(p.sha))?;
@@ -111,7 +136,7 @@ fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
         extract(&file, &dir)?;
         let _ = std::fs::remove_file(&file);
     }
-    std::fs::write(dir.join("pret"), "").map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("pret"), mark(kind, v)).map_err(|e| e.to_string())?;
     let (name, args): (&str, &[&str]) = match kind {
         "llama" => ("llama-server.exe", &["--list-devices"]),
         "sd" => ("sd-cli.exe", &["--list-devices"]),
