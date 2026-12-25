@@ -92,7 +92,7 @@ L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans
 
 ## Règles du nettoyage en profondeur
 
-`path_ok` et `key_ok` dans `src/installed.rs` sont les barrières : jamais une racine, Windows, un dossier partagé, les documents de l'utilisateur, ni le dossier d'un autre logiciel. L'instance administrateur les revérifie. Un reste n'est proposé que si son nom correspond exactement. Le registre est exporté dans `%LOCALAPPDATA%\configmam\sauvegardes` avant toute suppression ; si l'export échoue, rien n'est supprimé.
+`path_ok` et `key_ok` dans `src/installed.rs` sont les barrières : jamais une racine, Windows, un dossier partagé, les documents de l'utilisateur, ni le dossier d'un autre logiciel. L'instance administrateur les revérifie. Un chemin qui passe par une jonction est refusé, et les dossiers parents sont verrouillés pendant la suppression. Un reste n'est proposé que si son nom correspond exactement. Le registre est exporté dans `%LOCALAPPDATA%\configmam\sauvegardes` avant toute suppression ; si l'export échoue, rien n'est supprimé.
 
 ## Comment la vitesse est estimée
 

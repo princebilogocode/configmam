@@ -437,12 +437,38 @@ pub fn path_ok(p: &Path) -> bool {
     usable(&norm(&p.file_name().unwrap_or_default().to_string_lossy()))
 }
 
+/// Aucun élément du chemin n'est une jonction ou un lien : `path_ok` juge le texte, il faut que le disque dise pareil.
+fn no_link(p: &Path) -> bool {
+    p.ancestors().filter(|a| a.parent().is_some()).all(|a| a.symlink_metadata().map_or(true, |m| !is_link(&m)))
+}
+
+/// Ouvre tous les dossiers parents sans permettre de les renommer ou de les supprimer, puis revérifie le chemin réel.
+/// Tant que ces fichiers restent ouverts, personne ne peut glisser une jonction sous une suppression administrateur.
+fn hold_parents(p: &Path) -> Option<Vec<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut held = Vec::new();
+    for a in p.ancestors().skip(1).filter(|a| a.parent().is_some()) {
+        // FILE_LIST_DIRECTORY : sans droit de lecture, Windows ignore le mode de partage.
+        // Partage lecture et écriture, pas suppression ; BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+        let f = std::fs::OpenOptions::new().access_mode(0x1 | 0x80).share_mode(0x3).custom_flags(0x0200_0000 | 0x0020_0000).open(a).ok()?;
+        if is_link(&f.metadata().ok()?) {
+            return None;
+        }
+        held.push(f);
+    }
+    let real = std::fs::canonicalize(p).ok()?;
+    let real = real.to_string_lossy();
+    let real = Path::new(real.strip_prefix(r"\\?\").unwrap_or(&real));
+    (no_link(p) && same(real, p) && path_ok(real)).then_some(held)
+}
+
 /// Le dossier est-il réservé à ce logiciel ? Non s'il en contient un autre ou s'il est partagé.
 fn dir_is_own(d: &Path, s: &Soft, all: &[Soft]) -> bool {
     if s.is_store() {
         return true;
     }
     path_ok(d)
+        && no_link(d)
         && !std::env::current_exe().is_ok_and(|e| under(&e, d) && !s.is_self())
         && !all.iter().any(|o| o.id() != s.id() && o.dir.as_ref().is_some_and(|x| same(x, d) || under(x, d) || under(d, x)))
         && {
@@ -525,7 +551,7 @@ fn candidates(s: &Soft, all: &[Soft]) -> Vec<(PathBuf, bool)> {
     }
     out.extend(dots.into_iter().map(|d| (d.0, false)));
     out.retain(|(p, _)| {
-        path_ok(p)
+        path_ok(p) && no_link(p)
             && !all.iter().any(|o| o.id() != s.id() && o.dir.as_ref().is_some_and(|d| same(d, p) || under(d, p) || under(p, d)))
             && !std::env::current_exe().is_ok_and(|e| under(&e, p))
     });
@@ -648,7 +674,7 @@ fn shortcuts(dir: &Path, out: &mut Vec<Item>) {
                     let u: Vec<u16> = b.get(o..).unwrap_or_default().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                     String::from_utf16_lossy(&u).to_lowercase().contains(&needle)
                 };
-                if (ansi || wide(0) || wide(1)) && path_ok(&p) {
+                if (ansi || wide(0) || wide(1)) && path_ok(&p) && no_link(&p) {
                     out.push(Item { kind: Kind::File, path: p.to_string_lossy().into_owned(), size: b.len() as u64, sure: true });
                 }
             }
@@ -748,6 +774,7 @@ fn remove(i: &Item, bin: bool) -> bool {
             if is_link(&m) {
                 return false;
             }
+            let Some(_held) = hold_parents(p) else { return false };
             if bin {
                 recycle(p)
             } else if m.is_dir() {
@@ -882,6 +909,33 @@ mod tests {
         for good in [l.join("Obsidian"), l.join(r"Programs\Canva"), env("ProgramFiles").join("VideoLAN"), h.join(".ollama"), l.join(r"Google\Chrome")] {
             assert!(path_ok(&good), "refusé à tort : {}", good.display());
         }
+    }
+
+    #[test]
+    fn refuses_a_junction_above_the_target() {
+        let b = env("LOCALAPPDATA").join("ConfigmamJonctionTest");
+        let _ = std::fs::remove_dir_all(&b);
+        let target = b.join("vrai").join("Zorglub");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("precieux.txt"), "x").unwrap();
+        let j = b.join("faux");
+        assert!(win::hidden("cmd.exe").args(["/c", "mklink", "/J"]).arg(&j).arg(b.join("vrai")).output().unwrap().status.success());
+        let by_link = j.join("Zorglub");
+        assert!(path_ok(&by_link), "le texte seul ne voit pas la jonction");
+        assert!(!no_link(&by_link) && hold_parents(&by_link).is_none());
+        let item = |p: &Path| Item { kind: Kind::Dir, path: p.to_string_lossy().into_owned(), size: 0, sure: true };
+        assert!(!remove(&item(&by_link), false));
+        assert!(target.join("precieux.txt").is_file());
+        // Pendant la suppression, le parent ne peut pas être remplacé.
+        let held = hold_parents(&target).unwrap();
+        assert!(std::fs::rename(b.join("vrai"), b.join("autre")).is_err());
+        drop(held);
+        assert!(remove(&item(&target), false) && !target.exists());
+        // La Corbeille passe par le Shell : elle doit marcher aussi avec les parents verrouillés.
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(remove(&item(&target), true) && !target.exists());
+        std::fs::remove_dir(&j).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
