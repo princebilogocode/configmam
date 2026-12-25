@@ -60,10 +60,10 @@ Essayés avec Bonsai 2 4B sur la machine de référence, une question courte dan
 |---|---|---|
 | Codex 0.166 | Réponse juste | 5 min 33 s |
 | DeepSeek Harness 0.2.2 (application de bureau) | Réponse juste | 8 min 18 s |
-| opencode 1.19 | Réponse juste avant l'allègement des réglages, incomplète (« Où ») après | 18 min 21 s, puis 5 min 59 s |
+| opencode 1.19 | 2 réponses justes sur 4 essais, les autres incomplètes ou mal formées | 6 min environ, puis 8 à 14 s |
 | Claude Code 2.1 | Fichier demandé créé, message final non attendu | plus de 4 min 30 s |
 
-Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tokens).
+Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tokens). CStudio garde cette lecture en mémoire : les questions suivantes répondent bien plus vite. Un modèle de 4 milliards de paramètres reste irrégulier dans ce rôle.
 
 ## Limites
 
