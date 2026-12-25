@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>configmam : les IA que ton PC peut lancer</title>
+<meta name="description" content="Application Windows gratuite et open source. Elle lit ta configuration, montre les IA que ton PC peut lancer en local, les installe, et surveille chaque logiciel en direct.">
+<meta property="og:title" content="configmam : les IA que ton PC peut lancer">
+<meta property="og:description" content="Gratuit, open source, 4 Mo à télécharger. Pour Windows 10 et 11.">
+<meta property="og:image" content="https://princebilogocode.github.io/configmam/media/partage.png">
+<meta name="theme-color" content="#dfe9e6">
+<link rel="icon" href="icone.svg" type="image/svg+xml">
+<link rel="preload" href="archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="barre" aria-label="Principale">
+  <a class="logo" href="#haut"><img src="logo.svg" alt="configmam" width="137" height="28"></a>
+  <a class="lien" href="#film">Démonstration</a>
+  <a class="lien" href="#visite">Visite</a>
+  <a class="lien" href="https://github.com/princebilogocode/configmam">Code source</a>
+  <a class="bouton" href="#prendre">Télécharger</a>
+</nav>
+
+<main id="haut">
+<header class="accueil">
+  <div class="tete">
+    <h1>Quelles IA ton PC <span class="nb">peut-il</span> lancer&nbsp;?</h1>
+    <div>
+      <p class="grand">Une IA doit tenir dans la mémoire. configmam mesure la tienne, trie les modèles qui passent et les lance pour toi.</p>
+      <div class="actions">
+        <a class="bouton" href="https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe">Télécharger pour Windows</a>
+        <span class="note">4 Mo, gratuit, open source</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="regle" role="group" aria-label="Essaie avec ta mémoire">
+    <div class="piste">
+      <div class="seg v">VRAM</div><div class="seg r">RAM</div><div class="seg w">Windows</div>
+      <button class="poignee" id="p-vram" role="slider" aria-label="Mémoire de la carte graphique" aria-valuemin="0" aria-valuemax="24"><span></span></button>
+      <button class="poignee" id="p-ram" role="slider" aria-label="Mémoire vive" aria-valuemin="8" aria-valuemax="32"><span></span></button>
+    </div>
+    <ul class="modeles"></ul>
+    <p class="note">Tire les deux poignées pour les régler sur ton PC. Chaque barre est un modèle, à la même échelle que ta mémoire. Les vitesses sont estimées pour une carte NVIDIA courante ; l'application, elle, lit les débits de ta machine.</p>
+  </div>
+</header>
+
+<section class="film" id="film">
+  <h2>Du clic à la première réponse</h2>
+  <p class="grand">Filmé sur un portable de 2016 : Core i7-6820HQ, 16 Go de RAM, Quadro M1000M de 2 Go. Les attentes sont accélérées, et le temps réel est indiqué.</p>
+  <div class="deux">
+    <ol class="scenes">
+<li><button data-t="0" aria-pressed="false"><b>Installer Ollama</b><span>Un clic dans configmam. 13 minutes en réel, dont près de 6 de téléchargement.</span></button></li>
+        <li><button data-t="20.5" aria-pressed="false"><b>Choisir un modèle</b><span>Qwen 2.5 abliterated 0.5B, le plus rapide des trois essayés : 47 tokens par seconde.</span></button></li>
+        <li><button data-t="31" aria-pressed="false"><b>Le lancer</b><span>0,4 Go à télécharger. 46 secondes en réel avant la première question.</span></button></li>
+        <li><button data-t="36" aria-pressed="false"><b>Poser quatre questions</b><span>Réponses à vitesse réelle. Un modèle aussi petit fait des erreurs, laissées telles quelles.</span></button></li>
+        <li><button data-t="79.9" aria-pressed="false"><b>Désinstaller en profondeur</b><span>Dossiers et registre compris, sur un logiciel créé pour l'essai.</span></button></li>
+    </ol>
+    <video src="media/demo.mp4" poster="media/demo.webp" width="1474" height="1024" controls muted playsinline preload="metadata" aria-label="Installation d'Ollama puis discussion avec un modèle local"></video>
+  </div>
+</section>
+
+<section id="visite">
+  <h2>Tout ce qui se passe dans ta machine</h2>
+  <div class="onglets" role="tablist" aria-label="Pages de l'application">
+    <button role="tab" id="o1" aria-controls="v1" aria-selected="true">En direct</button>
+    <button role="tab" id="o2" aria-controls="v2" aria-selected="false" tabindex="-1">Logiciels</button>
+    <button role="tab" id="o3" aria-controls="v3" aria-selected="false" tabindex="-1">Installer</button>
+    <button role="tab" id="o4" aria-controls="v4" aria-selected="false" tabindex="-1">Ma machine</button>
+    <button role="tab" id="o5" aria-controls="v5" aria-selected="false" tabindex="-1">Hugging Face</button>
+  </div>
+  <div class="vue" role="tabpanel" id="v1" aria-labelledby="o1">
+    <img src="media/direct.webp" alt="Page En direct : processeur, mémoire, carte graphique et disque avec leurs courbes" width="1475" height="950">
+    <div><h3>Qui ralentit ton PC, à la seconde près</h3><p>Processeur, mémoire, carte graphique, disque et réseau. Sous chaque courbe, les logiciels qui consomment le plus.</p></div>
+  </div>
+  <div class="vue" role="tabpanel" id="v2" aria-labelledby="o2" hidden>
+    <img src="media/logiciels.webp" alt="Page Logiciels avec le menu du clic droit ouvert sur Arrêter complètement" width="1475" height="950" loading="lazy">
+    <div><h3>Un clic droit arrête tout</h3><p>Le logiciel s'arrête avec ses tâches de fond. Tu vois la liste avant de confirmer, et les processus vitaux de Windows sont protégés.</p></div>
+  </div>
+  <div class="vue" role="tabpanel" id="v3" aria-labelledby="o3" hidden>
+    <img src="media/installer.webp" alt="Page Installer : logiciels triés par place occupée" width="1475" height="950" loading="lazy">
+    <div><h3>La vraie place de chaque logiciel</h3><p>Programme et données compris. Trie par taille, par nom ou par date, puis désinstalle ce qui ne sert plus.</p></div>
+  </div>
+  <div class="vue" role="tabpanel" id="v4" aria-labelledby="o4" hidden>
+    <img src="media/machine.webp" alt="Page Ma machine : processeur, graphismes, mémoire et stockage" width="1475" height="950" loading="lazy">
+    <div><h3>Ta fiche technique, prête à copier</h3><p>Processeur, cartes graphiques, barrettes de mémoire et disques. Un bouton copie le tout pour demander de l'aide.</p></div>
+  </div>
+  <div class="vue" role="tabpanel" id="v5" aria-labelledby="o5" hidden>
+    <img src="media/huggingface.webp" alt="Recherche Hugging Face avec le verdict de chaque modèle" width="1475" height="950" loading="lazy">
+    <div><h3>Hugging Face, trié pour ta machine</h3><p>La recherche est en direct. Chaque modèle affiche sa vitesse estimée et la version à prendre. Le catalogue Ollama compte plus de 600 modèles, dont les abliterated, modifiés pour ne plus refuser de répondre.</p></div>
+  </div>
+</section>
+
+<section class="nettoyage">
+  <div class="deux">
+    <div>
+      <h2>Désinstaller sans laisser de traces</h2>
+      <ol>
+        <li>Le désinstalleur officiel du logiciel passe en premier.</li>
+        <li>configmam cherche ce qui reste : dossiers, données, raccourcis, registre.</li>
+        <li>Tu coches ce qui doit partir. Rien n'est supprimé avant.</li>
+        <li>Les fichiers vont à la Corbeille et le registre est sauvegardé, pour revenir en arrière.</li>
+      </ol>
+    </div>
+    <img src="media/nettoyage.webp" alt="Liste des dossiers et clés de registre restants, avec une case à cocher pour chacun" width="1475" height="950" loading="lazy">
+  </div>
+</section>
+
+<section class="leger">
+  <p class="enorme">Écrit en Rust, configmam occupe 6 Mo sur le disque, 60 Mo en mémoire et 0,2 % du processeur. Il&nbsp;ne&nbsp;collecte rien.</p>
+  <p class="note" style="margin-top:1.4rem">Mesuré sur le portable de la démonstration. L'application va sur Internet seulement pour chercher dans Hugging Face et pour installer ce que tu demandes.</p>
+</section>
+
+<section class="prendre" id="prendre">
+  <h2>Installe configmam</h2>
+  <p class="grand">Pour Windows 10 et 11, 64 bits. Sans compte et sans droits administrateur.</p>
+  <div class="actions"><a class="bouton" href="https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe">Télécharger l'installateur</a> <a href="https://github.com/princebilogocode/configmam/releases">Toutes les versions</a></div>
+  <p style="margin-top:1.6rem">L'installateur n'est pas encore signé. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ».</p>
+</section>
+</main>
+<footer><span>configmam, sous licence MIT</span><a href="https://github.com/princebilogocode/configmam">Code source sur GitHub</a><a href="https://github.com/princebilogocode/configmam/issues">Signaler un problème</a></footer>
+<script src="app.js?1"></script>
+</body>
+</html>

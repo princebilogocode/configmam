@@ -1,0 +1,113 @@
+<img src="docs/logo.svg" alt="configmam" width="260">
+
+Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine, trie les modèles qui tiennent dans sa mémoire et les lance avec Ollama. Il montre aussi, en direct, quel logiciel utilise quoi, et désinstalle les logiciels avec leurs restes.
+
+Application Windows native, écrite en Rust. Gratuite, sous licence MIT.
+
+**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (4 Mo, sans droits administrateur) ou [voir le site](https://princebilogocode.github.io/configmam/)
+
+L'installateur n'est pas signé. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ».
+
+## Démonstration
+
+[![Installation d'Ollama, choix d'un modèle, puis quatre questions](docs/media/demo.gif)](https://princebilogocode.github.io/configmam/#film)
+
+Essai réel, filmé sur un portable Core i7-6820HQ avec 16 Go de RAM et une Quadro M1000M de 2 Go. Les attentes sont accélérées et leur durée réelle est écrite à l'image. [Vidéo complète](https://princebilogocode.github.io/configmam/#film).
+
+1. Un clic sur « Installer » devant Ollama : 13 minutes, dont près de 6 de téléchargement (2,1 Go).
+2. Un clic sur « Lancer » devant Qwen 2.5 abliterated 0.5B : 46 secondes avant la première question.
+3. Quatre questions posées en français.
+
+Trois petits modèles « abliterated » ont été chronométrés sur cette machine, avec la même question posée trois fois :
+
+| Modèle Ollama | Vitesse mesurée |
+|---|---|
+| `huihui_ai/qwen2.5-abliterate:0.5b` | 47 tokens/s |
+| `huihui_ai/qwen3-abliterated:0.6b` | 31 tokens/s |
+| `huihui_ai/gemma3-abliterated:270m` | 26 tokens/s |
+
+![Les réponses du modèle dans le terminal](docs/media/reponses.webp)
+
+Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Python est juste, mais le résultat annoncé (« dlrow ,Wnoll ») est faux. « Abliterated » veut dire que le modèle a été modifié pour ne plus refuser de répondre : ses réponses n'ont plus de garde-fous.
+
+## Ce que fait configmam
+
+**En direct.** Processeur, mémoire, carte graphique, disque et réseau, avec les logiciels qui consomment le plus.
+
+![Page En direct](docs/media/direct.webp)
+
+**Logiciels.** Un clic droit arrête un logiciel avec toutes ses tâches de fond.
+
+![Menu du clic droit sur un logiciel](docs/media/logiciels.webp)
+
+**Installer.** Tous les logiciels installés, triés par place occupée. La désinstallation en profondeur cherche ensuite les dossiers et clés de registre oubliés, et te montre la liste avant de supprimer.
+
+![Page des logiciels installés](docs/media/installer.webp)
+![Liste des restes trouvés après une désinstallation](docs/media/nettoyage.webp)
+
+**Ma machine.** La fiche technique complète.
+
+![Page Ma machine](docs/media/machine.webp)
+
+**IA en local.** Les modèles et les logiciels adaptés à ta machine, le catalogue Ollama et la recherche dans Hugging Face.
+
+![Page IA en local](docs/media/ia.webp)
+![Recherche dans Hugging Face](docs/media/huggingface.webp)
+
+Les captures masquent les logiciels personnels de la machine de test.
+
+## Compiler
+
+```powershell
+cargo test
+cargo build --release
+```
+
+Pour produire l'installateur publié (Inno Setup 6 et Git Bash requis) : `bash outils/livrer.sh`. Le script efface les chemins personnels de l'exécutable et s'arrête s'il en reste.
+
+L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans droits administrateur.
+
+`configmam.exe --page ia` ouvre directement une page (`direct`, `logiciels`, `installer`, `machine`, `ia`, `modeles`, `huggingface`).
+
+## Code
+
+| Fichier | Rôle |
+|---|---|
+| `src/sys.rs` | Mesures en direct : un appel noyau pour tous les processus, compteurs PDH pour GPU, disque et réseau |
+| `src/hw.rs` | Fiche technique, lue une fois au démarrage |
+| `src/ai.rs` | Catalogue de modèles, estimation, détection d'Ollama, Strata, Pinokio, etc. |
+| `src/catalogue.rs` | Bibliothèque Ollama complète et modèles « abliterated », **généré** par `outils/maj_catalogue.py` |
+| `src/hf.rs` | Recherche en direct dans Hugging Face |
+| `src/setup.rs` | Installation et ouverture des logiciels d'IA avec winget |
+| `src/procs.rs` | Arrêt d'un logiciel et de ses tâches de fond |
+| `src/installed.rs` | Logiciels installés, tailles, désinstallation, nettoyage des restes |
+| `src/win.rs` | Lancement de programmes, élévation, HTTPS par WinHTTP |
+| `src/essai.rs` | Rejoue les clics écrits dans un fichier (`CONFIGMAM_ESSAI`) pour filmer les démonstrations, absent de la version livrée |
+| `src/app*.rs`, `src/theme.rs` | Les pages, les couleurs, les composants |
+| `assets/logo/build_logo.py` | Génère tous les SVG du logo |
+
+## Mettre à jour les modèles
+
+`python outils/maj_catalogue.py` relit la bibliothèque Ollama et réécrit `src/catalogue.rs`. La table `MODELS` de `src/ai.rs` est la sélection qui sert aux recommandations ; elle se modifie à la main.
+
+## Règles du nettoyage en profondeur
+
+`path_ok` et `key_ok` dans `src/installed.rs` sont les barrières : jamais une racine, Windows, un dossier partagé, les documents de l'utilisateur, ni le dossier d'un autre logiciel. L'instance administrateur les revérifie. Un reste n'est proposé que si son nom correspond exactement. Le registre est exporté dans `%LOCALAPPDATA%\configmam\sauvegardes` avant toute suppression ; si l'export échoue, rien n'est supprimé.
+
+## Comment la vitesse est estimée
+
+Pour écrire un token, la machine relit les poids actifs du modèle. La vitesse vaut donc environ `débit mémoire × 0,6 ÷ (taille lue + 0,6 Go)`, en séparant la part sur la carte graphique et la part en RAM. Les 0,6 Go représentent le travail fixe de chaque token ; ils sont calés sur les trois mesures ci-dessus et l'écart atteint 60 % sur la plus défavorable. C'est un ordre de grandeur. Pour NVIDIA, le débit vient du pilote ; pour AMD et Intel, d'une table de valeurs publiées.
+
+## Limites connues
+
+- Les processus protégés (antivirus, système) ne peuvent pas être arrêtés.
+- Les restes rangés sous un nom sans rapport avec le logiciel ne sont pas trouvés.
+- La taille des modèles Hugging Face est estimée d'après leur nom, puis exacte dans « Voir les versions ».
+- La température du processeur n'est pas affichée : Windows ne la donne pas sans pilote noyau.
+- Le réseau est mesuré pour la machine entière, pas par logiciel : cela demanderait les droits administrateur.
+- La colonne « E/S » d'un logiciel compte toutes ses lectures et écritures, y compris le cache et les échanges entre processus.
+- L'exécutable n'est pas signé : SmartScreen peut avertir au premier lancement sur un autre PC.
+
+## Licence
+
+[MIT](LICENSE)
