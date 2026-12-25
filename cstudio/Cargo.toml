@@ -1,0 +1,13 @@
+[package]
+name = "cstudio"
+version = "0.1.0"
+edition = "2024"
+description = "Moteur d'IA locale pour PC ordinaires : modèles à experts répartis entre GPU, RAM et SSD"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security"]

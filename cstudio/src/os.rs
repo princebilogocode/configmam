@@ -1,0 +1,145 @@
+//! Ce que le moteur demande à Windows : mémoire, priorité, lectures sans tampon.
+
+use std::ffi::c_void;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use windows::Win32::Foundation::{ERROR_HANDLE_EOF, HANDLE};
+use windows::Win32::Storage::FileSystem::ReadFile;
+use windows::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use windows::Win32::System::SystemInformation::{GetLogicalProcessorInformation, GlobalMemoryStatusEx, MEMORYSTATUSEX, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+
+pub const PAGE: usize = 4096;
+
+pub fn background_priority() {
+    // SAFETY: agit sur le fil courant ; un refus est sans conséquence.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// (mémoire disponible, mémoire totale) en octets.
+pub fn memory() -> (u64, u64) {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: structure dimensionnée ci-dessus.
+    match unsafe { GlobalMemoryStatusEx(&mut m) } {
+        // Sans fichier d'échange suffisant, une réservation échoue même s'il reste de la mémoire physique.
+        Ok(()) => (m.ullAvailPhys.min(m.ullAvailPageFile), m.ullTotalPhys),
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn physical_cores() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let size = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let mut v = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); 1024];
+    let mut len = (v.len() * size) as u32;
+    // SAFETY: `len` annonce la taille réelle du tampon.
+    if unsafe { GetLogicalProcessorInformation(Some(v.as_mut_ptr()), &mut len) }.is_err() {
+        return logical.div_ceil(2);
+    }
+    v[..len as usize / size].iter().filter(|i| i.Relationship == RelationProcessorCore).count().clamp(1, logical)
+}
+
+/// Zone de mémoire alignée sur une page, rendue à Windows dès qu'elle est libérée.
+pub struct Region {
+    p: *mut u8,
+    len: usize,
+}
+// SAFETY: une zone n'a qu'un propriétaire ; le partage suit les règles de `&` et `&mut`.
+unsafe impl Send for Region {}
+unsafe impl Sync for Region {}
+impl Region {
+    pub fn new(len: usize) -> Option<Region> {
+        let len = len.max(1).next_multiple_of(PAGE);
+        // SAFETY: demande une zone neuve.
+        let p = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        (!p.is_null()).then_some(Region { p, len })
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn ptr(&self) -> *mut u8 {
+        self.p
+    }
+}
+impl std::ops::Deref for Region {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: zone réservée, remplie de zéros par Windows.
+        unsafe { std::slice::from_raw_parts(self.p, self.len) }
+    }
+}
+impl std::ops::DerefMut for Region {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: idem, accès exclusif.
+        unsafe { std::slice::from_raw_parts_mut(self.p, self.len) }
+    }
+}
+impl Drop for Region {
+    fn drop(&mut self) {
+        // SAFETY: adresse rendue par VirtualAlloc.
+        unsafe {
+            let _ = VirtualFree(self.p.cast::<c_void>(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Fichier lu sans passer par le cache de Windows : la lecture d'un gros modèle ne chasse rien de la mémoire.
+pub struct Direct(std::fs::File);
+impl Direct {
+    pub fn open(p: &Path) -> std::io::Result<Direct> {
+        // FILE_FLAG_NO_BUFFERING
+        std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000).open(p).map(Direct)
+    }
+    /// Lit `buf.len()` octets ; position, taille et adresse sont des multiples de 4096. La fin du fichier peut couper court.
+    pub fn read(&self, at: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        debug_assert!(at % PAGE as u64 == 0 && buf.len() % PAGE == 0 && buf.as_ptr() as usize % PAGE == 0);
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = at + done as u64;
+            let mut o = OVERLAPPED {
+                Anonymous: OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0 { Offset: pos as u32, OffsetHigh: (pos >> 32) as u32 } },
+                ..Default::default()
+            };
+            let mut n = 0;
+            // SAFETY: fichier synchrone, tampon et structure vivants pendant l'appel.
+            match unsafe { ReadFile(HANDLE(self.0.as_raw_handle()), Some(&mut buf[done..]), Some(&mut n), Some(&mut o)) } {
+                Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => break,
+                Err(e) => return Err(std::io::Error::other(e.message())),
+                Ok(()) if n == 0 => break,
+                Ok(()) => done += n as usize,
+            }
+            if n as usize % PAGE != 0 {
+                break; // fin du fichier
+            }
+        }
+        Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_like_a_normal_file() {
+        let p = std::env::temp_dir().join(format!("cstudio-lecture-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 >> 3) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let f = Direct::open(&p).unwrap();
+        let mut r = Region::new(65536).unwrap();
+        assert_eq!(f.read(4096, &mut r).unwrap(), 65536);
+        assert_eq!(&r[..], &data[4096..4096 + 65536]);
+        assert_eq!(f.read(65536, &mut r).unwrap(), 100_000 - 65536);
+        assert_eq!(&r[..100_000 - 65536], &data[65536..]);
+        drop(f);
+        std::fs::remove_file(p).unwrap();
+        assert!((1..=512).contains(&physical_cores()) && memory().1 > 1 << 30);
+    }
+}

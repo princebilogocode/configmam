@@ -1,0 +1,217 @@
+//! Lecture d'un fichier GGUF : en-tête, métadonnées, emplacement des tenseurs. Aucun poids n'est chargé ici.
+
+use crate::quant::Ty;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub enum Val {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Strs(Vec<String>),
+    Ints(Vec<i64>),
+    Floats(Vec<f32>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Tensor {
+    pub dims: Vec<usize>,
+    /// Numéro brut du format ; `ty()` rend None s'il n'est pas géré.
+    pub raw: u32,
+    pub file: usize,
+    pub offset: u64,
+}
+impl Tensor {
+    pub fn ty(&self) -> Option<Ty> {
+        Ty::from_gguf(self.raw)
+    }
+    pub fn len(&self) -> usize {
+        self.dims.iter().product()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+pub struct Gguf {
+    pub files: Vec<PathBuf>,
+    pub meta: HashMap<String, Val>,
+    pub tensors: HashMap<String, Tensor>,
+    /// Fin des métadonnées du premier fichier.
+    pub meta_end: u64,
+}
+
+fn bad(m: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m.into())
+}
+
+struct Rd<R>(R);
+impl<R: Read> Rd<R> {
+    fn n<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut b = [0; N];
+        self.0.read_exact(&mut b)?;
+        Ok(b)
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.n()?))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.n()?))
+    }
+    /// Taille annoncée par le fichier : bornée, car un fichier abîmé ferait réserver des gigaoctets.
+    fn len(&mut self, max: u64) -> io::Result<usize> {
+        let n = self.u64()?;
+        if n > max { Err(bad("taille incohérente dans le fichier GGUF")) } else { Ok(n as usize) }
+    }
+    fn str(&mut self) -> io::Result<String> {
+        let mut b = vec![0; self.len(1 << 26)?];
+        self.0.read_exact(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+    fn val(&mut self, t: u32) -> io::Result<Val> {
+        Ok(match t {
+            0 => Val::Int(self.n::<1>()?[0] as i64),
+            1 => Val::Int(self.n::<1>()?[0] as i8 as i64),
+            2 => Val::Int(u16::from_le_bytes(self.n()?) as i64),
+            3 => Val::Int(i16::from_le_bytes(self.n()?) as i64),
+            4 => Val::Int(self.u32()? as i64),
+            5 => Val::Int(self.u32()? as i32 as i64),
+            6 => Val::Float(f32::from_le_bytes(self.n()?) as f64),
+            7 => Val::Bool(self.n::<1>()?[0] != 0),
+            8 => Val::Str(self.str()?),
+            9 => {
+                let t = self.u32()?;
+                let n = self.len(1 << 26)?;
+                match t {
+                    8 => Val::Strs((0..n).map(|_| self.str()).collect::<io::Result<_>>()?),
+                    6 | 12 => Val::Floats(
+                        (0..n)
+                            .map(|_| self.val(t).map(|v| if let Val::Float(f) = v { f as f32 } else { 0.0 }))
+                            .collect::<io::Result<_>>()?,
+                    ),
+                    9 => return Err(bad("tableau de tableaux non géré")),
+                    _ => Val::Ints(
+                        (0..n)
+                            .map(|_| {
+                                self.val(t).map(|v| match v {
+                                    Val::Int(i) => i,
+                                    Val::Bool(b) => b as i64,
+                                    _ => 0,
+                                })
+                            })
+                            .collect::<io::Result<_>>()?,
+                    ),
+                }
+            }
+            10 | 11 => Val::Int(self.u64()? as i64),
+            12 => Val::Float(f64::from_le_bytes(self.n()?)),
+            _ => return Err(bad(format!("type de métadonnée {t} inconnu"))),
+        })
+    }
+}
+
+impl Gguf {
+    /// Ouvre un GGUF, et toutes ses parties s'il est découpé (`-00001-of-00003.gguf`).
+    pub fn open(path: &Path) -> io::Result<Gguf> {
+        let mut g = Gguf { files: vec![], meta: HashMap::new(), tensors: HashMap::new(), meta_end: 0 };
+        g.add(path)?;
+        let n = g.int("split.count").unwrap_or(1);
+        if n > 1 {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let first = format!("-00001-of-{n:05}.gguf");
+            let stem = name.strip_suffix(&first).ok_or_else(|| bad("ouvre la première partie du modèle (00001)"))?;
+            for i in 2..=n {
+                g.add(&path.with_file_name(format!("{stem}-{i:05}-of-{n:05}.gguf")))?;
+            }
+        }
+        Ok(g)
+    }
+
+    fn add(&mut self, path: &Path) -> io::Result<()> {
+        let f = File::open(path)?;
+        let size = f.metadata()?.len();
+        let mut r = Rd(BufReader::with_capacity(1 << 20, f));
+        if &r.n::<4>()? != b"GGUF" {
+            return Err(bad("ce fichier n'est pas un modèle GGUF"));
+        }
+        let v = r.u32()?;
+        if !(2..=3).contains(&v) {
+            return Err(bad(format!("GGUF version {v} non gérée")));
+        }
+        let (nt, nk) = (r.len(1 << 20)?, r.len(1 << 20)?);
+        let mut align = 32u64;
+        for _ in 0..nk {
+            let k = r.str()?;
+            let t = r.u32()?;
+            let v = r.val(t)?;
+            if let ("general.alignment", Val::Int(a)) = (k.as_str(), &v) {
+                align = (*a).max(1) as u64;
+            }
+            self.meta.entry(k).or_insert(v);
+        }
+        let file = self.files.len();
+        if file == 0 {
+            self.meta_end = r.0.stream_position()?;
+        }
+        let mut list = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let name = r.str()?;
+            let nd = r.u32()?;
+            if nd > 4 {
+                return Err(bad("tenseur à plus de 4 dimensions"));
+            }
+            let dims: Vec<usize> = (0..nd).map(|_| r.len(1 << 40)).collect::<io::Result<_>>()?;
+            let raw = r.u32()?;
+            list.push((name, Tensor { dims, raw, file, offset: r.u64()? }));
+        }
+        let base = r.0.stream_position()?.next_multiple_of(align);
+        for (n, mut t) in list {
+            t.offset += base;
+            let end = t.ty().map_or(t.offset, |ty| t.offset + ty.row_bytes(t.len()) as u64);
+            if end > size {
+                return Err(bad("modèle incomplet : le téléchargement s'est arrêté avant la fin"));
+            }
+            self.tensors.insert(n, t);
+        }
+        self.files.push(path.to_owned());
+        Ok(())
+    }
+
+    pub fn str(&self, k: &str) -> Option<&str> {
+        if let Some(Val::Str(s)) = self.meta.get(k) { Some(s) } else { None }
+    }
+    pub fn int(&self, k: &str) -> Option<i64> {
+        match self.meta.get(k) {
+            Some(Val::Int(i)) => Some(*i),
+            Some(Val::Bool(b)) => Some(*b as i64),
+            _ => None,
+        }
+    }
+    pub fn float(&self, k: &str) -> Option<f32> {
+        match self.meta.get(k) {
+            Some(Val::Float(f)) => Some(*f as f32),
+            Some(Val::Int(i)) => Some(*i as f32),
+            _ => None,
+        }
+    }
+    pub fn strs(&self, k: &str) -> &[String] {
+        if let Some(Val::Strs(s)) = self.meta.get(k) { s } else { &[] }
+    }
+    pub fn ints(&self, k: &str) -> &[i64] {
+        if let Some(Val::Ints(s)) = self.meta.get(k) { s } else { &[] }
+    }
+    pub fn arch(&self) -> &str {
+        self.str("general.architecture").unwrap_or("")
+    }
+    /// Métadonnée propre à l'architecture : `a("block_count")` lit `qwen3moe.block_count`.
+    pub fn a(&self, k: &str) -> Option<i64> {
+        self.int(&format!("{}.{k}", self.arch()))
+    }
+    pub fn af(&self, k: &str) -> Option<f32> {
+        self.float(&format!("{}.{k}", self.arch()))
+    }
+}
