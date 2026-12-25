@@ -456,6 +456,12 @@ fn hold_parents(p: &Path) -> Option<Vec<std::fs::File>> {
         }
         held.push(f);
     }
+    // Un dossier vide peut devenir une jonction sur place : ce fichier, effacé à la fermeture, garde le parent non vide.
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let guard = p.parent()?.join(format!(".configmam-{}-{t}", std::process::id()));
+    // GENERIC_WRITE | DELETE, aucun partage, DELETE_ON_CLOSE
+    held.push(std::fs::OpenOptions::new().write(true).create_new(true).access_mode(0x4000_0000 | 0x1_0000).share_mode(0).custom_flags(0x0400_0000).open(guard).ok()?);
+    // Vérifié en dernier, une fois tout verrouillé.
     let real = std::fs::canonicalize(p).ok()?;
     let real = real.to_string_lossy();
     let real = Path::new(real.strip_prefix(r"\\?\").unwrap_or(&real));
@@ -929,7 +935,12 @@ mod tests {
         // Pendant la suppression, le parent ne peut pas être remplacé.
         let held = hold_parents(&target).unwrap();
         assert!(std::fs::rename(b.join("vrai"), b.join("autre")).is_err());
+        // Même vidé, il garde un fichier : Windows refuse d'en faire une jonction. Le garde part ensuite tout seul.
+        let parent = target.parent().unwrap();
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 2);
+        assert!(std::fs::remove_file(std::fs::read_dir(parent).unwrap().flatten().find(|e| e.path() != target).unwrap().path()).is_err());
         drop(held);
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
         assert!(remove(&item(&target), false) && !target.exists());
         // La Corbeille passe par le Shell : elle doit marcher aussi avec les parents verrouillés.
         std::fs::create_dir_all(&target).unwrap();
