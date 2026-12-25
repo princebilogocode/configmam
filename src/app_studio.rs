@@ -629,7 +629,13 @@ impl App {
                 x = t.right() + 18.0;
             }
             let read = n(&c["read"]);
-            clipped(ui, pos2(x, r.top() + 22.0), r.right() - x, &format!("{} lus sur le SSD depuis le chargement", gb(read / 1e9)), reg(12.5), p.dim);
+            // Sous un huitième du modèle, le SSD est relu sans cesse : autant dire comment y remédier.
+            let (note, col) = if n(&c["budget"]) < n(&c["total"]) / 8.0 {
+                ("Mémoire presque pleine : ferme des logiciels pour accélérer ce modèle.".into(), p.warn)
+            } else {
+                (format!("{} lus sur le SSD depuis le chargement", gb(read / 1e9)), p.dim)
+            };
+            clipped(ui, pos2(x, r.top() + 22.0), r.right() - x, &note, reg(12.5), col);
             resp.on_hover_text("CStudio déplace en temps réel les parties utiles du modèle entre ta carte, ta RAM et ton SSD. Si un autre logiciel a besoin de mémoire, il lui en rend.");
         } else {
             let m = list.iter().find(|m| m.id == model);
@@ -1033,7 +1039,7 @@ impl App {
         };
         let can = [it.ollama.is_some(), true, true];
         let (top, why) = install::best(f, here, can, b);
-        let r = ui.add(Button::new(if had.contains(&true) { RichText::new("Installé").size(12.5).color(p.ok) } else { RichText::new("Installer").size(12.5) }).fill(p.track).min_size(vec2(BTN.min(ui.available_width()), 28.0)));
+        let r = ui.add_sized(vec2(BTN.min(ui.available_width()), 28.0), Button::new(if had.contains(&true) { RichText::new("Installé").size(12.5).color(p.ok) } else { RichText::new("Installer").size(12.5) }).fill(p.track));
         if r.clicked() {
             let mut d = [false; 3];
             d[top] = !had[top];

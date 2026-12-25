@@ -59,7 +59,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Discussion avec un modèle de 30 milliards de paramètres](docs/media/cstudio.webp)
 ![Création d'une image](docs/media/cstudio-images.webp)
 
-- Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 4,2 et 6,8 tokens/s sur le portable de la démonstration, et à 0,9 quand d'autres logiciels occupent presque toute la mémoire.
+- Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 4,2 et 6,8 tokens/s sur le portable de la démonstration, et entre 0,9 et 1,7 quand d'autres logiciels occupent presque toute la mémoire.
 - Les modèles viennent d'Ollama ou de Hugging Face, et s'installent dans CStudio, Ollama, LM Studio ou plusieurs à la fois. configmam conseille le plus adapté.
 - Au premier lancement, CStudio télécharge le moteur de ta carte graphique, s'il y en a une.
 - Claude Code, opencode, Codex et DeepSeek Harness s'ouvrent branchés sur ton modèle, sans toucher à leur configuration.

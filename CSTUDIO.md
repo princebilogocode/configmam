@@ -42,14 +42,28 @@ Qwen3-Coder-30B-A3B Q4_K_M (18,6 Go) sur la machine de référence, qui a 16 Go 
 | CStudio | **Équilibré** (0,2, par défaut) | 4,2 à 6,8 tokens/s |
 | CStudio | Rapide (0,3) | 3,9 à 6,9 tokens/s |
 
-- En mode Fidèle, llama.cpp est plus rapide. Le gain vient du budget d'erreur.
+- En mode Fidèle, llama.cpp est plus rapide. Le gain vient du budget d'erreur : les deux moteurs ne font donc pas le même calcul.
 - Comparé mot à mot au modèle complet, Équilibré choisit le même mot 96 fois sur 100. Rapide laisse parfois une faute d'orthographe.
-- La vitesse dépend de la RAM libre. Ces chiffres valent avec 4 Go libres ou plus. Avec beaucoup de logiciels ouverts et moins de 1 Go libre, le même modèle est tombé à 0,9 token/s en Équilibré.
+- Conditions des 4,2 et 6,8 : 3,7 Go de RAM pour le cache, déjà rempli par des questions précédentes, 100 à 120 tokens écrits.
+- La vitesse suit la RAM disponible. Quand d'autres logiciels n'ont laissé que 0,4 à 3 Go au cache, le même réglage a donné 0,9 à 1,7 token/s. CStudio l'indique alors au-dessus de la discussion.
 - Strata n'a pas été mesuré : cette carte est sous son minimum.
 
 Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
 
 Autres durées sur cette machine : une image 512 × 512 en 6 étapes, une minute environ ; 5,8 s de voix en 3,7 s.
+
+## Outils de code
+
+Essayés avec Bonsai 2 4B sur la machine de référence, une question courte dans un dossier vide :
+
+| Outil | Résultat | Durée totale |
+|---|---|---|
+| Codex 0.166 | Réponse juste | 5 min 33 s |
+| DeepSeek Harness 0.2.2 (application de bureau) | Réponse juste | 8 min 18 s |
+| opencode 1.19 | Réponse juste avant l'allègement des réglages, incomplète (« Où ») après | 18 min 21 s, puis 5 min 59 s |
+| Claude Code 2.1 | Fichier demandé créé, message final non attendu | plus de 4 min 30 s |
+
+Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tokens).
 
 ## Limites
 
