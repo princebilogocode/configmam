@@ -13,6 +13,7 @@ nvml-wrapper = "0.13"
 wmi = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+cstudio = { path = "cstudio" }
 windows-registry = "0.6"
 
 [dependencies.windows]
@@ -25,6 +26,10 @@ features = [
   "System",
   "Win32_Foundation",
   "Win32_Networking_WinHttp",
+  "Win32_Security_Cryptography",
+  "Win32_Graphics_Imaging",
+  "Win32_Media_Audio",
+  "Win32_UI_Shell_Common",
   "Win32_System_Com",
   "Win32_System_Registry",
   "Win32_Graphics_Dxgi",
@@ -44,6 +49,9 @@ winresource = "0.1"
 [profile.dev]
 opt-level = 1
 debug = 0
+
+[profile.dev.package.cstudio]
+opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 2

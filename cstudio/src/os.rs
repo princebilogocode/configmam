@@ -37,6 +37,15 @@ pub fn kill_children_on_exit() -> Option<std::os::windows::io::OwnedHandle> {
     }
 }
 
+/// Clé secrète tirée du générateur de Windows.
+pub fn secret() -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    let mut b = [0u8; 32];
+    // SAFETY: tampon de la taille annoncée par la tranche.
+    unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().map_err(|e| e.message())?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
 /// Lance sans fenêtre noire, et laisse la priorité aux autres logiciels.
 pub fn quiet(c: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;

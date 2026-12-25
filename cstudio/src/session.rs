@@ -32,7 +32,7 @@ pub struct Options {
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { max: 1024, temperature: 0.7, top_p: 0.8, top_k: 20, repeat: 1.05, seed: 0, mode: Mode::Faithful, draft: 4, tolerance: 0.1 }
+        Options { max: 1024, temperature: 0.7, top_p: 0.8, top_k: 20, repeat: 1.05, seed: 0, mode: Mode::Faithful, draft: 4, tolerance: 0.3 }
     }
 }
 

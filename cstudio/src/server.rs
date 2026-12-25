@@ -72,7 +72,8 @@ pub fn models(dirs: &[PathBuf]) -> Vec<Found> {
 enum Runner {
     None,
     Ours(Box<Engine>),
-    Llama { child: Child, port: u16 },
+    /// `key` : sans elle, llama-server refuse de répondre aux autres programmes et aux pages web.
+    Llama { child: Child, port: u16, key: String },
 }
 
 struct Loaded {
@@ -233,7 +234,10 @@ impl Server {
 
     fn start_llama(&self, exe: &Path, m: &Found) -> Result<Runner, String> {
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+        let key = crate::os::secret()?;
         let mut c = Command::new(exe);
+        // Par l'environnement : une ligne de commande se lit depuis les autres programmes.
+        c.env("LLAMA_API_KEY", &key);
         c.arg("-m").arg(&m.path).args(["--host", "127.0.0.1", "--jinja", "--no-webui", "-np", "1"]);
         c.args(["--port", &port.to_string(), "-t", &self.cfg.threads.to_string(), "-c", &self.cfg.context.to_string(), "--alias", &m.id]);
         if let Some(p) = &m.mmproj {
@@ -252,7 +256,7 @@ impl Server {
                 return Err(format!("llama.cpp n'a pas pu charger ce modèle : {why}"));
             }
             if healthy(port) {
-                return Ok(Runner::Llama { child, port });
+                return Ok(Runner::Llama { child, port, key });
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -345,9 +349,9 @@ impl Server {
         *self.last.lock().unwrap() = Instant::now();
         match &mut l.run {
             Runner::None => fail("aucun modèle chargé"),
-            Runner::Llama { port, .. } => {
+            Runner::Llama { port, key, .. } => {
                 self.status.lock().unwrap().phase = "réponse";
-                if let Err(e) = forward(c, q, *port, &self.cancel) {
+                if let Err(e) = forward(c, q, *port, key, &self.cancel) {
                     fail(&format!("llama.cpp ne répond plus : {e}"));
                 }
             }
@@ -436,10 +440,10 @@ fn healthy(port: u16) -> bool {
 }
 
 /// Transmet la demande à llama-server et recopie sa réponse au fil de l'eau.
-fn forward(mut c: &TcpStream, q: &Request, port: u16, cancel: &AtomicBool) -> std::io::Result<()> {
+fn forward(mut c: &TcpStream, q: &Request, port: u16, key: &str, cancel: &AtomicBool) -> std::io::Result<()> {
     let mut s = TcpStream::connect(("127.0.0.1", port))?;
     let path = if q.path.starts_with("/v1") { q.path.clone() } else { format!("/v1{}", q.path) };
-    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", q.body.len())?;
+    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", q.body.len())?;
     s.write_all(&q.body)?;
     s.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut b = vec![0; 64 << 10];
