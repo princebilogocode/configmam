@@ -51,26 +51,39 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             }
             env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()));
             env.push(("API_TIMEOUT_MS", "3600000".into()));
+            // Sans cela il suppose un million de tokens et déborde la mémoire du modèle.
+            env.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.to_string()));
+            env.push(("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096".into()));
             // Moins d'outils et de consignes à relire : un modèle local démarre bien plus vite.
             "--bare --tools Bash,Read,Edit,Write".to_owned()
         }
         "opencode" => {
-            let f = base().join("connexions").join("opencode.json");
+            // Son propre dossier : les serveurs MCP et greffons habituels rempliraient la mémoire du modèle.
+            let home = base().join("connexions").join("opencode");
+            let f = home.join("opencode").join("opencode.json");
             let v = json!({
                 "$schema": "https://opencode.ai/config.json",
                 "provider": {"cstudio": {"npm": "@ai-sdk/openai-compatible", "name": "CStudio", "options": {"baseURL": format!("{url}/v1"), "apiKey": "cstudio", "timeout": false},
                     "models": {model: {"name": model, "limit": {"context": context, "output": 4096}}}}},
                 "model": format!("cstudio/{model}"), "small_model": format!("cstudio/{model}"),
+                "agent": {"title": {"disable": true}},
             });
             files.push((f.clone(), serde_json::to_string_pretty(&v).unwrap_or_default()));
-            env.push(("OPENCODE_CONFIG", f.to_string_lossy().replace('%', "%%")));
+            // Les compétences écrites pour Claude rempliraient à elles seules la mémoire du modèle.
+            env.push(("OPENCODE_DISABLE_CLAUDE_CODE", "1".into()));
+            env.push(("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1".into()));
+            env.push(("XDG_CONFIG_HOME", home.to_string_lossy().replace('%', "%%")));
             String::new()
         }
         "Codex" => {
+            // Son propre dossier : les greffons habituels ajoutent des dizaines de milliers de tokens à chaque demande.
+            let home = base().join("connexions").join("codex");
+            files.push((home.join("config.toml"), format!(
+                "model = \"{model}\"\nmodel_provider = \"cstudio\"\nmodel_context_window = {context}\nweb_search = \"disabled\"\n\n[model_providers.cstudio]\nname = \"CStudio\"\nbase_url = \"{url}/v1\"\nwire_api = \"responses\"\nenv_key = \"CSTUDIO_API_KEY\"\nstream_idle_timeout_ms = 3600000\n"
+            )));
+            env.push(("CODEX_HOME", home.to_string_lossy().replace('%', "%%")));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
-            format!(
-                "-c model_provider=cstudio -c model_providers.cstudio.name=CStudio -c model_providers.cstudio.base_url={url}/v1 -c model_providers.cstudio.wire_api=responses -c model_providers.cstudio.env_key=CSTUDIO_API_KEY -c model_context_window={context} -m {model}"
-            )
+            String::new()
         }
         "DeepSeek Harness" => {
             let home = base().join("connexions").join("dsh");

@@ -4,32 +4,60 @@ L'onglet de configmam qui fait tourner des IA en local, y compris des modèles p
 
 ## Pour qui
 
-Les PC ordinaires : sans carte graphique, ou avec une petite. Machine de référence : i7-6820HQ, 16 Go de RAM, Quadro M1000M 2 Go, SSD SATA. Strata y est impossible (il demande une GTX 10 et 6 Go de VRAM).
+Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référence : i7-6820HQ (4 cœurs), 16 Go de RAM, Quadro M1000M de 2 Go, SSD à 416 Mo/s.
 
-## Deux familles de moteurs
+## Les moteurs
 
-| Moteur | Quand | D'où |
+| Moteur | Rôle | Origine |
 |---|---|---|
-| **Moteur CStudio** (crate `cstudio`, Rust) | Modèles à experts (MoE) qui dépassent la mémoire libre | Notre code |
-| **llama.cpp** | Tous les autres modèles de texte, la vision | Binaire officiel MIT, choisi selon la carte |
-| **stable-diffusion.cpp** | Images | Binaire officiel MIT |
-| **sherpa-onnx** | Voix et transcription | Binaire officiel Apache-2.0 |
+| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire | Notre code |
+| **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
+| **stable-diffusion.cpp** | Création d'images | Binaire officiel, MIT |
+| **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
+| **whisper.cpp** | Transcription | Binaire officiel, MIT |
 
-## Moteur CStudio : les idées
+Les binaires sont téléchargés à la demande, selon la carte (CUDA, Vulkan ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes.
 
-Un modèle à experts (MoE) ne lit que quelques experts par mot. Le moteur est écrit de zéro, autour de cette propriété et des petits PC.
+## Les idées du moteur
 
-1. **Précision progressive.** Chaque expert 4 bits est rangé en deux couches de 2 bits : l'ébauche (bits forts) et le détail (bits faibles). Ébauche + détail = poids d'origine, au bit près. L'ébauche seule pèse 55 %. Un expert peut donc être absent, en ébauche, ou complet.
-2. **Ébaucher puis vérifier.** Le modèle propose quelques mots avec les seules ébauches en mémoire, puis les vérifie en un passage complet. Le SSD est lu une fois pour plusieurs mots, et le texte produit est celui du modèle complet.
-3. **Deux SSD à la fois.** Si le PC en a deux, les détails peuvent être répartis sur les deux.
-4. **Popularité apprise.** Les experts les plus demandés montent d'étage (SSD, RAM, VRAM). L'ordre est enregistré pour le démarrage suivant.
-5. **Mémoire élastique.** Le cache rend de la mémoire dès que Windows ou un autre logiciel en a besoin : il retire d'abord des détails, puis des ébauches.
-6. **PC utilisable.** Priorité basse, un fil par cœur physique, fils endormis pendant les lectures.
+Un modèle à experts ne consulte que quelques experts par mot.
 
-Deux modes : **Fidèle** (résultat identique au modèle complet) et **Fluide** (un expert froid peut répondre avec son ébauche, sans attendre le SSD).
+1. **Précision progressive.** Chaque expert 4 bits est rangé en deux couches : l'ébauche (bits forts, 55 % du poids) et le détail (bits faibles). Les deux réunis redonnent le poids d'origine au bit près.
+2. **Budget d'erreur.** Le réglage fixe la part d'erreur admise. Un expert qui pèse peu dans le mot en cours répond avec son ébauche, sans attendre le SSD.
+3. **Trois étages.** Les experts les plus demandés montent du SSD à la RAM, puis à la carte graphique. La popularité vieillit vite (facteur 1,1 par passage) : sur 470 passages enregistrés, 69 % des experts étaient déjà en mémoire, contre 52 % avec un vieillissement lent.
+4. **Lecture d'avance.** Les experts de la couche suivante sont demandés avant qu'on en ait besoin.
+5. **Mémoire élastique.** Le cache rend de la RAM dès qu'il reste moins que la marge choisie pour les autres logiciels.
+6. **PC utilisable.** Priorité basse, un fil par cœur physique.
 
-Étudié pour comparaison : [Strata](https://github.com/Niko1221/Strata) (MIT), aucun code repris. Formats d'entrée : GGUF de [ggml](https://github.com/ggml-org/ggml) (MIT).
+[Strata](https://github.com/Niko1221/Strata) (MIT) a été étudié pour comparaison ; aucun code n'en est repris. Le format d'entrée est le GGUF de [ggml](https://github.com/ggml-org/ggml).
+
+## Mesures
+
+Qwen3-Coder-30B-A3B Q4_K_M (18,6 Go) sur la machine de référence, qui a 16 Go de RAM :
+
+| Moteur | Réglage | Écriture |
+|---|---|---|
+| llama.cpp b13712, processeur (`--no-repack --no-warmup`) | exact | 2,6 tokens/s |
+| CStudio | Fidèle | 1,3 token/s |
+| CStudio | **Équilibré** (0,2, par défaut) | 4,2 à 6,8 tokens/s |
+| CStudio | Rapide (0,3) | 3,9 à 6,9 tokens/s |
+
+- En mode Fidèle, llama.cpp est plus rapide. Le gain vient du budget d'erreur.
+- Comparé mot à mot au modèle complet, Équilibré choisit le même mot 96 fois sur 100. Rapide laisse parfois une faute d'orthographe.
+- La vitesse dépend de la RAM libre : avec 1 Go libre au lieu de 4, elle tombe vers 2 tokens/s (mesure faite en réglage Rapide).
+- Strata n'a pas été mesuré : cette carte est sous son minimum.
+
+Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
+
+Autres durées sur cette machine : une image 512 × 512 en 6 étapes, une minute environ ; 5,8 s de voix en 3,7 s.
+
+## Limites
+
+- Seuls les modèles Qwen3 à experts (30B, 235B, 480B) se répartissent jusqu'au SSD. Seul le 30B a été essayé.
+- Pas encore de génération de musique, ni d'enregistrement au micro.
+- Windows seulement. macOS et Linux viendront plus tard.
+- Les agents de code envoient des milliers de mots avant la première question. À 25 tokens/s de lecture, compte plusieurs minutes sur un petit PC.
 
 ## Règle
 
-Aucun chiffre de vitesse sans mesure, avec la machine et la commande.
+Aucun chiffre de vitesse sans mesure, avec la machine et le réglage.

@@ -1184,13 +1184,11 @@ impl App {
             }
         });
         ui.add_space(4.0);
-        if list.iter().any(|m| m.id == model && m.prepared) {
-            card(ui, |ui| {
-                ui.label(RichText::new("À savoir").font(semi(15.0)));
-                ui.label(RichText::new("Un agent de code envoie plusieurs milliers de mots avant ta première question. Avec un modèle réparti sur le SSD, cette lecture peut prendre de longues minutes. Pour ces outils, préfère un modèle qui tient dans ta mémoire.").color(p.dim));
-            });
-            ui.add_space(4.0);
-        }
+        card(ui, |ui| {
+            ui.label(RichText::new("À savoir").font(semi(15.0)));
+            ui.label(RichText::new("Un agent de code envoie plusieurs milliers de mots avant ta première question : sans carte rapide, compte plusieurs minutes. Prends un modèle qui tient dans ta mémoire et sait utiliser des outils, comme Bonsai 2 ou Qwen 3.5. Les petits Qwen 2.5 Coder ne savent pas.").color(p.dim));
+        });
+        ui.add_space(4.0);
         card(ui, |ui| {
             ui.label(RichText::new("Tout autre logiciel").font(semi(15.0)));
             ui.label(RichText::new("CStudio parle le langage d'OpenAI et celui d'Anthropic. Donne cette adresse à ton logiciel, avec n'importe quelle clé.").color(p.dim));

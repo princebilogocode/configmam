@@ -1,6 +1,6 @@
 <img src="docs/logo-vert.svg" alt="configmam" width="260">
 
-Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine, trie les modèles qui tiennent dans sa mémoire et les lance avec Ollama. Il montre aussi, en direct, quel logiciel utilise quoi, et désinstalle les logiciels avec leurs restes.
+Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine, trie les modèles qui tiennent dans sa mémoire et les lance avec Ollama. Son onglet CStudio fait tourner des IA sans autre logiciel, même plus grosses que ta mémoire. configmam montre aussi, en direct, quel logiciel utilise quoi, et désinstalle les logiciels avec leurs restes.
 
 Application Windows native, écrite en Rust. Gratuite, sous licence MIT.
 
@@ -54,6 +54,18 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Page IA en local](docs/media/ia.webp)
 ![Recherche dans Hugging Face](docs/media/huggingface.webp)
 
+**CStudio.** Discuter, coder, lire des images et des documents, créer des images, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet.
+
+![Discussion avec un modèle de 30 milliards de paramètres](docs/media/cstudio.webp)
+![Création d'une image](docs/media/cstudio-images.webp)
+
+- Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 4,2 et 6,8 tokens/s sur le portable de la démonstration.
+- Les modèles viennent d'Ollama ou de Hugging Face, et s'installent dans CStudio, Ollama, LM Studio ou plusieurs à la fois. configmam conseille le plus adapté.
+- Au premier lancement, CStudio télécharge le moteur de ta carte graphique, s'il y en a une.
+- Claude Code, opencode, Codex et DeepSeek Harness s'ouvrent branchés sur ton modèle, sans toucher à leur configuration.
+
+Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md).
+
 Les captures masquent les logiciels personnels de la machine de test.
 
 ## Compiler
@@ -67,7 +79,7 @@ Pour produire l'installateur publié (Inno Setup 6 et Git Bash requis) : `bash o
 
 L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans droits administrateur.
 
-`configmam.exe --page ia` ouvre directement une page (`direct`, `logiciels`, `installer`, `machine`, `ia`, `modeles`, `huggingface`).
+`configmam.exe --page ia` ouvre directement une page (`direct`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `modeles`, `huggingface`).
 
 ## Code
 
@@ -81,6 +93,8 @@ L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans
 | `src/setup.rs` | Installation et ouverture des logiciels d'IA avec winget |
 | `src/procs.rs` | Arrêt d'un logiciel et de ses tâches de fond |
 | `src/installed.rs` | Logiciels installés, tailles, désinstallation, nettoyage des restes |
+| `cstudio/` | Le moteur CStudio : lecture GGUF, calcul, cache, serveur local |
+| `src/studio/` | Moteurs téléchargés, installation des modèles, images, voix, documents, connexions |
 | `src/win.rs` | Lancement de programmes, élévation, HTTPS par WinHTTP |
 | `src/essai.rs` | Rejoue les clics écrits dans un fichier (`CONFIGMAM_ESSAI`) pour filmer les démonstrations, absent de la version livrée |
 | `src/app*.rs`, `src/theme.rs` | Les pages, les couleurs, les composants |

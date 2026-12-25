@@ -135,11 +135,19 @@ fn placement(list: &str, vision: bool) -> Vec<String> {
         ["hd graphics", "iris", "radeon graphics", "radeon(tm) graphics", "vega", "adreno"].iter().any(|x| n.contains(x)) || n.contains("intel") && !n.contains("arc")
     };
     let (chips, cards): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| chip(d.1));
-    let Some(small) = cards.iter().map(|d| d.2).min() else { return vec![] };
+    // Un lot de 512 occupe une petite carte si longtemps que Windows la croit figée et la réinitialise
+    // (« device lost »). Par 128, la vitesse mesurée est la même.
+    let gentle = || ["--ubatch-size".to_owned(), "128".to_owned()];
+    let Some(small) = cards.iter().map(|d| d.2).min() else {
+        return if chips.is_empty() { vec![] } else { gentle().into() };
+    };
     let list: Vec<&str> = cards.iter().map(|d| d.0).collect();
     let mut a = vec!["--device".into(), list.join(","), "--fit-target".into(), (small / 16).clamp(128, 1024).to_string()];
     if let Some(c) = chips.first().filter(|_| vision && small < 6000) {
         a.extend(["--mmproj-device".into(), c.0.to_owned()]);
+    }
+    if small < 6000 {
+        a.extend(gentle());
     }
     a
 }
@@ -283,6 +291,8 @@ impl Server {
         if let Some(p) = &m.mmproj {
             c.arg("--mmproj").arg(p);
         }
+        // Comme notre moteur : pas de réflexion, sauf si la demande la réclame. Sur un petit PC elle prend des minutes.
+        c.args(["--chat-template-kwargs", r#"{"enable_thinking":false}"#]);
         c.args(place);
         let log = std::env::temp_dir().join("cstudio-llama.log");
         let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -392,8 +402,11 @@ impl Server {
             Runner::None => fail("aucun modèle chargé"),
             Runner::Llama { port, key, .. } => {
                 self.status.lock().unwrap().phase = "réponse";
-                if let Err(e) = forward(c, q, *port, key, &self.cancel) {
-                    fail(&format!("llama.cpp ne répond plus : {e}"));
+                match forward(c, q, *port, key, &self.cancel) {
+                    // La carte perdue ne revient pas dans ce processus : la prochaine demande en ouvrira un neuf.
+                    Ok(true) => self.unload(&mut l),
+                    Ok(false) => {}
+                    Err(e) => fail(&format!("llama.cpp ne répond plus : {e}")),
                 }
             }
             Runner::Ours(e) => {
@@ -488,22 +501,67 @@ fn healthy(port: u16) -> bool {
 }
 
 /// Transmet la demande à llama-server et recopie sa réponse au fil de l'eau.
-fn forward(mut c: &TcpStream, q: &Request, port: u16, key: &str, cancel: &AtomicBool) -> std::io::Result<()> {
+/// Beaucoup de modèles n'acceptent qu'une consigne système, en tête, alors que les outils de code en envoient
+/// plusieurs. On les réunit, et on retire les outils que seul le service d'origine sait exécuter.
+fn tidy(path: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let mut b: Value = serde_json::from_slice(body).ok()?;
+    let responses = path.ends_with("/responses");
+    let mut told = vec![];
+    if let Some(s) = b["instructions"].as_str().filter(|_| responses) {
+        told.push(s.to_owned());
+    }
+    let list = b.get_mut(if responses { "input" } else { "messages" })?.as_array_mut()?;
+    list.retain(|m| {
+        let system = matches!(m["role"].as_str(), Some("system" | "developer"));
+        if system {
+            told.push(chat::content_text(&m["content"]));
+        }
+        !system
+    });
+    told.retain(|t| !t.is_empty());
+    if !told.is_empty() {
+        let all = told.join("\n\n");
+        if responses {
+            b["instructions"] = all.into();
+        } else if path.ends_with("/chat/completions") {
+            list.insert(0, json!({"role": "system", "content": all}));
+        } else {
+            let mut blocks = match b["system"].take() {
+                Value::String(s) => vec![json!({"type": "text", "text": s})],
+                Value::Array(a) => a,
+                _ => vec![],
+            };
+            blocks.push(json!({"type": "text", "text": all}));
+            b["system"] = blocks.into();
+        }
+    }
+    if responses && let Some(t) = b["tools"].as_array_mut() {
+        t.retain(|t| t["type"] == "function");
+    }
+    serde_json::to_vec(&b).ok()
+}
+
+fn forward(mut c: &TcpStream, q: &Request, port: u16, key: &str, cancel: &AtomicBool) -> std::io::Result<bool> {
     let mut s = TcpStream::connect(("127.0.0.1", port))?;
     let path = if q.path.starts_with("/v1") { q.path.clone() } else { format!("/v1{}", q.path) };
-    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", q.body.len())?;
-    s.write_all(&q.body)?;
+    let body = tidy(&path, &q.body);
+    let body = body.as_deref().unwrap_or(&q.body);
+    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+    s.write_all(body)?;
     s.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut b = vec![0; 64 << 10];
+    let mut lost = false;
     loop {
         if cancel.load(Relaxed) {
-            return Ok(()); // fermer la connexion arrête le calcul
+            return Ok(false); // fermer la connexion arrête le calcul
         }
         match s.read(&mut b) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(lost),
             Ok(n) => {
+                // l'erreur du moteur est un court message JSON à elle seule
+                lost |= b[..n].windows(26).any(|w| w == b"\"message\":\"Compute error.\"");
                 if c.write_all(&b[..n]).is_err() {
-                    return Ok(()); // le client est parti
+                    return Ok(lost); // le client est parti
                 }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
@@ -934,11 +992,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gathers_system_messages() {
+        let go = |p: &str, v: Value| serde_json::from_slice::<Value>(&tidy(p, v.to_string().as_bytes()).unwrap()).unwrap();
+        let r = go("/v1/responses", json!({"input": [{"role": "developer", "content": [{"type": "input_text", "text": "A"}]}, {"role": "user", "content": "q"}, {"role": "developer", "content": "B"}], "tools": [{"type": "namespace"}, {"type": "function", "name": "f"}]}));
+        assert!(r["instructions"] == "A\n\nB" && r["input"].as_array().unwrap().len() == 1 && r["tools"].as_array().unwrap().len() == 1, "{r}");
+        let r = go("/v1/chat/completions", json!({"messages": [{"role": "system", "content": "A"}, {"role": "user", "content": "q"}, {"role": "system", "content": "B"}]}));
+        assert!(r["messages"][0]["content"] == "A\n\nB" && r["messages"].as_array().unwrap().len() == 2, "{r}");
+        let v = json!({"system": "A", "messages": [{"role": "user", "content": "q"}]});
+        assert_eq!(go("/v1/messages", v.clone()), v);
+    }
+
+    #[test]
     fn spreads_work_between_card_and_chip() {
         let l = "load_backend: loaded Vulkan backend from C:\\x\\ggml-vulkan.dll\nAvailable devices:\n  Vulkan0: Quadro M1000M (2213 MiB, 1910 MiB free)\n  Vulkan1: Intel(R) HD Graphics 530 (8131 MiB, 7469 MiB free)\n";
-        assert_eq!(placement(l, true).join(" "), "--device Vulkan0 --fit-target 138 --mmproj-device Vulkan1");
-        assert_eq!(placement(l, false).join(" "), "--device Vulkan0 --fit-target 138");
+        assert_eq!(placement(l, true).join(" "), "--device Vulkan0 --fit-target 138 --mmproj-device Vulkan1 --ubatch-size 128");
+        assert_eq!(placement(l, false).join(" "), "--device Vulkan0 --fit-target 138 --ubatch-size 128");
         assert_eq!(placement("  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11200 MiB free)", true).join(" "), "--device CUDA0 --fit-target 768");
-        assert!(placement("  Vulkan0: Intel(R) UHD Graphics (8000 MiB, 7000 MiB free)", true).is_empty() && placement("", true).is_empty());
+        assert_eq!(placement("  Vulkan0: Intel(R) UHD Graphics (8000 MiB, 7000 MiB free)", true).join(" "), "--ubatch-size 128");
+        assert!(placement("", true).is_empty());
     }
 }
