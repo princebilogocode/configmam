@@ -138,6 +138,7 @@ impl Tokenizer {
                 Some((p, n, i)) => (&rest[..p], Some((p + n.0, i))),
                 None => (rest, None),
             };
+            let plain = &plain.replace(crate::chat::GUARD, "");
             if self.spm {
                 self.spm_encode(plain, out.is_empty(), &mut out);
             } else {

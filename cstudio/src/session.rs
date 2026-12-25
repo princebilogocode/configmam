@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub enum Mode {
     /// Résultat identique au modèle complet.
     Faithful,
-    /// Un expert absent répond avec son ébauche.
+    /// Laisse de côté les experts qui comptent peu, dans une limite d'erreur mesurée.
     Fluid,
 }
 
@@ -27,10 +27,12 @@ pub struct Options {
     pub mode: Mode,
     /// Mots proposés d'avance, 0 : aucun.
     pub draft: usize,
+    /// Part d'erreur du mode fluide.
+    pub tolerance: f32,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { max: 1024, temperature: 0.7, top_p: 0.8, top_k: 20, repeat: 1.05, seed: 0, mode: Mode::Faithful, draft: 4 }
+        Options { max: 1024, temperature: 0.7, top_p: 0.8, top_k: 20, repeat: 1.05, seed: 0, mode: Mode::Faithful, draft: 4, tolerance: 0.1 }
     }
 }
 
@@ -83,10 +85,15 @@ impl Engine {
             (Gguf::open(path).map_err(|e| e.to_string())?, None)
         };
         let files: Vec<&Path> = g.files.iter().map(PathBuf::as_path).collect();
+        let tok = Tokenizer::new(&g)?;
+        let model = Model::load(&g, &files, experts, s.threads)?;
+        if tok.vocab() < model.cfg.vocab {
+            return Err("vocabulaire incohérent".into());
+        }
         Ok(Engine {
-            tok: Tokenizer::new(&g)?,
+            tok,
             template: g.str("tokenizer.chat_template").map(str::to_owned),
-            model: Model::load(&g, &files, experts, s.threads)?,
+            model,
             past: vec![],
         })
     }
@@ -105,7 +112,7 @@ impl Engine {
         if prompt.is_empty() || prompt.len() >= ctx {
             return Err(format!("texte trop long : {} tokens, ce modèle en accepte {ctx}", prompt.len()));
         }
-        let need = if o.mode == Mode::Faithful { Need::Exact } else { Need::Sketch };
+        let need = if o.mode == Mode::Faithful { Need::Exact } else { Need::Within(o.tolerance) };
         // Le dernier token est toujours recalculé : ses scores servent.
         let same = self.past.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(prompt.len() - 1);
         self.past.truncate(same);

@@ -29,6 +29,7 @@ impl Tensor {
     pub fn ty(&self) -> Option<Ty> {
         Ty::from_gguf(self.raw)
     }
+    /// Sans débordement : vérifié à l'ouverture.
     pub fn len(&self) -> usize {
         self.dims.iter().product()
     }
@@ -165,14 +166,18 @@ impl Gguf {
                 return Err(bad("tenseur à plus de 4 dimensions"));
             }
             let dims: Vec<usize> = (0..nd).map(|_| r.len(1 << 40)).collect::<io::Result<_>>()?;
+            // Assez pour tout modèle réel, et loin des débordements.
+            if dims.is_empty() || dims.iter().try_fold(1u64, |a, d| a.checked_mul(*d as u64)).is_none_or(|n| n == 0 || n > 1 << 40) {
+                return Err(bad("dimensions de tenseur incohérentes"));
+            }
             let raw = r.u32()?;
             list.push((name, Tensor { dims, raw, file, offset: r.u64()? }));
         }
         let base = r.0.stream_position()?.next_multiple_of(align);
         for (n, mut t) in list {
-            t.offset += base;
-            let end = t.ty().map_or(t.offset, |ty| t.offset + ty.row_bytes(t.len()) as u64);
-            if end > size {
+            let len = t.ty().map_or(0, |ty| ty.row_bytes(t.len()) as u64);
+            t.offset = t.offset.saturating_add(base);
+            if t.offset.saturating_add(len) > size {
                 return Err(bad("modèle incomplet : le téléchargement s'est arrêté avant la fin"));
             }
             self.tensors.insert(n, t);
@@ -213,5 +218,35 @@ impl Gguf {
     }
     pub fn af(&self, k: &str) -> Option<f32> {
         self.float(&format!("{}.{k}", self.arch()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_files_are_refused() {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes()); // un tenseur
+        b.extend(0u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.push(b'x');
+        b.extend(2u32.to_le_bytes());
+        let head = b.clone();
+        let p = std::env::temp_dir().join(format!("cstudio-gguf-{}.gguf", std::process::id()));
+        for (d, off) in [([1u64 << 39, 1 << 39], 0u64), ([0, 4], 0), ([64, 64], 0), ([1, 1], u64::MAX - 8)] {
+            let mut b = head.clone();
+            d.iter().for_each(|d| b.extend(d.to_le_bytes()));
+            b.extend(0u32.to_le_bytes());
+            b.extend(off.to_le_bytes());
+            b.extend([0; 64]);
+            std::fs::write(&p, &b).unwrap();
+            assert!(Gguf::open(&p).is_err(), "{d:?} {off}");
+            std::fs::write(&p, &b[..b.len() - 90]).unwrap();
+            assert!(Gguf::open(&p).is_err());
+        }
+        std::fs::remove_file(p).unwrap();
     }
 }

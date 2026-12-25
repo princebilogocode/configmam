@@ -20,6 +20,29 @@ pub fn background_priority() {
     }
 }
 
+/// Les programmes lancés d'ici s'arrêtent avec celui-ci, même après un plantage. Garder la valeur rendue.
+pub fn kill_children_on_exit() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::System::JobObjects::*;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut i = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: objet neuf, structure dimensionnée ; l'objet appartient ensuite à OwnedHandle.
+    unsafe {
+        let j = CreateJobObjectW(None, None).ok()?;
+        let own = OwnedHandle::from_raw_handle(j.0);
+        SetInformationJobObject(j, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of_val(&i) as u32).ok()?;
+        AssignProcessToJobObject(j, GetCurrentProcess()).ok()?;
+        Some(own)
+    }
+}
+
+/// Lance sans fenêtre noire, et laisse la priorité aux autres logiciels.
+pub fn quiet(c: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    c.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW, BELOW_NORMAL_PRIORITY_CLASS
+}
+
 /// (mémoire disponible, mémoire totale) en octets.
 pub fn memory() -> (u64, u64) {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };

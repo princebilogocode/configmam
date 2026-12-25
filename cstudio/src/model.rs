@@ -42,12 +42,25 @@ impl Config {
         if g.str(&format!("{arch}.rope.scaling.type")).is_some_and(|t| t != "none") || g.tensors.contains_key("rope_freqs.weight") {
             return Err("extension de contexte (rope scaling) non gérée par le moteur CStudio".into());
         }
+        let kv_heads = g.a("attention.head_count_kv").map_or(heads, |v| v as usize);
+        let active = g.a("expert_used_count").unwrap_or(0) as usize;
+        let sane = dim <= 1 << 16
+            && heads <= 1024
+            && (1..=heads).contains(&kv_heads)
+            && heads % kv_heads == 0
+            && (2..=4096).contains(&head_dim)
+            && head_dim % 2 == 0
+            && need("block_count")? <= 1024
+            && (experts == 0 || experts <= 4096 && (1..=experts).contains(&active));
+        if !sane {
+            return Err("configuration du modèle incohérente".into());
+        }
         let base = g.af("rope.freq_base").unwrap_or(10000.0);
         Ok(Config {
             layers: need("block_count")?,
-            kv_heads: g.a("attention.head_count_kv").map_or(heads, |v| v as usize),
+            kv_heads,
             vocab: g.tensors.get("token_embd.weight").and_then(|t| t.dims.get(1).copied()).ok_or("plongements absents")?,
-            active: g.a("expert_used_count").unwrap_or(0) as usize,
+            active,
             ff: g.a(if experts > 0 { "expert_feed_forward_length" } else { "feed_forward_length" }).unwrap_or(0) as usize,
             ctx: need("context_length")?,
             eps: g.af("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
@@ -180,9 +193,9 @@ impl Model {
             return Err("ce modèle à experts doit d'abord être préparé".into());
         }
         Ok(Model {
-            embed: get("token_embd.weight")?.ok_or("plongements absents")?,
-            out_norm: get("output_norm.weight")?.ok_or("norme de sortie absente")?.floats(),
-            output: get("output.weight")?,
+            embed: shape(get("token_embd.weight")?.ok_or("plongements absents")?, cfg.dim, cfg.vocab, "token_embd")?,
+            out_norm: shape(get("output_norm.weight")?.ok_or("norme de sortie absente")?, cfg.dim, 1, "output_norm")?.floats(),
+            output: get("output.weight")?.map(|d| shape(d, cfg.dim, cfg.vocab, "output")).transpose()?,
             layers,
             experts,
             kv: vec![],
@@ -262,6 +275,16 @@ impl Model {
                     mul(&self.pool, &router.mat(), &n, &mut r, &mut self.tmp);
                     r.chunks_exact_mut(e).for_each(softmax);
                     let ex = self.experts.as_mut().unwrap();
+                    // Ce que la couche suivante demandera se devine déjà : son aiguillage, appliqué à l'état actuel.
+                    if let (Some(Layer { ffn: Ffn::Moe { router }, ffn_norm, .. }), true) = (self.layers.get(i + 1), need != Need::Memory) {
+                        let (mut g, mut m) = (vec![0f32; t * e], vec![0f32; t * d]);
+                        for (o, v) in m.chunks_exact_mut(d).zip(x.chunks_exact(d)) {
+                            rms_norm(v, ffn_norm, eps, o);
+                        }
+                        mul(&self.pool, &router.mat(), &m, &mut g, &mut self.tmp);
+                        g.chunks_exact_mut(e).for_each(softmax);
+                        ex.ahead(i + 1, &g, need)?;
+                    }
                     ex.run(&self.pool, i, &n, &r, need, &mut y)?;
                 }
             }

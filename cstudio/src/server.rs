@@ -1,0 +1,878 @@
+//! Serveur local de CStudio : les langages d'OpenAI (Chat et Responses) et d'Anthropic (Messages).
+//!
+//! Un modèle tourne soit sur notre moteur, soit sur un `llama-server` officiel, auquel la demande est transmise telle quelle.
+
+use crate::chat::{self, Event, Parser};
+use crate::experts::{Limits, Stats};
+use crate::http::{self, Request, Sse};
+use crate::session::{Engine, Mode, Options, Report, Setup};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+pub struct Config {
+    pub port: u16,
+    /// Dossiers où chercher les modèles.
+    pub dirs: Vec<PathBuf>,
+    /// `llama-server.exe` installé, s'il existe.
+    pub llama: Option<PathBuf>,
+    pub threads: usize,
+    /// Mémoire à laisser au reste du PC.
+    pub keep_free: u64,
+    pub fluid: bool,
+    /// Minutes sans demande avant de rendre toute la mémoire.
+    pub idle_minutes: u64,
+    /// Taille de conversation demandée à llama.cpp.
+    pub context: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub id: String,
+    pub path: PathBuf,
+    pub prepared: bool,
+    pub mmproj: Option<PathBuf>,
+    pub size: u64,
+}
+
+/// Les modèles de texte installés dans `dirs`.
+pub fn models(dirs: &[PathBuf]) -> Vec<Found> {
+    let mut v: Vec<Found> = vec![];
+    for d in dirs {
+        let Ok(list) = std::fs::read_dir(d) else { continue };
+        let paths: Vec<PathBuf> = list.flatten().map(|e| e.path()).collect();
+        for p in &paths {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+            if p.join("carte.json").is_file() {
+                v.push(Found { id: name, path: p.clone(), prepared: true, mmproj: None, size: len(&p.join("experts.bin")) + len(&p.join("base.gguf")) });
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".gguf") else { continue };
+            // les parties 2 et suivantes, et les modules de vision, accompagnent un autre fichier
+            let part = stem.rsplit_once("-of-").and_then(|x| x.0.rsplit_once('-')).map(|x| x.1);
+            if stem.starts_with("mmproj") || stem.ends_with(".mmproj") || part.is_some_and(|n| n != "00001") {
+                continue;
+            }
+            let mm = p.with_file_name(format!("{stem}.mmproj.gguf"));
+            v.push(Found { id: stem.to_owned(), path: p.clone(), prepared: false, size: len(p), mmproj: mm.is_file().then_some(mm) });
+        }
+    }
+    v.sort_by(|a, b| a.id.cmp(&b.id).then(b.prepared.cmp(&a.prepared)));
+    v.dedup_by(|a, b| a.id == b.id); // la version préparée passe devant
+    v
+}
+
+enum Runner {
+    None,
+    Ours(Box<Engine>),
+    Llama { child: Child, port: u16 },
+}
+
+struct Loaded {
+    id: String,
+    run: Runner,
+}
+
+/// Ce que montre l'interface, sans attendre la fin d'une réponse.
+#[derive(Default, Clone)]
+struct Status {
+    model: String,
+    engine: &'static str,
+    phase: &'static str,
+    done: usize,
+    prompt: usize,
+    speed: f32,
+    prompt_speed: f32,
+    accepted: usize,
+    drafted: usize,
+    resident: u64,
+    stats: Option<Stats>,
+    error: String,
+}
+
+pub struct Server {
+    cfg: Config,
+    loaded: Mutex<Loaded>,
+    status: Mutex<Status>,
+    last: Mutex<Instant>,
+    active: AtomicU64,
+    cancel: AtomicBool,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Une demande, quel que soit le langage du client.
+struct Ask {
+    model: String,
+    messages: Vec<Value>,
+    tools: Vec<Value>,
+    options: Options,
+    stops: Vec<String>,
+    think: bool,
+    stream: bool,
+}
+
+/// Traduit les événements du moteur dans le langage du client.
+trait Writer {
+    fn begin(&mut self) -> bool;
+    fn event(&mut self, e: Event) -> bool;
+    fn ping(&mut self) -> bool;
+    fn end(&mut self, r: &Report, full: bool);
+    fn fail(&mut self, m: &str);
+}
+
+pub fn run(cfg: Config) -> Result<(), String> {
+    let l = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|e| format!("port {} occupé : {e}", cfg.port))?;
+    let _job = crate::os::kill_children_on_exit();
+    let s = Arc::new(Server {
+        cfg,
+        loaded: Mutex::new(Loaded { id: String::new(), run: Runner::None }),
+        status: Mutex::default(),
+        last: Mutex::new(Instant::now()),
+        active: AtomicU64::new(0),
+        cancel: AtomicBool::new(false),
+    });
+    let w = s.clone();
+    std::thread::spawn(move || w.background());
+    for c in l.incoming().flatten() {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            if let Some(q) = http::read(&c) {
+                s.active.fetch_add(1, Relaxed);
+                s.route(&c, &q);
+                s.active.fetch_sub(1, Relaxed);
+            }
+        });
+    }
+    Ok(())
+}
+
+impl Server {
+    /// Entre deux demandes : précharge les experts demandés, suit la mémoire du PC, puis libère tout.
+    fn background(&self) {
+        let mut busy = true;
+        loop {
+            std::thread::sleep(Duration::from_millis(if busy { 5 } else { 500 }));
+            busy = false;
+            let Ok(mut l) = self.loaded.try_lock() else { continue };
+            let idle = self.last.lock().unwrap().elapsed();
+            if self.active.load(Relaxed) == 0 && self.cfg.idle_minutes > 0 && idle > Duration::from_secs(self.cfg.idle_minutes * 60) && !matches!(l.run, Runner::None) {
+                self.unload(&mut l);
+                continue;
+            }
+            if let Runner::Ours(e) = &mut l.run
+                && let Some(x) = &mut e.model.experts
+            {
+                busy = x.idle().unwrap_or(false);
+                self.status.lock().unwrap().stats = Some(x.stats);
+            }
+        }
+    }
+
+    fn unload(&self, l: &mut Loaded) {
+        if let Runner::Llama { child, .. } = &mut l.run {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        l.run = Runner::None;
+        l.id.clear();
+        *self.status.lock().unwrap() = Status::default();
+    }
+
+    fn load(&self, l: &mut Loaded, id: &str) -> Result<(), String> {
+        let list = models(&self.cfg.dirs);
+        // Les outils de code envoient parfois leur propre nom de modèle : on garde alors celui qui est chargé.
+        let m = list.iter().find(|m| m.id == id).or_else(|| list.iter().find(|m| m.id == l.id)).or(list.first()).ok_or("aucun modèle installé dans CStudio")?;
+        if l.id == m.id {
+            let alive = if let Runner::Llama { child, .. } = &mut l.run { matches!(child.try_wait(), Ok(None)) } else { true };
+            if alive {
+                return Ok(());
+            }
+        }
+        self.unload(l);
+        *self.status.lock().unwrap() = Status { model: m.id.clone(), phase: "chargement", ..Default::default() };
+        let r = self.start(m);
+        let mut st = self.status.lock().unwrap();
+        st.phase = "";
+        match r {
+            Ok(run) => {
+                st.engine = if matches!(run, Runner::Ours(_)) { "CStudio" } else { "llama.cpp" };
+                if let Runner::Ours(e) = &run {
+                    st.resident = e.model.resident();
+                }
+                l.run = run;
+                l.id = m.id.clone();
+                Ok(())
+            }
+            Err(e) => {
+                st.error = e.clone();
+                Err(e)
+            }
+        }
+    }
+
+    fn start(&self, m: &Found) -> Result<Runner, String> {
+        if let (false, Some(exe)) = (m.prepared, &self.cfg.llama) {
+            return self.start_llama(exe, m);
+        }
+        let limits = Limits { keep_free: self.cfg.keep_free, max: 0, vram: true };
+        // Une copie des experts sur un second disque double le débit.
+        let name = m.path.file_name().unwrap_or_default();
+        let mirror = self.cfg.dirs.iter().map(|d| d.join(name).join("experts.bin")).find(|p| m.prepared && p.is_file() && !p.starts_with(&m.path));
+        Engine::open(&m.path, Setup { threads: self.cfg.threads, limits, mirror }).map(|e| Runner::Ours(Box::new(e)))
+    }
+
+    fn start_llama(&self, exe: &Path, m: &Found) -> Result<Runner, String> {
+        let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+        let mut c = Command::new(exe);
+        c.arg("-m").arg(&m.path).args(["--host", "127.0.0.1", "--jinja", "--no-webui", "-np", "1"]);
+        c.args(["--port", &port.to_string(), "-t", &self.cfg.threads.to_string(), "-c", &self.cfg.context.to_string(), "--alias", &m.id]);
+        if let Some(p) = &m.mmproj {
+            c.arg("--mmproj").arg(p);
+        }
+        let log = std::env::temp_dir().join("cstudio-llama.log");
+        let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+        c.stdin(std::process::Stdio::null()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+        crate::os::quiet(&mut c);
+        let mut child = c.spawn().map_err(|e| format!("llama.cpp ne démarre pas : {e}"))?;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(600) {
+            if let Ok(Some(_)) = child.try_wait() {
+                let log = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let why = log.lines().rev().find(|l| l.contains("error") || l.contains("failed")).unwrap_or("arrêt inattendu");
+                return Err(format!("llama.cpp n'a pas pu charger ce modèle : {why}"));
+            }
+            if healthy(port) {
+                return Ok(Runner::Llama { child, port });
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = child.kill();
+        Err("llama.cpp met trop de temps à charger ce modèle".into())
+    }
+
+    fn route(&self, c: &TcpStream, q: &Request) {
+        let err = |code, m: &str| http::json(c, code, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": m}}));
+        if !q.is_local() {
+            return err(403, "réservé à cette machine");
+        }
+        if q.method == "POST" && !q.body.is_empty() && serde_json::from_slice::<serde::de::IgnoredAny>(&q.body).is_err() {
+            return err(400, "demande illisible : JSON en UTF-8 attendu");
+        }
+        let body = || serde_json::from_slice::<Value>(&q.body).unwrap_or(Value::Null);
+        match (q.method.as_str(), q.path.as_str()) {
+            ("GET", "/health" | "/") => http::json(c, 200, &json!({"status": "ok", "app": "cstudio"})),
+            ("GET", "/v1/models" | "/models") => {
+                let data: Vec<Value> = models(&self.cfg.dirs)
+                    .iter()
+                    .map(|m| json!({"id": m.id, "object": "model", "type": "model", "display_name": m.id, "created": 0, "owned_by": "cstudio"}))
+                    .collect();
+                http::json(c, 200, &json!({"object": "list", "data": data, "has_more": false}));
+            }
+            ("GET", "/cstudio/etat") => http::json(c, 200, &self.state()),
+            ("POST", "/cstudio/arreter") => {
+                self.cancel.store(true, Relaxed);
+                http::json(c, 200, &json!({"ok": true}));
+            }
+            ("POST", "/cstudio/liberer") => {
+                self.cancel.store(true, Relaxed);
+                self.unload(&mut self.loaded.lock().unwrap());
+                http::json(c, 200, &json!({"ok": true}));
+            }
+            ("POST", "/cstudio/charger") => {
+                let r = self.load(&mut self.loaded.lock().unwrap(), body()["model"].as_str().unwrap_or(""));
+                *self.last.lock().unwrap() = Instant::now();
+                match r {
+                    Ok(()) => http::json(c, 200, &json!({"ok": true})),
+                    Err(e) => err(500, &e),
+                }
+            }
+            ("POST", "/v1/messages/count_tokens") => self.count(c, &body()),
+            ("POST", "/v1/chat/completions" | "/chat/completions") => self.ask(c, q, &body(), Api::Chat),
+            ("POST", "/v1/messages") => self.ask(c, q, &body(), Api::Messages),
+            ("POST", "/v1/responses" | "/responses") => self.ask(c, q, &body(), Api::Responses),
+            _ => err(404, "adresse inconnue"),
+        }
+    }
+
+    fn state(&self) -> Value {
+        let s = self.status.lock().unwrap().clone();
+        let x = s.stats.unwrap_or_default();
+        json!({
+            "model": s.model, "engine": s.engine, "phase": s.phase, "error": s.error,
+            "tokens": s.done, "prompt": s.prompt, "speed": s.speed, "prompt_speed": s.prompt_speed,
+            "drafted": s.drafted, "accepted": s.accepted, "resident": s.resident,
+            "cache": {"used": x.used, "budget": x.budget, "total": x.total, "read": x.read, "hits": x.hits, "misses": x.misses, "sketched": x.sketched, "vram_used": x.vram_used, "vram_budget": x.vram_budget, "fetched": x.fetched},
+            "waiting": self.active.load(Relaxed).saturating_sub(1),
+        })
+    }
+
+    fn count(&self, c: &TcpStream, b: &Value) {
+        let a = anthropic(b);
+        let text = chat::render(None, &a.messages, &a.tools, false).unwrap_or_default().len() + a.tools.iter().map(|t| t.to_string().len()).sum::<usize>();
+        let n = match self.loaded.try_lock().as_deref() {
+            Ok(Loaded { run: Runner::Ours(e), .. }) => chat::render(e.template.as_deref(), &a.messages, &a.tools, a.think).map_or(text / 4, |t| e.tok.encode(&t, true).len()),
+            _ => text / 4,
+        };
+        http::json(c, 200, &json!({"input_tokens": n}));
+    }
+
+    fn ask(&self, c: &TcpStream, q: &Request, b: &Value, api: Api) {
+        let fail = |m: &str| http::json(c, 500, &json!({"type": "error", "error": {"type": "api_error", "message": m}}));
+        let mut a = match api {
+            Api::Chat => openai(b),
+            Api::Messages => anthropic(b),
+            Api::Responses => responses(b),
+        };
+        if a.messages.is_empty() {
+            return http::json(c, 400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": "aucun message"}}));
+        }
+        let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancel.store(false, Relaxed);
+        if let Err(e) = self.load(&mut l, &a.model) {
+            return fail(&e);
+        }
+        a.model = l.id.clone();
+        *self.last.lock().unwrap() = Instant::now();
+        match &mut l.run {
+            Runner::None => fail("aucun modèle chargé"),
+            Runner::Llama { port, .. } => {
+                self.status.lock().unwrap().phase = "réponse";
+                if let Err(e) = forward(c, q, *port, &self.cancel) {
+                    fail(&format!("llama.cpp ne répond plus : {e}"));
+                }
+            }
+            Runner::Ours(e) => {
+                a.options.mode = if self.cfg.fluid { Mode::Fluid } else { Mode::Faithful };
+                let mut w: Box<dyn Writer> = match api {
+                    Api::Chat => Box::new(ChatOut::new(c, &a)),
+                    Api::Messages => Box::new(MessagesOut::new(c, &a)),
+                    Api::Responses => Box::new(ResponsesOut::new(c, &a)),
+                };
+                self.answer(e, &a, &mut *w);
+            }
+        }
+        self.status.lock().unwrap().phase = "";
+        *self.last.lock().unwrap() = Instant::now();
+    }
+
+    fn answer(&self, e: &mut Engine, a: &Ask, w: &mut dyn Writer) {
+        let text = match chat::render(e.template.as_deref(), &a.messages, &a.tools, a.think) {
+            Ok(t) => t,
+            Err(m) => return w.fail(&m),
+        };
+        let ids = e.tok.encode(&text, true);
+        {
+            let mut s = self.status.lock().unwrap();
+            (s.phase, s.prompt, s.done, s.error) = ("lecture", ids.len(), 0, String::new());
+        }
+        if !w.begin() {
+            return;
+        }
+        let mut p = Parser::new(&a.tools, a.stops.clone(), text.trim_end().ends_with("<think>"));
+        let start = Instant::now();
+        let mut first: Option<Instant> = None;
+        let mut n = 0;
+        let mut pinged = Instant::now();
+        let r = e.generate(&ids, &a.options, &mut |t| {
+            if self.cancel.load(Relaxed) {
+                return false;
+            }
+            if t.is_empty() && first.is_none() || pinged.elapsed() > Duration::from_secs(5) {
+                pinged = Instant::now();
+                if !w.ping() {
+                    return false;
+                }
+            }
+            if t.is_empty() {
+                return true;
+            }
+            n += 1;
+            let f = *first.get_or_insert_with(Instant::now);
+            {
+                let mut s = self.status.lock().unwrap();
+                s.phase = "réponse";
+                s.done = n;
+                s.prompt_speed = s.prompt as f32 / f.duration_since(start).as_secs_f32().max(1e-3);
+                if n > 1 {
+                    s.speed = (n - 1) as f32 / f.elapsed().as_secs_f32().max(1e-3);
+                }
+            }
+            p.push(t, false).into_iter().all(|e| w.event(e)) && !p.stopped
+        });
+        match r {
+            Ok(r) => {
+                p.push("", true).into_iter().all(|e| w.event(e));
+                let mut s = self.status.lock().unwrap();
+                s.stats = r.experts;
+                (s.accepted, s.drafted) = (r.accepted, r.drafted);
+                s.resident = e.model.resident();
+                s.speed = r.tokens as f32 / r.time.as_secs_f32().max(1e-3);
+                drop(s);
+                w.end(&r, r.tokens >= a.options.max);
+            }
+            Err(m) => {
+                self.status.lock().unwrap().error = m.clone();
+                w.fail(&m);
+            }
+        }
+    }
+}
+
+fn healthy(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut b = [0; 12];
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_ok() && s.read_exact(&mut b).is_ok() && &b[9..] == b"200"
+}
+
+/// Transmet la demande à llama-server et recopie sa réponse au fil de l'eau.
+fn forward(mut c: &TcpStream, q: &Request, port: u16, cancel: &AtomicBool) -> std::io::Result<()> {
+    let mut s = TcpStream::connect(("127.0.0.1", port))?;
+    let path = if q.path.starts_with("/v1") { q.path.clone() } else { format!("/v1{}", q.path) };
+    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", q.body.len())?;
+    s.write_all(&q.body)?;
+    s.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut b = vec![0; 64 << 10];
+    loop {
+        if cancel.load(Relaxed) {
+            return Ok(()); // fermer la connexion arrête le calcul
+        }
+        match s.read(&mut b) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if c.write_all(&b[..n]).is_err() {
+                    return Ok(()); // le client est parti
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Api {
+    Chat,
+    Messages,
+    Responses,
+}
+
+fn options(b: &Value, max: Option<u64>) -> Options {
+    let d = Options::default();
+    let f = |k: &str, d: f32| b[k].as_f64().map_or(d, |v| v as f32);
+    Options {
+        max: max.unwrap_or(4096).clamp(1, 1 << 20) as usize,
+        temperature: f("temperature", d.temperature).clamp(0.0, 2.0),
+        top_p: f("top_p", d.top_p).clamp(0.01, 1.0),
+        top_k: b["top_k"].as_u64().map_or(d.top_k, |v| v as usize),
+        repeat: f("repeat_penalty", d.repeat).clamp(0.5, 2.0),
+        seed: b["seed"].as_u64().unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)),
+        ..d
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
+        _ => vec![],
+    }
+}
+
+fn openai(b: &Value) -> Ask {
+    Ask {
+        model: b["model"].as_str().unwrap_or("").to_owned(),
+        messages: b["messages"].as_array().cloned().unwrap_or_default(),
+        tools: b["tools"].as_array().cloned().unwrap_or_default(),
+        options: options(b, b["max_completion_tokens"].as_u64().or(b["max_tokens"].as_u64())),
+        stops: strings(&b["stop"]),
+        think: b["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap_or(false),
+        stream: b["stream"] == true,
+    }
+}
+
+fn anthropic(b: &Value) -> Ask {
+    let mut out = vec![];
+    let sys = chat::content_text(&b["system"]);
+    if !sys.is_empty() {
+        out.push(json!({"role": "system", "content": sys}));
+    }
+    for m in b["messages"].as_array().into_iter().flatten() {
+        let Some(parts) = m["content"].as_array() else {
+            out.push(m.clone());
+            continue;
+        };
+        let (mut text, mut calls) = (vec![], vec![]);
+        for p in parts {
+            match p["type"].as_str() {
+                Some("text") => text.push(p["text"].as_str().unwrap_or("").to_owned()),
+                Some("tool_use") => calls.push(json!({"id": p["id"], "type": "function", "function": {"name": p["name"], "arguments": p["input"].to_string()}})),
+                Some("tool_result") => out.push(json!({"role": "tool", "tool_call_id": p["tool_use_id"], "content": chat::content_text(&p["content"])})),
+                Some("image") => text.push("[image : ce modèle ne lit pas les images]".into()),
+                _ => {}
+            }
+        }
+        if !text.is_empty() || !calls.is_empty() {
+            let mut v = json!({"role": m["role"], "content": text.join("\n")});
+            if !calls.is_empty() {
+                v["tool_calls"] = calls.into();
+            }
+            out.push(v);
+        }
+    }
+    let tools = b["tools"].as_array().into_iter().flatten().filter(|t| t["input_schema"].is_object());
+    Ask {
+        model: b["model"].as_str().unwrap_or("").to_owned(),
+        messages: out,
+        tools: tools.map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}})).collect(),
+        options: options(b, b["max_tokens"].as_u64()),
+        stops: strings(&b["stop_sequences"]),
+        think: b["thinking"]["type"] == "enabled",
+        stream: b["stream"] == true,
+    }
+}
+
+fn responses(b: &Value) -> Ask {
+    let mut out = vec![];
+    if let Some(s) = b["instructions"].as_str() {
+        out.push(json!({"role": "system", "content": s}));
+    }
+    match &b["input"] {
+        Value::String(s) => out.push(json!({"role": "user", "content": s})),
+        Value::Array(a) => {
+            for i in a {
+                match i["type"].as_str() {
+                    Some("function_call") => {
+                        let call = json!({"id": i["call_id"], "type": "function", "function": {"name": i["name"], "arguments": i["arguments"]}});
+                        // plusieurs appels de suite appartiennent au même message
+                        match out.last_mut().and_then(|m: &mut Value| m.get_mut("tool_calls")).and_then(Value::as_array_mut) {
+                            Some(v) => v.push(call),
+                            None => out.push(json!({"role": "assistant", "content": "", "tool_calls": [call]})),
+                        }
+                    }
+                    Some("function_call_output") => out.push(json!({"role": "tool", "tool_call_id": i["call_id"], "content": chat::content_text(&i["output"])})),
+                    Some("reasoning") => {}
+                    _ if i["role"].is_string() => out.push(json!({"role": i["role"], "content": chat::content_text(&i["content"])})),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let tools = b["tools"].as_array().into_iter().flatten().filter(|t| t["type"] == "function");
+    Ask {
+        model: b["model"].as_str().unwrap_or("").to_owned(),
+        messages: out,
+        tools: tools.map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}})).collect(),
+        options: options(b, b["max_output_tokens"].as_u64()),
+        stops: vec![],
+        think: false,
+        stream: b["stream"] == true,
+    }
+}
+
+fn unique(prefix: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!("{prefix}{:x}{:x}", now(), N.fetch_add(1, Relaxed))
+}
+
+struct ChatOut<'a> {
+    c: &'a TcpStream,
+    sse: Option<Sse<'a>>,
+    stream: bool,
+    id: String,
+    model: String,
+    text: String,
+    think: String,
+    calls: Vec<Value>,
+}
+impl<'a> ChatOut<'a> {
+    fn new(c: &'a TcpStream, a: &Ask) -> Self {
+        ChatOut { c, sse: None, stream: a.stream, id: unique("chatcmpl-"), model: a.model.clone(), text: String::new(), think: String::new(), calls: vec![] }
+    }
+    fn delta(&mut self, d: Value, finish: Value) -> bool {
+        let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": now(), "model": self.model, "choices": [{"index": 0, "delta": d, "finish_reason": finish}]});
+        self.sse.as_mut().is_none_or(|s| s.send(None, &v.to_string()))
+    }
+}
+impl Writer for ChatOut<'_> {
+    fn begin(&mut self) -> bool {
+        if self.stream {
+            self.sse = Sse::start(self.c);
+            return self.sse.is_some() && self.delta(json!({"role": "assistant", "content": ""}), Value::Null);
+        }
+        true
+    }
+    fn ping(&mut self) -> bool {
+        self.sse.as_mut().is_none_or(Sse::ping)
+    }
+    fn event(&mut self, e: Event) -> bool {
+        match e {
+            Event::Text(t) => {
+                self.text += &t;
+                self.delta(json!({"content": t}), Value::Null)
+            }
+            Event::Think(t) => {
+                self.think += &t;
+                self.delta(json!({"reasoning_content": t}), Value::Null)
+            }
+            Event::Call(n, a) => {
+                let mut v = json!({"id": unique("call_"), "type": "function", "function": {"name": n, "arguments": a.to_string()}});
+                self.calls.push(v.clone());
+                v["index"] = (self.calls.len() - 1).into();
+                self.delta(json!({"tool_calls": [v]}), Value::Null)
+            }
+        }
+    }
+    fn end(&mut self, r: &Report, full: bool) {
+        let why = if !self.calls.is_empty() { "tool_calls" } else if full { "length" } else { "stop" };
+        let usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.tokens, "total_tokens": r.prompt + r.tokens});
+        if self.stream {
+            self.delta(json!({}), why.into());
+            let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": now(), "model": self.model, "choices": [], "usage": usage});
+            if let Some(s) = &mut self.sse {
+                s.send(None, &v.to_string());
+                s.send(None, "[DONE]");
+            }
+            return;
+        }
+        let mut m = json!({"role": "assistant", "content": self.text});
+        if !self.think.is_empty() {
+            m["reasoning_content"] = self.think.as_str().into();
+        }
+        if !self.calls.is_empty() {
+            m["tool_calls"] = self.calls.clone().into();
+        }
+        http::json(self.c, 200, &json!({"id": self.id, "object": "chat.completion", "created": now(), "model": self.model, "choices": [{"index": 0, "message": m, "finish_reason": why}], "usage": usage}));
+    }
+    fn fail(&mut self, m: &str) {
+        let v = json!({"error": {"type": "api_error", "message": m}});
+        match &mut self.sse {
+            Some(s) => drop(s.send(None, &v.to_string())),
+            None => http::json(self.c, 500, &v),
+        }
+    }
+}
+
+struct MessagesOut<'a> {
+    c: &'a TcpStream,
+    sse: Option<Sse<'a>>,
+    stream: bool,
+    id: String,
+    model: String,
+    blocks: Vec<Value>,
+    open: bool,
+}
+impl<'a> MessagesOut<'a> {
+    fn new(c: &'a TcpStream, a: &Ask) -> Self {
+        MessagesOut { c, sse: None, stream: a.stream, id: unique("msg_"), model: a.model.clone(), blocks: vec![], open: false }
+    }
+    fn send(&mut self, v: Value) -> bool {
+        self.sse.as_mut().is_none_or(|s| s.send(v["type"].as_str(), &v.to_string()))
+    }
+    fn close(&mut self) -> bool {
+        let was = std::mem::replace(&mut self.open, false);
+        !was || self.send(json!({"type": "content_block_stop", "index": self.blocks.len() - 1}))
+    }
+    fn piece(&mut self, kind: &str, field: &str, delta: &str, t: String) -> bool {
+        if !(self.open && self.blocks.last().is_some_and(|b| b["type"] == kind)) {
+            let mut b = json!({"type": kind, field: ""});
+            if kind == "thinking" {
+                b["signature"] = "".into();
+            }
+            if !self.close() {
+                return false;
+            }
+            self.blocks.push(b.clone());
+            self.open = true;
+            if !self.send(json!({"type": "content_block_start", "index": self.blocks.len() - 1, "content_block": b})) {
+                return false;
+            }
+        }
+        let i = self.blocks.len() - 1;
+        if let Value::String(s) = &mut self.blocks[i][field] {
+            *s += &t;
+        }
+        self.send(json!({"type": "content_block_delta", "index": i, "delta": {"type": delta, field: t}}))
+    }
+    fn message(&self, r: &Report, why: Value) -> Value {
+        json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": self.blocks, "stop_reason": why, "stop_sequence": null,
+            "usage": {"input_tokens": r.prompt, "output_tokens": r.tokens}})
+    }
+}
+impl Writer for MessagesOut<'_> {
+    fn begin(&mut self) -> bool {
+        if !self.stream {
+            return true;
+        }
+        self.sse = Sse::start(self.c);
+        let m = self.message(&Report::default(), Value::Null);
+        self.sse.is_some() && self.send(json!({"type": "message_start", "message": m}))
+    }
+    fn ping(&mut self) -> bool {
+        self.sse.is_none() || self.send(json!({"type": "ping"}))
+    }
+    fn event(&mut self, e: Event) -> bool {
+        match e {
+            Event::Text(t) => {
+                // pas de bloc pour les seuls retours à la ligne autour d'un appel d'outil
+                if !self.open && t.trim().is_empty() {
+                    return true;
+                }
+                self.piece("text", "text", "text_delta", t)
+            }
+            Event::Think(t) => self.piece("thinking", "thinking", "thinking_delta", t),
+            Event::Call(n, a) => {
+                self.close();
+                let id = unique("toolu_");
+                self.blocks.push(json!({"type": "tool_use", "id": id, "name": n, "input": a}));
+                self.open = true;
+                let i = self.blocks.len() - 1;
+                self.send(json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": id, "name": n, "input": {}}}))
+                    && self.send(json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": a.to_string()}}))
+                    && self.close()
+            }
+        }
+    }
+    fn end(&mut self, r: &Report, full: bool) {
+        let tool = self.blocks.iter().any(|b| b["type"] == "tool_use");
+        let why = if tool { "tool_use" } else if full { "max_tokens" } else { "end_turn" };
+        if self.stream {
+            self.close();
+            self.send(json!({"type": "message_delta", "delta": {"stop_reason": why, "stop_sequence": null}, "usage": {"input_tokens": r.prompt, "output_tokens": r.tokens}}));
+            self.send(json!({"type": "message_stop"}));
+        } else {
+            http::json(self.c, 200, &self.message(r, why.into()));
+        }
+    }
+    fn fail(&mut self, m: &str) {
+        let v = json!({"type": "error", "error": {"type": "api_error", "message": m}});
+        if self.sse.is_some() {
+            self.send(v);
+        } else {
+            http::json(self.c, 500, &v);
+        }
+    }
+}
+
+struct ResponsesOut<'a> {
+    c: &'a TcpStream,
+    sse: Option<Sse<'a>>,
+    stream: bool,
+    id: String,
+    model: String,
+    items: Vec<Value>,
+    open: bool,
+    seq: u64,
+}
+impl<'a> ResponsesOut<'a> {
+    fn new(c: &'a TcpStream, a: &Ask) -> Self {
+        ResponsesOut { c, sse: None, stream: a.stream, id: unique("resp_"), model: a.model.clone(), items: vec![], open: false, seq: 0 }
+    }
+    fn send(&mut self, mut v: Value) -> bool {
+        v["sequence_number"] = self.seq.into();
+        self.seq += 1;
+        self.sse.as_mut().is_none_or(|s| s.send(v["type"].as_str(), &v.to_string()))
+    }
+    fn body(&self, status: &str, r: Option<&Report>) -> Value {
+        let usage = r.map(|r| json!({"input_tokens": r.prompt, "output_tokens": r.tokens, "total_tokens": r.prompt + r.tokens, "input_tokens_details": {"cached_tokens": r.reused}, "output_tokens_details": {"reasoning_tokens": 0}}));
+        json!({"id": self.id, "object": "response", "created_at": now(), "status": status, "model": self.model, "output": self.items, "usage": usage, "error": null, "tools": [], "parallel_tool_calls": true})
+    }
+    fn close(&mut self) -> bool {
+        if !std::mem::replace(&mut self.open, false) {
+            return true;
+        }
+        let i = self.items.len() - 1;
+        self.items[i]["status"] = "completed".into();
+        let it = self.items[i].clone();
+        let part = &it["content"][0];
+        self.send(json!({"type": "response.output_text.done", "item_id": it["id"], "output_index": i, "content_index": 0, "text": part["text"]}))
+            && self.send(json!({"type": "response.content_part.done", "item_id": it["id"], "output_index": i, "content_index": 0, "part": part}))
+            && self.send(json!({"type": "response.output_item.done", "output_index": i, "item": it}))
+    }
+}
+impl Writer for ResponsesOut<'_> {
+    fn begin(&mut self) -> bool {
+        if !self.stream {
+            return true;
+        }
+        self.sse = Sse::start(self.c);
+        let b = self.body("in_progress", None);
+        self.sse.is_some() && self.send(json!({"type": "response.created", "response": b}))
+    }
+    fn ping(&mut self) -> bool {
+        self.sse.as_mut().is_none_or(Sse::ping)
+    }
+    fn event(&mut self, e: Event) -> bool {
+        match e {
+            Event::Think(_) => self.ping(),
+            Event::Text(t) => {
+                if !self.open {
+                    if t.trim().is_empty() {
+                        return true;
+                    }
+                    let id = unique("item_");
+                    let i = self.items.len();
+                    let part = json!({"type": "output_text", "text": "", "annotations": []});
+                    let it = |c: Value| json!({"id": id, "type": "message", "role": "assistant", "status": "in_progress", "content": c});
+                    self.items.push(it(json!([part])));
+                    self.open = true;
+                    if !(self.send(json!({"type": "response.output_item.added", "output_index": i, "item": it(json!([]))}))
+                        && self.send(json!({"type": "response.content_part.added", "item_id": id, "output_index": i, "content_index": 0, "part": part})))
+                    {
+                        return false;
+                    }
+                }
+                let i = self.items.len() - 1;
+                if let Value::String(s) = &mut self.items[i]["content"][0]["text"] {
+                    *s += &t;
+                }
+                let id = self.items[i]["id"].clone();
+                self.send(json!({"type": "response.output_text.delta", "item_id": id, "output_index": i, "content_index": 0, "delta": t}))
+            }
+            Event::Call(n, a) => {
+                self.close();
+                let i = self.items.len();
+                let args = a.to_string();
+                let mut it = json!({"id": unique("fc_"), "type": "function_call", "status": "in_progress", "call_id": unique("call_"), "name": n, "arguments": ""});
+                let ok = self.send(json!({"type": "response.output_item.added", "output_index": i, "item": it}))
+                    && self.send(json!({"type": "response.function_call_arguments.delta", "item_id": it["id"], "output_index": i, "delta": args}))
+                    && self.send(json!({"type": "response.function_call_arguments.done", "item_id": it["id"], "output_index": i, "arguments": args}));
+                (it["status"], it["arguments"]) = ("completed".into(), args.into());
+                self.items.push(it.clone());
+                ok && self.send(json!({"type": "response.output_item.done", "output_index": i, "item": it}))
+            }
+        }
+    }
+    fn end(&mut self, r: &Report, full: bool) {
+        self.close();
+        let mut b = self.body(if full { "incomplete" } else { "completed" }, Some(r));
+        if full {
+            b["incomplete_details"] = json!({"reason": "max_output_tokens"});
+        }
+        if self.stream {
+            self.send(json!({"type": if full { "response.incomplete" } else { "response.completed" }, "response": b}));
+        } else {
+            http::json(self.c, 200, &b);
+        }
+    }
+    fn fail(&mut self, m: &str) {
+        let mut b = self.body("failed", None);
+        b["error"] = json!({"code": "server_error", "message": m});
+        if self.sse.is_some() {
+            self.send(json!({"type": "response.failed", "response": b}));
+        } else {
+            http::json(self.c, 500, &b);
+        }
+    }
+}

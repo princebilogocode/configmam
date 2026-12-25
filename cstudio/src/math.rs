@@ -94,7 +94,8 @@ unsafe impl Sync for Mat {}
 /// `out[t] = m · x[t]` pour chaque ligne d'entrée.
 pub fn mul(pool: &Pool, m: &Mat, x: &[f32], out: &mut [f32], tmp: &mut Vec<Input>) {
     let t = x.len() / m.ins;
-    debug_assert_eq!(out.len(), t * m.outs);
+    // Vérifié même en version finale : un fil écrirait hors du tampon.
+    assert!(x.len() == t * m.ins && out.len() == t * m.outs, "dimensions incohérentes");
     if tmp.len() < t {
         tmp.resize_with(t, Input::default);
     }

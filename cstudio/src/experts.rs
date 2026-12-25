@@ -7,6 +7,7 @@ use crate::math::silu_mul;
 use crate::os::{self, Direct, PAGE, Region};
 use crate::pool::{Out, Pool};
 use crate::quant::{DETAIL, Input, SKETCH, Ty, dot_layers, dot_n};
+use crate::vram::{Fetched, Vram};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -18,8 +19,9 @@ use std::time::{Duration, Instant};
 pub enum Need {
     /// Les poids complets, quitte à attendre le SSD.
     Exact,
-    /// Au moins l'ébauche.
-    Sketch,
+    /// Une part d'erreur tolérée, de 0 (exact) à 1. Un expert ignoré coûte son poids dans la réponse, une
+    /// ébauche environ un tiers : on ne lit que ce qui ramène chaque token sous cette part.
+    Within(f32),
     /// Seulement ce qui est déjà en mémoire : sert à proposer des mots, vérifiés ensuite.
     Memory,
 }
@@ -60,6 +62,9 @@ impl LayerMap {
     }
 }
 
+/// Erreur relative d'une ébauche de 2 bits.
+const SKETCH_COST: f32 = 0.35;
+
 const S: usize = 0;
 const D: usize = 1;
 
@@ -73,6 +78,8 @@ struct Req {
 struct Done {
     id: usize,
     buf: Result<Region, String>,
+    /// Vient de la carte graphique.
+    card: bool,
 }
 
 struct Queue {
@@ -89,6 +96,10 @@ pub struct Stats {
     pub skipped: u64,
     pub read: u64,
     pub wait: Duration,
+    pub vram_used: u64,
+    pub vram_budget: u64,
+    /// Octets ramenés de la carte.
+    pub fetched: u64,
     pub used: u64,
     pub budget: u64,
     pub total: u64,
@@ -99,6 +110,8 @@ pub struct Limits {
     pub keep_free: u64,
     /// Plafond du cache, 0 : aucun.
     pub max: u64,
+    /// Se servir de la mémoire de la carte graphique.
+    pub vram: bool,
 }
 
 pub struct Experts {
@@ -116,6 +129,7 @@ pub struct Experts {
     pinned: Vec<bool>,
     queue: Arc<Queue>,
     done: Mutex<Receiver<Done>>,
+    vram: Option<Vram>,
     pending: usize,
     pub stats: Stats,
     pub limits: Limits,
@@ -133,6 +147,13 @@ const WINDOW: usize = 24;
 impl Experts {
     /// `files` : le modèle préparé, et éventuellement sa copie sur un second disque.
     pub fn open(files: &[PathBuf], maps: Vec<LayerMap>, n: usize, active: usize, dim: usize, ff: usize, limits: Limits) -> Result<Experts, String> {
+        let size = std::fs::metadata(&files[0]).map_err(|e| e.to_string())?.len();
+        for m in &maps {
+            let shapes = m.parts.iter().enumerate().all(|(i, p)| (p.ins, p.outs) == if i == 2 { (ff, dim) } else { (dim, ff) });
+            if !shapes || m.at + m.stride() * n as u64 > size {
+                return Err("modèle préparé illisible : relance sa préparation".into());
+            }
+        }
         let (tx, done) = channel();
         let queue = Arc::new(Queue { list: Mutex::new((VecDeque::new(), false)), wake: Condvar::new() });
         for f in files {
@@ -142,6 +163,23 @@ impl Experts {
                 std::thread::spawn(move || reader(d, &q, &tx));
             }
         }
+        let vram = if limits.vram {
+            let mut sizes: Vec<u32> = maps.iter().flat_map(|m| [m.sketch_len as u32, m.detail_len as u32]).collect();
+            sizes.sort();
+            sizes.dedup();
+            let (vt, vr) = channel::<Fetched>();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for f in vr {
+                    if tx.send(Done { id: f.id, buf: f.data.ok_or_else(String::new), card: true }).is_err() {
+                        return;
+                    }
+                }
+            });
+            Vram::start(&sizes, vt)
+        } else {
+            None
+        };
         let count = maps.len() * n;
         let total = maps.iter().map(|m| m.stride() * n as u64).sum();
         let profile = files[0].with_extension("chaleur");
@@ -167,6 +205,7 @@ impl Experts {
             ff,
             queue,
             done: Mutex::new(done),
+            vram,
             pending: 0,
             stats: Stats { total, ..Default::default() },
             limits,
@@ -200,6 +239,10 @@ impl Experts {
             b = b.min(self.limits.max);
         }
         self.stats.budget = b;
+        if let Some(v) = &mut self.vram {
+            v.adapt();
+            (self.stats.vram_used, self.stats.vram_budget, self.stats.fetched) = (v.used, v.budget, v.fetched);
+        }
         self.shrink(0);
     }
 
@@ -225,11 +268,30 @@ impl Experts {
             }
             let r = self.slots[best.1].take().unwrap();
             self.stats.used -= r.len() as u64;
+            if let Some(mut v) = self.vram.take() {
+                // Sur la carte, une copie que la RAM possède aussi ne vaut presque rien.
+                v.store(best.1, r, best.0, |s| if self.slots[s].is_some() { self.worth(s) * 0.1 } else { self.worth(s) });
+                self.vram = Some(v);
+            }
         }
     }
 
     fn request(&mut self, slot: usize, urgent: bool) -> Result<(), String> {
-        if self.slots[slot].is_some() || self.loading[slot] {
+        if self.slots[slot].is_some() {
+            return Ok(());
+        }
+        if self.loading[slot] {
+            if urgent {
+                // demandé d'avance et encore en attente : passe devant
+                let mut q = self.queue.list.lock().unwrap();
+                if let Some(i) = q.0.iter().position(|r| r.id == slot && !r.urgent)
+                    && let Some(mut r) = q.0.remove(i)
+                {
+                    r.urgent = true;
+                    let i = q.0.partition_point(|x| x.urgent);
+                    q.0.insert(i, r);
+                }
+            }
             return Ok(());
         }
         let (layer, e) = (slot / 2 / self.n, slot / 2 % self.n);
@@ -239,9 +301,16 @@ impl Experts {
         self.shrink(len as u64);
         let buf = Region::new(len).ok_or("mémoire insuffisante")?;
         self.stats.used += buf.len() as u64;
-        self.stats.read += buf.len() as u64;
         self.loading[slot] = true;
         self.pending += 1;
+        let buf = match &mut self.vram {
+            Some(v) => match v.fetch(slot, buf) {
+                Ok(()) => return Ok(()),
+                Err(b) => b,
+            },
+            None => buf,
+        };
+        self.stats.read += buf.len() as u64;
         let mut q = self.queue.list.lock().unwrap();
         let r = Req { id: slot, layer, at, buf, urgent };
         if urgent {
@@ -274,6 +343,16 @@ impl Experts {
             first = false;
             self.pending -= 1;
             self.loading[d.id] = false;
+            if d.card && d.buf.is_err() {
+                // Pilote réinitialisé, carte retirée : tout continue sans elle.
+                if let Some(v) = &mut self.vram {
+                    v.abandon();
+                }
+                let m = &self.maps[d.id / 2 / self.n];
+                self.stats.used -= if d.id % 2 == S { m.sketch_len } else { m.detail_len } as u64;
+                self.request(d.id, true)?;
+                continue;
+            }
             self.slots[d.id] = Some(d.buf?);
         }
     }
@@ -290,18 +369,7 @@ impl Experts {
         let (n, d, ff) = (self.n, self.dim, self.ff);
         let t = x.len() / d;
         self.adapt();
-        // Qui demande quoi : pour chaque expert, les tokens concernés et leur poids.
-        let mut users: Vec<Vec<(usize, f32)>> = vec![vec![]; n];
-        let mut order: Vec<usize> = Vec::with_capacity(n);
-        for (i, p) in probs.chunks_exact(n).enumerate() {
-            order.clear();
-            order.extend(0..n);
-            order.select_nth_unstable_by(self.active - 1, |a, b| p[*b].total_cmp(&p[*a]));
-            let sum: f32 = order[..self.active].iter().map(|e| p[*e]).sum();
-            for &e in &order[..self.active] {
-                users[e].push((i, p[e] / sum));
-            }
-        }
+        let users = self.users(probs);
         let list: Vec<usize> = (0..n).filter(|e| !users[*e].is_empty()).collect();
         if need != Need::Memory {
             for &e in &list {
@@ -324,72 +392,81 @@ impl Experts {
             }
         });
 
+        // Ce qu'il faut avoir de chaque expert : 0 rien de plus, 1 l'ébauche, 2 tout.
+        let want = self.choose(layer, probs.len() / n, &users, need);
         // Résultats rangés par expert puis additionnés dans l'ordre : le texte ne dépend pas de l'ordre des lectures.
         let mut results: Vec<Option<Vec<f32>>> = vec![None; n];
+        let split = self.split(layer);
+        let has = |me: &Self, e: usize| -> u8 {
+            let id = layer * n + e;
+            if me.exact(layer, id) { 2 } else { me.slots[id * 2 + S].is_some() as u8 }
+        };
         let mut todo: Vec<usize> = vec![];
         for &e in &list {
-            let id = layer * n + e;
-            if need == Need::Memory && !self.exact(layer, id) && self.slots[id * 2 + S].is_none() {
+            if has(self, e).max(want[e]) == 0 {
                 self.stats.skipped += 1;
             } else {
                 todo.push(e);
             }
         }
-        // Les présents d'abord ; parmi les absents, les plus utilisés.
+        // Les présents se calculent pendant que les absents arrivent ; les plus lourds sont demandés d'abord.
+        let load = |e: usize| users[e].iter().map(|u| u.1).fold(0.0, f32::max);
+        todo.sort_by(|a, b| load(*b).total_cmp(&load(*a)));
         let mut asked = vec![false; n];
         let mut flying = 0usize;
         while !todo.is_empty() {
             for &e in &todo {
-                let id = layer * n + e;
-                if asked[e] || need == Need::Memory {
+                if asked[e] {
                     continue;
                 }
-                let ok = self.exact(layer, id) || need == Need::Sketch && self.slots[id * 2 + S].is_some();
-                if ok {
-                    self.pinned[id] = true;
-                    self.stats.hits += self.exact(layer, id) as u64;
-                    asked[e] = true;
+                let id = layer * n + e;
+                let h = has(self, e);
+                if h >= want[e] {
+                    self.stats.hits += 1;
                 } else if flying < WINDOW {
-                    self.pinned[id] = true;
                     self.stats.misses += 1;
-                    asked[e] = true;
                     flying += 1;
-                    if need == Need::Sketch || self.split(layer) {
+                    self.pinned[id] = true;
+                    if h == 0 && (want[e] == 1 || split) {
                         self.request(id * 2 + S, true)?;
                     }
-                    if need == Need::Exact {
+                    if want[e] == 2 {
                         self.request(id * 2 + D, true)?;
                     }
+                } else {
+                    continue;
                 }
+                self.pinned[id] = true;
+                asked[e] = true;
             }
-            let ready: Vec<usize> = todo
-                .iter()
-                .copied()
-                .filter(|&e| {
-                    let id = layer * n + e;
-                    self.exact(layer, id) || need != Need::Exact && self.slots[id * 2 + S].is_some()
-                })
-                .collect();
+            let ready: Vec<usize> = todo.iter().copied().filter(|&e| asked[e] && has(self, e) >= want[e]).collect();
             if ready.is_empty() {
                 self.collect(true)?;
                 continue;
             }
             self.compute(pool, layer, &ready, &users, ff, &mut results);
             for &e in &ready {
-                let id = layer * n + e;
-                self.pinned[id] = false;
-                if !self.exact(layer, id) {
-                    self.stats.sketched += 1;
-                }
+                self.pinned[layer * n + e] = false;
+                self.stats.sketched += (has(self, e) < 2) as u64;
             }
             flying = flying.saturating_sub(ready.len());
             todo.retain(|e| !ready.contains(e));
             self.collect(false)?;
         }
+        // Un token dont des experts ont été ignorés répartit leur poids sur les autres.
+        let mut got = vec![0f32; t];
+        for &e in &list {
+            if results[e].is_some() {
+                users[e].iter().for_each(|u| got[u.0] += u.1);
+            }
+        }
+        // Les lectures d'avance de cette couche ont servi, ou se sont trompées.
+        self.pinned[layer * n..(layer + 1) * n].fill(false);
         out.fill(0.0);
         for &e in &list {
             let Some(r) = &results[e] else { continue };
             for (r, &(i, w)) in r.chunks_exact(d).zip(&users[e]) {
+                let w = w / got[i];
                 out[i * d..][..d].iter_mut().zip(r).for_each(|(o, v)| *o += w * v);
             }
         }
@@ -402,6 +479,99 @@ impl Experts {
             }
         }
         Ok(())
+    }
+
+    /// Pour chaque expert, les tokens qui le demandent et le poids de sa réponse.
+    fn users(&self, probs: &[f32]) -> Vec<Vec<(usize, f32)>> {
+        let n = self.n;
+        let mut users: Vec<Vec<(usize, f32)>> = vec![vec![]; n];
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        for (i, p) in probs.chunks_exact(n).enumerate() {
+            order.clear();
+            order.extend(0..n);
+            order.select_nth_unstable_by(self.active - 1, |a, b| p[*b].total_cmp(&p[*a]));
+            let sum: f32 = order[..self.active].iter().map(|e| p[*e]).sum();
+            for &e in &order[..self.active] {
+                users[e].push((i, p[e] / sum));
+            }
+        }
+        users
+    }
+
+    /// Lit d'avance les experts que `layer` va sans doute demander, pendant que la couche d'avant se calcule.
+    pub fn ahead(&mut self, layer: usize, probs: &[f32], need: Need) -> Result<(), String> {
+        if need == Need::Memory {
+            return Ok(());
+        }
+        let users = self.users(probs);
+        let want = self.choose(layer, probs.len() / self.n, &users, need);
+        let split = self.split(layer);
+        let mut list: Vec<(f32, usize)> =
+            (0..self.n).filter(|e| want[*e] > 0 && !users[*e].is_empty()).map(|e| (users[e].iter().map(|u| u.1).fold(0.0, f32::max), e)).collect();
+        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut asked = 0;
+        for (_, e) in list {
+            let id = layer * self.n + e;
+            // Ce qui est là doit y rester jusqu'au calcul.
+            self.pinned[id] = true;
+            let need = [want[e] == 1 || split, want[e] == 2];
+            for k in [S, D] {
+                if need[k] && self.slots[id * 2 + k].is_none() && !self.loading[id * 2 + k] {
+                    if asked >= WINDOW {
+                        return Ok(());
+                    }
+                    self.request(id * 2 + k, false)?;
+                    asked += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Choisit les lectures les plus utiles : la plus forte baisse d'erreur par octet, jusqu'au seuil de chaque token.
+    fn choose(&self, layer: usize, t: usize, users: &[Vec<(usize, f32)>], need: Need) -> Vec<u8> {
+        let max = match need {
+            Need::Exact => return vec![2; self.n],
+            Need::Memory => return vec![0; self.n],
+            Need::Within(m) => m,
+        };
+        let m = &self.maps[layer];
+        let split = self.split(layer);
+        let cost = [1.0, SKETCH_COST, 0.0];
+        let mut level: Vec<u8> = (0..self.n)
+            .map(|e| {
+                let id = layer * self.n + e;
+                if self.exact(layer, id) { 2 } else { self.slots[id * 2 + S].is_some() as u8 }
+            })
+            .collect();
+        let have = level.clone();
+        let mut of: Vec<Vec<(usize, f32)>> = vec![vec![]; t];
+        for (e, u) in users.iter().enumerate() {
+            u.iter().for_each(|&(i, w)| of[i].push((e, w)));
+        }
+        // Un octet venu de la carte coûte bien moins qu'un octet du SSD.
+        let near = |slot: usize| if self.vram.as_ref().is_some_and(|v| v.places.contains_key(&slot)) { 0.08 } else { 1.0 };
+        for v in &of {
+            loop {
+                let error: f32 = v.iter().map(|&(e, w)| w * cost[level[e] as usize]).sum();
+                if error <= max {
+                    break;
+                }
+                let gain = |&(e, w): &(usize, f32)| {
+                    let id = (layer * self.n + e) * 2;
+                    let (sk, de) = (m.sketch_len as f32 * near(id + S), m.detail_len as f32 * near(id + D));
+                    let full = if have[e] == 1 || !split { de } else { sk + de };
+                    match level[e] {
+                        0 => [(w * (1.0 - SKETCH_COST) / sk, e, 1), (w / full, e, 2)].into_iter().max_by(|a, b| a.0.total_cmp(&b.0)),
+                        1 => Some((w * SKETCH_COST / de, e, 2)),
+                        _ => None,
+                    }
+                };
+                let Some((_, e, l)) = v.iter().filter_map(gain).max_by(|a, b| a.0.total_cmp(&b.0)) else { break };
+                level[e] = l;
+            }
+        }
+        level
     }
 
     fn compute(&self, pool: &Pool, layer: usize, ready: &[usize], users: &[Vec<(usize, f32)>], ff: usize, results: &mut [Option<Vec<f32>>]) {
@@ -560,7 +730,7 @@ fn reader(f: Direct, q: &Queue, tx: &Sender<Done>) {
             Ok(_) => Err(format!("modèle incomplet (couche {})", r.layer)),
             Err(e) => Err(format!("lecture du modèle impossible : {e}")),
         };
-        if tx.send(Done { id: r.id, buf }).is_err() {
+        if tx.send(Done { id: r.id, buf, card: false }).is_err() {
             return;
         }
     }

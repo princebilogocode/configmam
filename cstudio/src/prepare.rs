@@ -5,7 +5,7 @@
 use crate::experts::{LayerMap, Part, aligned};
 use crate::gguf::Gguf;
 use crate::model::Config;
-use crate::os::{Direct, Region};
+use crate::os::{Direct, PAGE, Region};
 use crate::quant::{DETAIL, SKETCH, Ty, decode, sketch_of, split_q4k};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -153,7 +153,8 @@ pub fn open(dir: &Path) -> Result<Prepared, String> {
     let v: Value = serde_json::from_slice(&std::fs::read(dir.join("carte.json")).map_err(|_| bad())?).map_err(|_| bad())?;
     let experts = dir.join("experts.bin");
     let size = std::fs::metadata(&experts).map_err(|_| bad())?.len();
-    let n = |v: &Value| v.as_u64().filter(|n| *n < 1 << 40).map(|n| n as usize);
+    // Bornes larges, qui rendent tout débordement impossible dans les calculs de taille.
+    let n = |v: &Value| v.as_u64().filter(|n| *n < 1 << 31).map(|n| n as usize);
     let mut maps = vec![];
     for l in v["couches"].as_array().filter(|_| v["version"] == 1).ok_or_else(bad)? {
         let mut parts = vec![];
@@ -163,9 +164,9 @@ pub fn open(dir: &Path) -> Result<Prepared, String> {
             parts.push(Part { ty, ins: f(1)?, outs: f(2)?, sketch: f(3)?, detail: f(4)? });
         }
         let g = |k: &str| n(&l[k]).ok_or_else(bad);
-        let m = LayerMap { parts: parts.try_into().map_err(|_| bad())?, at: g("at")? as u64, sketch_len: g("sketch")?, detail_len: g("detail")? };
-        let fits = m.parts.iter().all(|p| p.ins % 256 == 0 && p.sketch + p.sketch_len() <= m.sketch_len && p.detail + p.detail_len() <= m.detail_len);
-        if !fits || m.at + m.stride() > size {
+        let m = LayerMap { parts: parts.try_into().map_err(|_| bad())?, at: l["at"].as_u64().filter(|a| *a < 1 << 48 && a % PAGE as u64 == 0).ok_or_else(bad)?, sketch_len: g("sketch")?, detail_len: g("detail")? };
+        let fits = m.parts.iter().all(|p| p.ins % 256 == 0 && p.ins <= 1 << 20 && p.outs <= 1 << 20 && p.sketch + p.sketch_len() <= m.sketch_len && p.detail + p.detail_len() <= m.detail_len);
+        if !fits || m.sketch_len % PAGE != 0 || m.detail_len % PAGE != 0 || m.at + m.stride() > size {
             return Err(bad());
         }
         maps.push(m);
