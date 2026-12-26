@@ -132,7 +132,14 @@ fn placement(list: &str, vision: bool) -> Vec<String> {
         .collect();
     let chip = |n: &str| {
         let n = n.to_lowercase();
-        ["hd graphics", "iris", "radeon graphics", "radeon(tm) graphics", "vega", "adreno"].iter().any(|x| n.contains(x)) || n.contains("intel") && !n.contains("arc")
+        let has = |l: &[&str]| l.iter().any(|x| n.contains(x));
+        if has(&["intel"]) {
+            // Les cartes Arc portent une lettre et un numéro (A770, B580) ; les puces, non (Arc Graphics, 140V).
+            !has(&["arc(tm) a", "arc(tm) b", "arc a", "arc b", "arc(tm) pro", "arc pro"])
+        } else {
+            // Une puce AMD s'appelle « Radeon … Graphics », sans RX ni PRO.
+            has(&["adreno"]) || has(&["radeon"]) && has(&["graphics"]) && !has(&["rx ", "pro "])
+        }
     };
     let (chips, cards): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| chip(d.1));
     // Un lot de 512 occupe une petite carte si longtemps que Windows la croit figée et la réinitialise
@@ -1010,5 +1017,14 @@ mod tests {
         assert_eq!(placement("  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11200 MiB free)", true).join(" "), "--device CUDA0 --fit-target 768");
         assert_eq!(placement("  Vulkan0: Intel(R) UHD Graphics (8000 MiB, 7000 MiB free)", true).join(" "), "--ubatch-size 128");
         assert!(placement("", true).is_empty());
+        let one = |n: &str| placement(&format!("  Vulkan0: {n} (16368 MiB, 15000 MiB free)"), false).join(" ");
+        for card in ["AMD Radeon RX 7800 XT", "Radeon RX Vega", "AMD Radeon RX 580 Series", "AMD Radeon PRO W7700", "Intel(R) Arc(TM) A770 Graphics", "Intel(R) Arc(TM) B580 Graphics", "NVIDIA GeForce RTX 4080"] {
+            assert_eq!(one(card), "--device Vulkan0 --fit-target 1023", "{card}");
+        }
+        for chip in ["AMD Radeon(TM) Graphics", "AMD Radeon 780M Graphics", "AMD Radeon(TM) Vega 8 Graphics", "Intel(R) Iris(R) Xe Graphics", "Intel(R) UHD Graphics 770", "Intel(R) Arc(TM) Graphics", "Intel(R) Arc(TM) 140V GPU (16GB)"] {
+            assert_eq!(one(chip), "--ubatch-size 128", "{chip}");
+        }
+        let both = "  Vulkan0: AMD Radeon RX 6500 XT (4096 MiB, 3900 MiB free)\n  Vulkan1: AMD Radeon(TM) Graphics (8000 MiB, 7000 MiB free)";
+        assert_eq!(placement(both, true).join(" "), "--device Vulkan0 --fit-target 256 --mmproj-device Vulkan1 --ubatch-size 128");
     }
 }

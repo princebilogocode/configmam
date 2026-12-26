@@ -42,7 +42,8 @@ pub fn variant(kind: &str, h: &Hw) -> &'static str {
         let driver: f32 = g.driver.parse().unwrap_or(0.0);
         match g.cuda {
             Some(c) if c >= (7, 5) && driver >= 580.0 && kind == "llama" => return "cuda13",
-            Some(c) if c >= (6, 0) && driver >= 551.0 => return "cuda12",
+            // Générations lues dans les paquets : 5.0 et plus pour le texte, 6.1 et plus pour les images.
+            Some(c) if c >= (if kind == "sd" { (6, 1) } else { (6, 0) }) && driver >= 551.0 => return "cuda12",
             _ => {}
         }
     }
@@ -111,16 +112,29 @@ pub fn member(archive: &Path, name: &str) -> Option<Vec<u8>> {
     (o.status.success() && !o.stdout.is_empty()).then_some(o.stdout)
 }
 
-/// Installe le moteur voulu ; s'il ne démarre pas sur cette machine, celui du processeur prend le relais.
+/// Les moteurs à essayer, du meilleur au plus sûr : une carte NVIDIA sans CUDA utilisable garde Vulkan.
+fn choices(best: &'static str) -> &'static [&'static str] {
+    match best {
+        "cuda13" => &["cuda13", "vulkan", "cpu"],
+        "cuda12" => &["cuda12", "vulkan", "cpu"],
+        "vulkan" => &["vulkan", "cpu"],
+        _ => &["cpu"],
+    }
+}
+
+/// Installe le moteur voulu ; s'il ne démarre pas sur cette machine, le suivant prend le relais.
 pub fn install(t: &Ticket, kind: &str, h: &Hw) -> Result<(), String> {
     if find(kind).is_some() {
         return Ok(());
     }
-    let v = variant(kind, h);
-    match get(t, kind, v) {
-        Err(e) if v != "cpu" && !t.stopped() && e.starts_with("Ce moteur") => get(t, kind, "cpu"),
-        r => r,
+    let mut last = Ok(());
+    for v in choices(variant(kind, h)) {
+        last = get(t, kind, v);
+        if !last.as_ref().is_err_and(|e| e.starts_with("Ce moteur")) || t.stopped() {
+            break;
+        }
     }
+    last
 }
 
 fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
@@ -193,7 +207,15 @@ mod tests {
         assert_eq!(variant("llama", &gpu(8, "591.10", Some((8, 6)), true)), "cuda13");
         assert_eq!(variant("sd", &gpu(8, "591.10", Some((8, 6)), true)), "cuda12");
         assert_eq!(variant("llama", &gpu(6, "560.00", Some((6, 1)), true)), "cuda12");
+        assert_eq!(variant("sd", &gpu(16, "560.00", Some((6, 0)), true)), "vulkan");
         assert_eq!(variant("sd", &gpu(16, "32.0", None, false)), "vulkan");
+        // AMD et Intel, puce intégrée comprise ; et le repli de chaque moteur finit toujours sur le processeur.
+        assert_eq!(variant("llama", &gpu(16, "32.0.21001.9024", None, false)), "vulkan");
+        assert_eq!(variant("llama", &gpu(0, "31.0.101.2115", None, false)), "vulkan");
+        assert_eq!(choices("cuda12"), ["cuda12", "vulkan", "cpu"]);
+        for v in VARIANTS {
+            assert!(choices(v)[0] == v && choices(v).last() == Some(&"cpu") && choices(v).iter().all(|x| size("llama", x) > 0));
+        }
         assert_eq!(variant("voix", &gpu(8, "591.10", Some((8, 6)), true)), "cpu");
         for k in ["llama", "sd", "voix", "ecoute"] {
             for v in ["cpu", "vulkan", "cuda12", "cuda13"] {

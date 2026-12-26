@@ -18,6 +18,18 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 
 Les binaires sont téléchargés à la demande, selon la carte (CUDA, Vulkan ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes.
 
+### Cartes prises en charge
+
+| Matériel | Moteur choisi | Vérification |
+|---|---|---|
+| NVIDIA, moins de 5 Go ou ancienne | Vulkan | Texte et images essayés sur Quadro M1000M |
+| NVIDIA, 5 Go et plus | CUDA 12 ou 13 | Empreintes vérifiées, les trois moteurs détectent la Quadro, réponse juste avec CUDA 12 (texte). Pas essayé sur une carte de 5 Go et plus, ni en images : ce paquet commence à la génération 6.1 |
+| Intel | Vulkan | Lecture d'images essayée sur HD 530. Cartes Arc non essayées |
+| AMD | Vulkan | Choix et répartition couverts par des tests automatiques. **Aucun essai sur une vraie carte AMD** |
+| Sans carte | Processeur | Texte essayé avec le même binaire, hors de l'application |
+
+Si un moteur ne démarre pas, CStudio essaie le suivant : CUDA, puis Vulkan, puis le processeur. Apple viendra avec la version macOS.
+
 ## Les idées du moteur
 
 Un modèle à experts ne consulte que quelques experts par mot.
