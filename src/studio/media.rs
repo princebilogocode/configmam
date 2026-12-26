@@ -1,4 +1,4 @@
-//! Images, voix et transcription : modèles proposés, création, lecture des images et du son.
+//! Images, voix, musique et transcription : modèles proposés, création, lecture des images et du son.
 
 use super::*;
 use crate::ai::{Budget, Level};
@@ -9,6 +9,8 @@ use std::process::Stdio;
 pub enum Kind {
     Image,
     Voice,
+    /// Musique et bruitages.
+    Music,
     Listen,
 }
 impl Kind {
@@ -16,6 +18,7 @@ impl Kind {
         match self {
             Kind::Image => "sd",
             Kind::Voice => "voix",
+            Kind::Music => "musique",
             Kind::Listen => "ecoute",
         }
     }
@@ -41,6 +44,13 @@ macro_rules! hf { ($r:literal, $f:literal) => { concat!("https://huggingface.co/
 macro_rules! tts { ($f:literal) => { concat!("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/", $f) }; }
 
 const QWEN4B: Part = ("qwen3-4b-q4.gguf", hf!("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf"), 2497281312, "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a");
+
+// Partagés entre la musique et les bruitages.
+const T5: Part = ("t5gemma-encoder-q8.gguf", hf!("thepatch/t5gemma-b-b-ul2-GGUF", "t5gemma-b-b-ul2-encoder-0.3B-v1.0-Q8_0.gguf"), 299297568, "3a182ed5d3c9d551069dd715f4f7714768a9da1783a48e0558e7bcb3b9acb1b6");
+const T5_WORDS: Part = ("t5gemma-vocab.gguf", hf!("thepatch/t5gemma-b-b-ul2-GGUF", "t5gemma-b-b-ul2-v1.0-vocab.gguf"), 13838496, "d58ef75568789d5d394a67231c853803bd24778d136aa0d1990210bcdd485d32");
+const SA3: &[&str] = &["--dit", "{0}", "--same", "{1}", "--cond", "{2}", "--t5", "{3}", "--tok", "{4}"];
+/// Conditions d'usage des modèles de musique et de bruitages.
+pub const MUSIC_LICENSE: &str = "https://huggingface.co/stabilityai/stable-audio-3-small-music/blob/main/LICENSE.md";
 
 pub static ASSETS: &[Asset] = &[
     Asset {
@@ -92,6 +102,28 @@ pub static ASSETS: &[Asset] = &[
         args: &["{0}", "en_US-amy-medium.onnx"],
     },
     Asset {
+        id: "stable-audio-musique", name: "Stable Audio 3, musique", what: "Morceaux instrumentaux en stéréo, jusqu'à deux minutes.", kind: Kind::Music, steps: 8, need: 1.6,
+        files: &[
+            ("sa3-musique-dit-q8.gguf", hf!("thepatch/stable-audio-3-small-music-GGUF", "stable-audio-3-small-music-dit-0.5B-v1.0-Q8_0.gguf"), 504750784, "a68cfcd0d4c14aef0bc08a53d58b1ab0402822203e48388e2574d84a999d2042"),
+            ("sa3-musique-same-f16.gguf", hf!("thepatch/stable-audio-3-small-music-GGUF", "stable-audio-3-small-music-same-s-v1.0-F16.gguf"), 216721728, "ae34819e33cb188e54c4102125e0926d6739978772923b05e00ce9e74684e736"),
+            ("sa3-musique-cond.gguf", hf!("thepatch/stable-audio-3-small-music-GGUF", "stable-audio-3-small-music-conditioner-v1.0-F32.gguf"), 793184, "b9c24f2617a9b9a6ef28970b6d70cd6d97f39440c7c8f85720a6ecf8f0703862"),
+            T5,
+            T5_WORDS,
+        ],
+        args: SA3,
+    },
+    Asset {
+        id: "stable-audio-bruitages", name: "Stable Audio 3, bruitages", what: "Pluie, pas, portes, moteurs, ambiances.", kind: Kind::Music, steps: 8, need: 1.6,
+        files: &[
+            ("sa3-bruitages-dit-q8.gguf", hf!("thepatch/stable-audio-3-small-sfx-GGUF", "stable-audio-3-small-sfx-dit-0.5B-v1.0-Q8_0.gguf"), 494224064, "cceae541b7241d0fd67b1d0bae036e03d0cd8cbdd7a485db7d5505ddc118943a"),
+            ("sa3-bruitages-same-f16.gguf", hf!("thepatch/stable-audio-3-small-sfx-GGUF", "stable-audio-3-small-sfx-same-s-v1.0-F16.gguf"), 216721696, "e1854b7045a059f355639e0b92dd52a5f8701becb4a8a599035adb43124f4c89"),
+            ("sa3-bruitages-cond.gguf", hf!("thepatch/stable-audio-3-small-sfx-GGUF", "stable-audio-3-small-sfx-conditioner-v1.0-F32.gguf"), 793184, "c4f253c47d8feadb236619b2fe72a5df9c6a99751382738ed4b96be7ad1bc517"),
+            T5,
+            T5_WORDS,
+        ],
+        args: SA3,
+    },
+    Asset {
         id: "whisper-base", name: "Whisper base", what: "Rapide, pour un son net.", kind: Kind::Listen, steps: 0, need: 0.5,
         files: &[("ggml-base-q5_1.bin", hf!("ggerganov/whisper.cpp", "ggml-base-q5_1.bin"), 59707625, "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898")],
         args: &["-m", "{0}"],
@@ -122,7 +154,7 @@ impl Asset {
     /// Place sur cette machine.
     pub fn level(&self, b: &Budget) -> Level {
         match self.kind {
-            Kind::Image if self.need > b.ram + b.vram => Level::No,
+            Kind::Image | Kind::Music if self.need > b.ram + b.vram => Level::No,
             Kind::Image if self.need <= b.vram => Level::Great,
             Kind::Image if self.need <= 3.5 => Level::Ok,
             Kind::Image => Level::Slow,
@@ -185,7 +217,7 @@ pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
         t.studio.change(|s| match a.kind {
             Kind::Image => s.image = a.id.into(),
             Kind::Voice => s.voice = a.id.into(),
-            Kind::Listen => {}
+            Kind::Music | Kind::Listen => {}
         });
         Ok("Installé".into())
     });
@@ -276,7 +308,7 @@ fn follow(mut c: std::process::Command, line: &mut dyn FnMut(&str) -> bool) -> R
         return Ok(());
     }
     let m = last.to_lowercase();
-    Err(if m.contains("memory") || m.contains("alloc") { "Mémoire insuffisante. Choisis une image plus petite ou ferme un logiciel gourmand.".into() } else { format!("Le moteur s'est arrêté. {}", last.trim().trim_start_matches("error: ")) })
+    Err(if m.contains("memory") || m.contains("alloc") { "Mémoire insuffisante. Demande une création plus petite ou ferme un logiciel gourmand.".into() } else { format!("Le moteur s'est arrêté. {}", last.trim().trim_start_matches("error: ")) })
 }
 
 /// « 3/6 » dans une barre d'avancement de stable-diffusion.cpp.
@@ -374,6 +406,50 @@ pub fn speak(s: &Studio, voice: String, text: String, speed: f32) {
         }
         play(&out);
         Ok(format!("{}\n{:.1} s", out.display(), since.elapsed().as_secs_f32()))
+    });
+}
+
+/// Crée une musique ou un bruitage de `secs` secondes.
+pub fn compose(s: &Studio, model: String, prompt: String, secs: u32, seed: u64) {
+    s.start("musique", "Musique", move |t| {
+        let exe = engines::ready(t, "musique", "sa3-generate.exe")?.ok_or("Installe d'abord un modèle de musique ou de bruitages.")?;
+        let at = t.studio.has(&model).ok_or("Ce modèle n'est plus là.")?;
+        let a = asset(&model).ok_or("Modèle inconnu.")?;
+        t.note("Chargement du modèle");
+        t.studio.free_memory();
+        let dir = out_dir(Kind::Music);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Ce moteur lit mal les dossiers accentués : il travaille en chemins relatifs, puis le son est déplacé.
+        let name = format!("{}-{}.wav", if model.ends_with("bruitages") { "bruitage" } else { "musique" }, stamp());
+        let (tmp, out) = (at.join(&name), dir.join(&name));
+        let mut c = win::hidden(&exe);
+        c.current_dir(&at).args(a.args(Path::new(""))).args(["--prompt", prompt.trim(), "--duration", &secs.to_string(), "--seed", &seed.to_string(), "--steps", &a.steps.to_string()]);
+        c.args(["--threads", &cstudio::os::physical_cores().to_string(), "--out", &name]);
+        let since = Instant::now();
+        // Ce moteur n'écrit ses étapes qu'à la fin : on montre le temps écoulé.
+        let mut shown = u64::MAX;
+        let r = follow(c, &mut |_| {
+            let now = since.elapsed().as_secs();
+            if now != shown {
+                shown = now;
+                t.note(&format!("Composition, {now} s"));
+                t.studio.0.ctx.request_repaint();
+            }
+            !t.stopped()
+        });
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r?;
+        if !tmp.is_file() {
+            return Err("Le moteur n'a rendu aucun son.".into());
+        }
+        if std::fs::rename(&tmp, &out).is_err() {
+            std::fs::copy(&tmp, &out).map_err(|e| e.to_string())?; // autre disque
+            let _ = std::fs::remove_file(&tmp);
+        }
+        play(&out);
+        Ok(format!("{}\n{:.0} s", out.display(), since.elapsed().as_secs_f32()))
     });
 }
 
@@ -552,6 +628,9 @@ mod tests {
     fn catalogue_is_consistent() {
         for a in ASSETS {
             assert!(a.files.iter().all(|f| f.3.len() == 64 && f.1.starts_with("https://") && !f.0.contains(['/', '\\'])), "{}", a.id);
+            if a.kind == Kind::Music {
+                assert!(a.args(Path::new("")).iter().all(|x| !x.contains(['/', '\\', '{'])), "chemins relatifs attendus");
+            }
             let v = a.args(Path::new("C:\\m")).join(" ");
             assert!(!v.contains('{') && v.contains("C:\\m"), "{v}");
         }

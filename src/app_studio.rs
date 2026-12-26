@@ -38,6 +38,9 @@ pub struct Desk {
     // voix
     say: String,
     pace: f32,
+    tune: String,
+    band: String,
+    length: u32,
     listen: String,
     pics: std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<TextureHandle>)>,
     /// Destinations cochées pour le modèle dont le menu est ouvert.
@@ -70,6 +73,9 @@ impl Desk {
             strength: 0.6,
             say: String::new(),
             pace: 1.0,
+            tune: String::new(),
+            band: String::new(),
+            length: 30,
             listen: String::new(),
             pics: Default::default(),
             dest: Default::default(),
@@ -253,7 +259,7 @@ impl App {
         }
         title(ui, "CStudio", "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet.");
         ui.horizontal(|ui| {
-            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Voice, "Voix"), (View::Models, "Modèles"), (View::Connect, "Connexions")]);
+            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Voice, "Sons"), (View::Models, "Modèles"), (View::Connect, "Connexions")]);
         });
         ui.add_space(8.0);
         self.setup_card(ui, h);
@@ -875,19 +881,43 @@ impl App {
                 if let Some(j) = s.job("voix").filter(|j| j.state == State::Done)
                     && let Some((path, time)) = j.note.split_once('\n')
                 {
-                    let path = PathBuf::from(path);
-                    ui.horizontal(|ui| {
-                        if ui.button("Réécouter").clicked() {
-                            media::play(&path);
+                    heard(ui, Path::new(path), time);
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let bands = of(Kind::Music);
+        if !bands.is_empty() {
+            if !bands.iter().any(|b| b.id == self.desk.band) {
+                self.desk.band = bands[0].id.into();
+            }
+            card(ui, |ui| {
+                ui.label(RichText::new("Créer une musique ou un bruitage").font(semi(15.0)));
+                let hint = if self.desk.band.ends_with("bruitages") { "En anglais : heavy rain on a metal roof" } else { "En anglais : calm acoustic guitar and soft piano, 90 BPM" };
+                ui.add(TextEdit::multiline(&mut self.desk.tune).desired_rows(2).desired_width(f32::INFINITY).hint_text(RichText::new(hint).color(p.dim)));
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("musique").selected_text(media::asset(&self.desk.band).map_or("", |a| a.name)).show_ui(ui, |ui| {
+                        for v in &bands {
+                            if ui.selectable_label(v.id == self.desk.band, v.name).clicked() {
+                                self.desk.band = v.id.into();
+                            }
                         }
-                        if ui.button("Couper").clicked() {
-                            media::silence();
-                        }
-                        if ui.button("Voir le fichier").clicked() {
-                            show_in_folder(&path);
-                        }
-                        small(ui, format!("Prêt en {time}"), p.dim);
                     });
+                    segmented(ui, &mut self.desk.length, &[(5, "5 s"), (10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min")]);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ok = !self.desk.tune.trim().is_empty() && !s.running("musique") && self.desk.tune.len() < 2_000;
+                        let b = Button::new(RichText::new("Créer").color(p.bg)).fill(if ok { p.brand } else { p.dim });
+                        if ui.add_enabled(ok, b).clicked() {
+                            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| u64::from(d.subsec_nanos()));
+                            media::compose(&s, self.desk.band.clone(), self.desk.tune.clone(), self.desk.length, seed);
+                        }
+                    });
+                });
+                self.job_line(ui, "musique");
+                if let Some(j) = s.job("musique").filter(|j| j.state == State::Done)
+                    && let Some((path, time)) = j.note.split_once('\n')
+                {
+                    heard(ui, Path::new(path), time);
                 }
             });
             ui.add_space(4.0);
@@ -929,6 +959,12 @@ impl App {
             ui.add_space(4.0);
         }
         self.asset_card(ui, h, Kind::Voice, "Voix");
+        self.asset_card(ui, h, Kind::Music, "Musique et bruitages");
+        ui.horizontal(|ui| {
+            small(ui, "Powered by Stability AI. Gratuit pour un usage personnel ; un usage commercial demande une inscription.", p.dim);
+            ui.hyperlink_to(RichText::new("Lire la licence").size(12.5), media::MUSIC_LICENSE);
+        });
+        ui.add_space(4.0);
         self.asset_card(ui, h, Kind::Listen, "Transcription");
     }
 
@@ -1240,4 +1276,20 @@ fn shown(p: &Path) -> String {
 /// Le gros modèle de code mis en avant quand il dépasse la mémoire.
 fn big_model() -> Item {
     Item::library("Qwen3 Coder 30B", "qwen3-coder:30b", 18.6)
+}
+
+/// Commandes d'un son qui vient d'être créé.
+fn heard(ui: &mut Ui, path: &Path, time: &str) {
+    ui.horizontal(|ui| {
+        if ui.button("Réécouter").clicked() {
+            media::play(path);
+        }
+        if ui.button("Couper").clicked() {
+            media::silence();
+        }
+        if ui.button("Voir le fichier").clicked() {
+            show_in_folder(path);
+        }
+        small(ui, format!("Prêt en {time}"), pal(ui).dim);
+    });
 }

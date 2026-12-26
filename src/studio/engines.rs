@@ -1,5 +1,5 @@
 //! Les moteurs officiels téléchargés selon la carte : llama.cpp (texte, vision), stable-diffusion.cpp (images),
-//! sherpa-onnx (voix) et whisper.cpp (transcription). Versions et empreintes figées : rien d'autre n'est exécuté.
+//! sherpa-onnx (voix), sa3.cpp (musique, bruitages) et whisper.cpp (transcription). Versions et empreintes figées : rien d'autre n'est exécuté.
 
 use super::*;
 
@@ -16,6 +16,7 @@ const fn pk(kind: &'static str, variant: &'static str, url: &'static str, size: 
 
 macro_rules! llama { ($f:literal) => { concat!("https://github.com/ggml-org/llama.cpp/releases/download/b13712/", $f) }; }
 macro_rules! sd { ($f:literal) => { concat!("https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/", $f) }; }
+macro_rules! sa3 { ($f:literal) => { concat!("https://github.com/betweentwomidnights/sa3.cpp/releases/download/v0.2.9/", $f) }; }
 
 static PACKS: &[Pack] = &[
     pk("llama", "cpu", llama!("llama-b13712-bin-win-cpu-x64.zip"), 27791311, "6581956c33d377e206cb29090cbc36266412b47c2e9a20f710739e7f1ab3957a"),
@@ -30,6 +31,9 @@ static PACKS: &[Pack] = &[
     pk("sd", "cuda12", sd!("cudart-sd-bin-win-cu12-x64.zip"), 563452046, "fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d"),
     // Pas la 2.x : elle ne sait plus convertir un texte français en phonèmes (espeak-ng en a été retiré).
     pk("voix", "cpu", "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release.tar.bz2", 24805859, "6dffdc715a4465b989446a6105265d2cb345e7101591a17d35534b6758f6e8df"),
+    pk("musique", "cpu", sa3!("sa3-v0.2.9-windows-x64-core.zip"), 6763020, "b2e5b06a5c5f23a880a80930573fc51ad268bdf806771ef27df3845766452ea7"),
+    pk("musique", "vulkan", sa3!("sa3-v0.2.9-windows-x64-core.zip"), 6763020, "b2e5b06a5c5f23a880a80930573fc51ad268bdf806771ef27df3845766452ea7"),
+    pk("musique", "vulkan", sa3!("sa3-v0.2.9-windows-x64-vulkan.zip"), 12421183, "cbf9595d67398593aeef7d0c1e4a63e472fca4a72f2ba6ce94df4cc863973f06"),
     pk("ecoute", "cpu", "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", 9168428, "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"),
 ];
 
@@ -38,7 +42,7 @@ pub fn variant(kind: &str, h: &Hw) -> &'static str {
     if matches!(kind, "voix" | "ecoute") {
         return "cpu";
     }
-    if let Some(g) = h.best_gpu().filter(|g| g.nvidia && g.vram >= 5 << 30) {
+    if let Some(g) = h.best_gpu().filter(|g| kind != "musique" && g.nvidia && g.vram >= 5 << 30) {
         let driver: f32 = g.driver.parse().unwrap_or(0.0);
         match g.cuda {
             Some(c) if c >= (7, 5) && driver >= 580.0 && kind == "llama" => return "cuda13",
@@ -154,6 +158,7 @@ fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
     let (name, args): (&str, &[&str]) = match kind {
         "llama" => ("llama-server.exe", &["--list-devices"]),
         "sd" => ("sd-cli.exe", &["--list-devices"]),
+        "musique" => ("sa3-server.exe", &["--version"]),
         "voix" => ("sherpa-onnx-offline-tts.exe", &["--help"]),
         _ => ("whisper-cli.exe", &["--help"]),
     };
@@ -217,9 +222,11 @@ mod tests {
             assert!(choices(v)[0] == v && choices(v).last() == Some(&"cpu") && choices(v).iter().all(|x| size("llama", x) > 0));
         }
         assert_eq!(variant("voix", &gpu(8, "591.10", Some((8, 6)), true)), "cpu");
-        for k in ["llama", "sd", "voix", "ecoute"] {
+        assert_eq!(variant("musique", &gpu(8, "591.10", Some((8, 6)), true)), "vulkan");
+        assert_eq!(variant("musique", &Hw::default()), "cpu");
+        for k in ["llama", "sd", "voix", "musique", "ecoute"] {
             for v in ["cpu", "vulkan", "cuda12", "cuda13"] {
-                assert_eq!(size(k, v) > 0, !matches!((k, v), ("sd", "cuda13") | ("voix" | "ecoute", "vulkan" | "cuda12" | "cuda13")), "{k} {v}");
+                assert_eq!(size(k, v) > 0, !matches!((k, v), ("sd", "cuda13") | ("musique", "cuda12" | "cuda13") | ("voix" | "ecoute", "vulkan" | "cuda12" | "cuda13")), "{k} {v}");
             }
         }
     }

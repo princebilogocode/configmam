@@ -735,17 +735,23 @@ mod tests {
     #[test]
     fn live_sample_sees_this_process() {
         let mut s = Sampler::new();
-        s.sample(); // la période commence à la lecture des processus, en fin de mesure
-        let (t, c) = (Instant::now(), own_cpu());
+        // La période va d'une lecture des processus à l'autre, au milieu de chaque mesure : le temps de
+        // processeur de cette période est donc compris entre celui du calcul seul et celui de l'ensemble.
+        let before = own_cpu();
+        s.sample();
+        let (start, t, c) = (s.at, Instant::now(), own_cpu());
         let mut x = 1u64;
         while t.elapsed() < Duration::from_millis(1200) {
             x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
         }
+        let least = own_cpu() - c;
         let snap = s.sample();
-        let real = ((own_cpu() - c) / t.elapsed().as_secs_f64() * 100.0 / s.ncpu as f64) as f32;
+        let most = own_cpu() - before;
+        let share = |x: f64| (x / (s.at - start).as_secs_f64() * 100.0 / s.ncpu as f64) as f32;
+        let (least, most) = (share(least), share(most));
         let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
         let a = snap.apps.iter().find(|a| a.key == me).expect("processus courant absent");
-        assert!(real > 50.0 / s.ncpu as f32 && (a.cpu - real).abs() < real * 0.3 + 3.0, "cpu {} vs {real}", a.cpu);
+        assert!(least > 0.0 && a.cpu > least - 1.0 && a.cpu < most + 1.0, "cpu {} hors de {least} à {most}", a.cpu);
         assert!(a.ram > 200_000 && a.ram < 2 << 30);
         assert!(snap.ram_used < snap.ram_total && snap.processes > 20 && snap.threads > snap.processes);
         assert_eq!(snap.cores.len(), s.ncpu);

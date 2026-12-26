@@ -54,7 +54,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Page IA en local](docs/media/ia.webp)
 ![Recherche dans Hugging Face](docs/media/huggingface.webp)
 
-**CStudio.** Discuter, coder, lire des images et des documents, créer des images, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet.
+**CStudio.** Discuter, coder, lire des images et des documents, créer des images, de la musique et des bruitages, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet.
 
 ![Discussion avec un modèle de 30 milliards de paramètres](docs/media/cstudio.webp)
 ![Création d'une image](docs/media/cstudio-images.webp)

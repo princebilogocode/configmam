@@ -14,6 +14,7 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
 | **stable-diffusion.cpp** | Création d'images | Binaire officiel, MIT |
 | **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
+| **sa3.cpp** 0.2.9 | Musique et bruitages (Stable Audio 3) | Binaire du projet, MIT |
 | **whisper.cpp** | Transcription | Binaire officiel, MIT |
 
 Les binaires sont téléchargés à la demande, selon la carte (CUDA, Vulkan ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes.
@@ -64,6 +65,10 @@ Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de l
 
 Autres durées sur cette machine : une image 512 × 512 en 6 étapes, une minute environ ; 5,8 s de voix en 3,7 s.
 
+Musique sur la Quadro : 10 s en 22 à 32 s, 30 s en 45 s, 2 min en 2 min 02. Sur le processeur seul, 10 s en 38 s. Bruitage de 5 s en 25 s.
+
+Les modèles Stable Audio 3 suivent la [licence communautaire de Stability AI](https://huggingface.co/stabilityai/stable-audio-3-small-music/blob/main/LICENSE.md) : gratuits pour un usage personnel, inscription demandée pour un usage commercial. Powered by Stability AI.
+
 ## Outils de code
 
 Essayés avec Bonsai 2 4B sur la machine de référence, une question courte dans un dossier vide :
@@ -79,10 +84,10 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 
 ## Limites
 
-- LM Studio : le rangement des fichiers est testé, mais aucun modèle n'a encore été ouvert dans LM Studio lui-même.
+- LM Studio 0.4.32 : un modèle installé depuis CStudio y a été reconnu, chargé et a répondu juste. Essai fait une fois, avec un modèle de 1,9 Go partagé avec Ollama sans copie.
 - Vitesse non comparée à Strata, faute d'une carte qu'il accepte.
 - Seuls les modèles Qwen3 à experts (30B, 235B, 480B) se répartissent jusqu'au SSD. Seul le 30B a été essayé.
-- Pas encore de génération de musique, ni d'enregistrement au micro.
+- Pas d'enregistrement au micro. Musique et bruitages : descriptions en anglais, deux minutes au plus.
 - Windows seulement. macOS et Linux viendront plus tard.
 - Les agents de code envoient des milliers de mots avant la première question. À 25 tokens/s de lecture, compte plusieurs minutes sur un petit PC.
 
