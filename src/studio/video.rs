@@ -23,6 +23,8 @@ pub struct Recipe {
     pub sizes: &'static [((u32, u32), &'static str)],
     /// Pixels calculés d'un bloc par image : 32 pour un modèle qui compresse beaucoup, 16 sinon.
     patch: u32,
+    /// Blocs qu'une petite carte calcule sans qu'une opération dépasse les deux secondes tolérées par Windows.
+    watch: u64,
     /// Sait partir d'une image, donc aussi enchaîner les passages.
     pub starts_from_image: bool,
     /// Attend une description structurée.
@@ -31,11 +33,11 @@ pub struct Recipe {
 
 pub static RECIPES: &[Recipe] = &[
     Recipe {
-        asset: "wan-5b", family: "wan2_2_ti2v", levels: &[1.0, 0.9375, 0.8333, 0.625, 0.0], keeps_noise: false, fps: 24, patch: 32,
+        asset: "wan-5b", family: "wan2_2_ti2v", levels: &[1.0, 0.9375, 0.8333, 0.625, 0.0], keeps_noise: false, fps: 24, patch: 32, watch: 2_800,
         sizes: &[((832, 480), "Paysage"), ((480, 832), "Portrait"), ((640, 640), "Carré"), ((1280, 704), "HD")], starts_from_image: true, structured: false,
     },
     Recipe {
-        asset: "lingbot-30b", family: "lingbot_video", levels: &[0.999_999, 0.954_595, 0.900_12, 0.833_555_5, 0.750_374_8, 0.643_469, 0.500_999, 0.301_677_6, 0.0], keeps_noise: true, fps: 24, patch: 16,
+        asset: "lingbot-30b", family: "lingbot_video", levels: &[0.999_999, 0.954_595, 0.900_12, 0.833_555_5, 0.750_374_8, 0.643_469, 0.500_999, 0.301_677_6, 0.0], keeps_noise: true, fps: 24, patch: 16, watch: 4_500,
         sizes: &[((480, 272), "Petit"), ((832, 480), "Paysage"), ((480, 832), "Portrait")], starts_from_image: false, structured: true,
     },
 ];
@@ -72,8 +74,8 @@ impl Recipe {
         // Windows coupe une carte occupée plus de deux secondes par une seule opération : une petite carte en fait moins.
         let watch = match room {
             _ if !card => u64::MAX,
-            r if r < 3 << 30 => 2_800,
-            r if r < 6 << 30 => 8_000,
+            r if r < 3 << 30 => self.watch,
+            r if r < 6 << 30 => self.watch * 3,
             _ => u64::MAX,
         };
         ((memory.min(watch) / blocks).clamp(3, 31) as u32 - 1) * 4 + 1
@@ -281,14 +283,20 @@ pub fn film(s: &Studio, new: Option<Film>, h: Hw) {
                 let room = if card { vram } else { cstudio::os::memory().0 };
                 let want = f.missing() + (f.made > 0) as u32;
                 let whole = (want.max(5) + 2) / 4 * 4 + 1;
-                f.pass = if r.starts_from_image { whole.min(r.pass(f.size, room, card)) } else { whole };
+                let most = r.pass(f.size, room, card);
+                f.pass = if r.starts_from_image { whole.min(most) } else { whole };
+                // Ce modèle ne sait pas enchaîner : trop grand pour la carte, le passage se fait entier sur le processeur.
+                f.no_card |= card && f.pass > most;
+                if f.no_card && f.pass > r.pass(f.size, cstudio::os::memory().1.saturating_sub(4 << 30), false) {
+                    return Err("Cette vidéo demande plus de mémoire que ta machine n'en a. Choisis une durée ou un format plus petit.".into());
+                }
                 f.step = 0;
                 f.save()?;
             }
             let from_image = f.made > 0 || f.from.is_some();
             let size = [("width", f.size.0.to_string()), ("height", f.size.1.to_string())];
             if !f.text {
-                t.note("Lecture de la demande");
+                t.note(if r.structured { "Écriture du scénario, quelques minutes" } else { "Lecture de la demande" });
                 let ask = if r.structured { structured(&d, &f.prompt, f.pass as f32 / r.fps as f32)? } else { f.prompt.clone() };
                 let mut a = vec![("text_path", d.files[1].clone()), ("prompt", ask)];
                 a.extend(size.clone());
@@ -503,11 +511,44 @@ fn append(f: &Film, skip: u32) -> Result<u32, String> {
     let mut o = File::options().create(true).write(true).truncate(false).open(dir().join("film.rgb")).map_err(err)?;
     o.set_len(f.made as u64 * one).map_err(err)?; // un ajout coupé en route est refait
     o.seek(SeekFrom::End(0)).map_err(err)?;
-    std::io::copy(&mut i.take(take * one), &mut o).map_err(err)?;
+    // Chaque passage assombrit et durcit un peu l'image : une suite garde l'exposition de l'image dont elle part.
+    let keep = if skip > 0 { frame(f, f.made - 1).map(|i| tone(i.pixels().iter().map(|p| [p.r(), p.g(), p.b()]))) } else { None };
+    let mut b = vec![0u8; one as usize];
+    for _ in 0..take {
+        i.read_exact(&mut b).map_err(err)?;
+        if let Some(k) = &keep {
+            steady(&mut b, k);
+        }
+        o.write_all(&b).map_err(err)?;
+    }
     o.sync_data().map_err(err)?;
     drop(o);
     let _ = std::fs::remove_file(src);
     if take == 0 { Err("Le moteur n'a rendu aucune image.".into()) } else { Ok(take as u32) }
+}
+
+/// Moyenne et écart de chaque couleur.
+fn tone(px: impl Iterator<Item = [u8; 3]>) -> [(f32, f32); 3] {
+    let (mut n, mut a, mut q) = (0f64, [0f64; 3], [0f64; 3]);
+    for p in px {
+        n += 1.0;
+        for c in 0..3 {
+            a[c] += p[c] as f64;
+            q[c] += (p[c] as f64).powi(2);
+        }
+    }
+    [0, 1, 2].map(|c| ((a[c] / n) as f32, (q[c] / n - (a[c] / n).powi(2)).max(0.0).sqrt() as f32))
+}
+
+/// Ramène une image vers l'exposition voulue, à 80 % pour laisser vivre les vrais changements de lumière.
+fn steady(b: &mut [u8], to: &[(f32, f32); 3]) {
+    let is = tone(b.as_chunks::<3>().0.iter().copied());
+    let table: [[u8; 256]; 3] = [0, 1, 2].map(|c| {
+        let gain = (to[c].1.max(1.0) / is[c].1.max(1.0)).clamp(0.6, 1.6).powf(0.8);
+        let mean = is[c].0 + (to[c].0 - is[c].0) * 0.8;
+        std::array::from_fn(|v| ((v as f32 - is[c].0) * gain + mean).round().clamp(0.0, 255.0) as u8)
+    });
+    b.chunks_exact_mut(3).for_each(|p| (0..3).for_each(|c| p[c] = table[c][p[c] as usize]));
 }
 
 fn colors(b: &[u8], size: (u32, u32)) -> ColorImage {
@@ -634,6 +675,7 @@ mod tests {
         assert_eq!(r.pass((832, 480), 12 << 30, true), 121);
         assert!(r.pass((832, 480), 2 << 30, false) > 25, "le processeur n'a pas cette limite de temps");
         assert_eq!(r.pass((1280, 704), 2 << 30, true), 9);
+        assert_eq!(recipe("lingbot-30b").unwrap().pass((480, 272), 2 << 30, true), 29);
     }
 
     #[test]
@@ -649,6 +691,16 @@ mod tests {
         assert_eq!(chip(&f, true, true, 2, &none), CPU);
         f.times.insert(CPU.into(), 120.0);
         assert_eq!(chip(&f, true, true, 2, &none), CARD);
+    }
+
+    #[test]
+    fn holds_the_exposure_of_the_previous_pass() {
+        let was: Vec<u8> = (0..3000).map(|k| 90 + (k % 40) as u8).collect();
+        let to = tone(was.as_chunks::<3>().0.iter().copied());
+        let mut dark: Vec<u8> = was.iter().map(|v| v - 40).collect();
+        steady(&mut dark, &to);
+        let now = tone(dark.as_chunks::<3>().0.iter().copied());
+        assert!((0..3).all(|c| (to[c].0 - now[c].0 - 8.0).abs() < 1.0 && (to[c].1 - now[c].1).abs() < 1.0), "{now:?} {to:?}");
     }
 
     #[test]

@@ -816,6 +816,7 @@ impl App {
                         for x in &usable {
                             if ui.selectable_label(x.asset == r.asset, media::asset(x.asset).map_or("", |a| a.name)).clicked() {
                                 self.desk.clip = x.asset.into();
+                                self.desk.shape = x.sizes[0].0; // le format conseillé pour ce modèle
                             }
                         }
                     });
@@ -880,6 +881,7 @@ impl App {
 
     fn start_film(&mut self, new: Option<video::Film>, h: &Hw) {
         if new.is_some() {
+            video::forget(); // sinon l'ébauche précédente resterait affichée
             (self.desk.screen, self.desk.shown) = (None, (None, u32::MAX));
         }
         self.desk.playing = None;

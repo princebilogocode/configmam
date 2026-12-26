@@ -12,7 +12,7 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 |---|---|---|
 | **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire | Notre code |
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
-| **stable-diffusion.cpp** | Création d'images | Binaire officiel, MIT |
+| **stable-diffusion.cpp** | Création d'images, calcul des vidéos | Binaire officiel, MIT |
 | **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
 | **sa3.cpp** 0.2.9 | Musique et bruitages (Stable Audio 3) | Binaire du projet, MIT |
 | **whisper.cpp** | Transcription | Binaire officiel, MIT |
@@ -44,6 +44,24 @@ Un modèle à experts ne consulte que quelques experts par mot.
 
 [Strata](https://github.com/Niko1221/Strata) (MIT) a été étudié pour comparaison ; aucun code n'en est repris. Le format d'entrée est le GGUF de [ggml](https://github.com/ggml-org/ggml).
 
+## Les vidéos
+
+stable-diffusion.cpp fait le calcul. CStudio l'organise (`src/studio/video.rs`, `src/studio/flux.rs`, `cstudio/src/compact.rs`) :
+
+1. **Compression en flux.** Un modèle trop gros pour être téléchargé entier est compressé en 4 bits pendant qu'il arrive : l'original n'est jamais écrit sur le disque. Chaque fichier d'origine est vérifié par son empreinte, et une coupure ne fait refaire que le fichier en cours. Les parties sensibles (attention, aiguillage des experts, normalisation) gardent 8, 16 ou 32 bits. Le choix de l'échelle, essayé bloc par bloc, réduit l'erreur de 7 % par rapport à la méthode habituelle.
+2. **Une étape, un programme.** L'état est écrit sur le disque après chaque étape. On peut arrêter, éteindre le PC, puis reprendre. La mémoire accordée est recalculée avant chaque étape.
+3. **La puce la plus rapide.** Sur une petite carte, une étape est essayée sur la carte et une sur le processeur ; la suite va au plus rapide. Si le pilote de la carte lâche, l'étape recommence sur le processeur.
+4. **Des calculs courts.** Windows coupe une carte occupée plus de deux secondes par une seule opération. Le calcul est découpé couche par couche, et la longueur d'un passage dépend de la carte.
+5. **Des passages enchaînés.** Une longue vidéo se fait par morceaux, chacun partant de la dernière image du précédent : la mémoire ne grandit pas avec la durée. L'image peut dériver peu à peu.
+6. **Le réalisateur.** LingBot-Video attend une description structurée en anglais. Son propre encodeur de texte, Qwen3-VL 4B, réécrit d'abord la demande.
+
+| Modèle | Origine | Sur le disque |
+|---|---|---|
+| Wan 2.2 5B Turbo | `hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF` | 7,1 Go avec l'encodeur de texte |
+| LingBot-Video 30B, version 8 étapes | `robbyant/lingbot-video-moe-dmd-30b-a3b`, Apache-2.0 | 17,7 Go au lieu de 60,3, plus 2,5 Go d'encodeur |
+
+L'échantillonnage de LingBot suit le programme de l'éditeur : mêmes niveaux de bruit, transition DDIM au-dessus de 0,5, Euler en dessous.
+
 ## Mesures
 
 Qwen3-Coder-30B-A3B Q4_K_M (18,6 Go) sur la machine de référence, qui a 16 Go de RAM :
@@ -64,6 +82,19 @@ Qwen3-Coder-30B-A3B Q4_K_M (18,6 Go) sur la machine de référence, qui a 16 Go 
 Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
 
 Autres durées sur cette machine : une image 512 × 512 en 6 étapes, une minute environ ; 5,8 s de voix en 3,7 s.
+
+Vidéos sur la machine de référence :
+
+| Modèle | Vidéo | Une étape sur la Quadro | Une étape sur le processeur | Au total |
+|---|---|---|---|---|
+| Wan 2.2 5B Turbo, 4 étapes | 832 × 480, 25 images | 262 s | 261 s | 18 min environ |
+| LingBot-Video 30B, 8 étapes | 480 × 272, 17 images | 189 à 197 s | non mesuré | 26 min, scénario non compris |
+| LingBot-Video 30B, 8 étapes | 480 × 272, 25 images | 290 s | 317 s | 45 min environ |
+
+- LingBot-Video lit 16,8 Go sur le SSD à chaque étape. Relevés pendant ce calcul : 1,0 à 1,2 Go de RAM et 1,5 Go de mémoire vidéo.
+- Il restait 1,4 à 2,4 Go de RAM libre sur le PC pendant ces essais.
+- Le téléchargement compressé des 60,3 Go a pris 93 min, à la vitesse de la connexion.
+- Une suite de 3 s en trois passages, avec arrêt forcé et pause au milieu, s'est terminée sans coupure visible. Elle s'assombrissait ; la correction d'exposition ajoutée depuis a été vérifiée sur ces images, pas encore sur une nouvelle suite.
 
 Musique sur la Quadro : 10 s en 22 à 32 s, 30 s en 45 s, 2 min en 2 min 02. Sur le processeur seul, 10 s en 38 s. Bruitage de 5 s en 25 s.
 
@@ -88,6 +119,7 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 - Vitesse non comparée à Strata, faute d'une carte qu'il accepte.
 - Seuls les modèles Qwen3 à experts (30B, 235B, 480B) se répartissent jusqu'au SSD. Seul le 30B a été essayé.
 - Pas d'enregistrement au micro. Musique et bruitages : descriptions en anglais, deux minutes au plus.
+- Vidéos : sans son. Sur un petit PC, compte des dizaines de minutes par seconde de vidéo. Wan 2.2 5B se dégrade nettement sous 832 × 480. LingBot-Video ne part pas d'une image et n'enchaîne pas les passages.
 - Windows seulement. macOS et Linux viendront plus tard.
 - Les agents de code envoient des milliers de mots avant la première question. À 25 tokens/s de lecture, compte plusieurs minutes sur un petit PC.
 

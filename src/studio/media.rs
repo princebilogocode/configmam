@@ -97,7 +97,7 @@ pub static ASSETS: &[Asset] = &[
         args: &["{0}", "{1}", "{2}"],
     },
     Asset {
-        id: "lingbot-30b", name: "LingBot-Video 30B", what: "Le plus puissant : 30 milliards de paramètres, compressés de 60 à 18 Go pendant le téléchargement et lus sur le SSD. Une nuit de calcul sur un petit PC.", kind: Kind::Video, steps: 8, need: 4.0,
+        id: "lingbot-30b", name: "LingBot-Video 30B", what: "Le plus puissant : 30 milliards de paramètres, réduits de 60 à 18 Go pendant leur arrivée.", kind: Kind::Video, steps: 8, need: 4.0,
         files: &[
             // Adresse d'un dossier : le modèle est compressé pendant son arrivée, voir flux.rs.
             ("lingbot-30b-dmd-q4.gguf", "https://huggingface.co/robbyant/lingbot-video-moe-dmd-30b-a3b/resolve/3541a488761a6ce7a19456c3cbf881319565dea6/transformer/", 17650543296, "93525cc9d48f48be8782cd39a70ee1a2aca79b082630e889b23e80100389a1e1"),

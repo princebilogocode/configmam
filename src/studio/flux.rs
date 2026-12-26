@@ -144,6 +144,19 @@ pub fn by_hand(list: &str, to: &str) -> i32 {
 mod tests {
     use super::*;
 
+    /// Demande Internet : les en-têtes du grand modèle donnent bien le fichier attendu par le catalogue.
+    #[test]
+    fn live_plan_matches_the_catalogue() {
+        if win::https_get("huggingface.co", "/api/models/hf-internal-testing/tiny-random-LlamaForCausalLM").is_err() {
+            return;
+        }
+        let (_, folder, size, sha) = media::asset("lingbot-30b").unwrap().files[0];
+        let p = prepare(&sources(folder)).unwrap();
+        let mut h = win::Sha::new().unwrap();
+        h.add(&p.header);
+        assert_eq!((p.total, h.end().to_lowercase().as_str()), (size, sha));
+    }
+
     /// Demande Internet : un petit modèle réel, coupé puis repris, avec refus d'une mauvaise empreinte.
     #[test]
     fn live_model_is_compacted_while_it_arrives() {
