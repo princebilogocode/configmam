@@ -490,6 +490,8 @@ impl Sampler {
         let nvml = gpus.iter().any(Gpu::is_nvidia).then(|| nvml_wrapper::Nvml::init().ok()).flatten();
         let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
         let mut buf = vec![0u64; 128 * 1024];
+        // L'heure doit être celle de la lecture : les compteurs ajoutés ensuite prennent du temps.
+        let at = Instant::now();
         let last = read_processes(&mut buf).iter().map(|p| ((p.pid, p.created), (p.cpu_time, p.io))).collect();
         let s = Self {
             c_perf: pdh.add(w!("\\Processor Information(_Total)\\% Processor Performance")),
@@ -512,7 +514,7 @@ impl Sampler {
             times: system_times(),
             cores: read_cores(ncpu),
             last,
-            at: Instant::now(),
+            at,
             labels: HashMap::new(),
             gpus,
             nvml,
@@ -526,8 +528,6 @@ impl Sampler {
 
     pub fn sample(&mut self) -> Snapshot {
         let t0 = Instant::now();
-        let dt = t0.duration_since(self.at).as_secs_f64().max(0.05);
-        self.at = t0;
         self.pdh.collect();
 
         // processeur
@@ -611,6 +611,9 @@ impl Sampler {
         self.pdh.each(self.c_net[1], |_, v| up = up.max(v));
 
         // logiciels
+        let at = Instant::now();
+        let dt = at.duration_since(self.at).as_secs_f64().max(0.05);
+        self.at = at;
         let procs = read_processes(&mut self.buf);
         let mut threads = 0;
         let mut last = HashMap::with_capacity(procs.len());
@@ -718,20 +721,31 @@ mod tests {
         assert_eq!(parse_engine("n'importe quoi"), None);
     }
 
-    /// Vérifie les mesures contre un travail connu : ce test occupe un cœur entier.
+    /// Secondes de processeur de ce processus, comptées par Windows.
+    fn own_cpu() -> f64 {
+        use windows::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, k, u] = &mut t;
+        // SAFETY: quatre sorties valides, pseudo-descripteur du processus courant.
+        unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) }.unwrap();
+        [t[2], t[3]].iter().map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7).sum()
+    }
+
+    /// Vérifie les mesures contre le compteur de Windows : les autres tests travaillent dans le même processus.
     #[test]
     fn live_sample_sees_this_process() {
         let mut s = Sampler::new();
-        let t = Instant::now();
+        s.sample(); // la période commence à la lecture des processus, en fin de mesure
+        let (t, c) = (Instant::now(), own_cpu());
         let mut x = 1u64;
         while t.elapsed() < Duration::from_millis(1200) {
             x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
         }
         let snap = s.sample();
+        let real = ((own_cpu() - c) / t.elapsed().as_secs_f64() * 100.0 / s.ncpu as f64) as f32;
         let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
         let a = snap.apps.iter().find(|a| a.key == me).expect("processus courant absent");
-        let one_core = 100.0 / s.ncpu as f32;
-        assert!(a.cpu > one_core * 0.5 && a.cpu < one_core * 2.5, "cpu {} vs {}", a.cpu, one_core);
+        assert!(real > 50.0 / s.ncpu as f32 && (a.cpu - real).abs() < real * 0.3 + 3.0, "cpu {} vs {real}", a.cpu);
         assert!(a.ram > 200_000 && a.ram < 2 << 30);
         assert!(snap.ram_used < snap.ram_total && snap.processes > 20 && snap.threads > snap.processes);
         assert_eq!(snap.cores.len(), s.ncpu);

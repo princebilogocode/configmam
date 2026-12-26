@@ -79,6 +79,8 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 
 ## Limites
 
+- LM Studio : le rangement des fichiers est testé, mais aucun modèle n'a encore été ouvert dans LM Studio lui-même.
+- Vitesse non comparée à Strata, faute d'une carte qu'il accepte.
 - Seuls les modèles Qwen3 à experts (30B, 235B, 480B) se répartissent jusqu'au SSD. Seul le 30B a été essayé.
 - Pas encore de génération de musique, ni d'enregistrement au micro.
 - Windows seulement. macOS et Linux viendront plus tard.

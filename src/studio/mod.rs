@@ -524,7 +524,13 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            let _ = c.read(&mut [0; 2048]);
+            // Fermer sans avoir lu toute la demande couperait la connexion avant la réponse.
+            let (mut q, mut b) = (Vec::<u8>::new(), [0; 2048]);
+            while !q.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = c.read(&mut b).unwrap();
+                assert!(n > 0);
+                q.extend(&b[..n]);
+            }
             c.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"a\":[\r\n5\r\n1,2]}\r\n0\r\n\r\n").unwrap();
         });
         assert_eq!(call(port, "GET", "/", None, Duration::from_secs(2)).unwrap()["a"][1], 2);

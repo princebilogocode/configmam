@@ -88,7 +88,7 @@ pub fn already(i: &Item, s: &Studio, l: Option<&ai::Local>) -> [bool; 3] {
     let full = |n: &str| if n.rsplit('/').next().unwrap_or(n).contains(':') { n.to_lowercase() } else { format!("{}:latest", n.to_lowercase()) };
     let ollama = i.ollama.as_deref().map(full).is_some_and(|n| l.is_some_and(|l| l.models.iter().any(|m| full(&m.0) == n)));
     let id = i.id();
-    [ollama, false, lock(&s.0.models).iter().any(|m| m.id == id)]
+    [ollama, in_lmstudio(&lmstudio_dir(), i), lock(&s.0.models).iter().any(|m| m.id == id)]
 }
 
 /// Présence des trois destinations sur ce PC.
@@ -110,6 +110,23 @@ fn lmstudio_dir() -> PathBuf {
         .and_then(|v| v["downloadsFolder"].as_str().map(PathBuf::from))
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| root.join("models"))
+}
+
+/// LM Studio range ses modèles par auteur puis par dépôt.
+fn lmstudio_place(root: &Path, i: &Item) -> PathBuf {
+    let id = i.id();
+    let (who, repo) = match &i.from {
+        From::Hub { repo, .. } => repo.split_once('/').unwrap_or(("configmam", repo)),
+        From::Library => ("ollama", id.as_str()),
+    };
+    root.join(clean(who)).join(clean(repo))
+}
+
+/// Vrai si toutes les parties de cette version sont chez LM Studio, sous notre nom ou celui du dépôt.
+fn in_lmstudio(root: &Path, i: &Item) -> bool {
+    let dir = lmstudio_place(root, i);
+    dir.join(format!("{}.gguf", i.id())).is_file() && !matches!(&i.from, From::Hub { quant, .. } if quant.files.len() > 1)
+        || matches!(&i.from, From::Hub { quant, .. } if !quant.files.is_empty() && quant.files.iter().all(|f| dir.join(f.path.rsplit('/').next().unwrap_or(&f.path)).is_file()))
 }
 
 /// Même fichier à deux endroits sans occuper deux fois la place, si les deux sont sur le même disque.
@@ -334,11 +351,7 @@ fn run(t: &Ticket, i: &Item, to: [bool; 3], b: &Budget, h: &Hw) -> Result<String
         done.push("Ollama");
     }
     if to[LMSTUDIO] {
-        let (who, repo) = match &i.from {
-            From::Hub { repo, .. } => repo.split_once('/').unwrap_or(("configmam", repo)),
-            From::Library => ("ollama", id.as_str()),
-        };
-        let dir = lmstudio_dir().join(clean(who)).join(clean(repo));
+        let dir = lmstudio_place(&lmstudio_dir(), i);
         for p in &all {
             share(t, p, &named(&dir, p))?;
         }
@@ -408,6 +421,24 @@ mod tests {
         assert_eq!(best(&f(Level::Ok, false), [true, false, true], [false, true, true], &b).0, CSTUDIO);
         assert_eq!(best(&f(Level::Slow, true), [true, true, true], [true; 3], &b).0, CSTUDIO);
         assert_eq!(best(&f(Level::Ok, false), [false, false, true], [true; 3], &b).0, CSTUDIO);
+    }
+
+    #[test]
+    fn recognises_models_already_in_lm_studio() {
+        let root = std::env::temp_dir().join(format!("configmam-lm-{}", std::process::id()));
+        let i = Item::library("Qwen 3 4B", "qwen3:4b", 2.6);
+        let dir = lmstudio_place(&root, &i);
+        assert_eq!(dir, root.join("ollama").join("qwen3-4b"));
+        assert!(!in_lmstudio(&root, &i));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("qwen3-4b.gguf"), b"GGUF").unwrap();
+        let ok = in_lmstudio(&root, &i);
+        let other = in_lmstudio(&root, &Item::library("Qwen 3 8B", "qwen3:8b", 5.2));
+        std::fs::remove_file(dir.join("qwen3-4b.gguf")).unwrap();
+        for d in [&dir, &root.join("ollama"), &root] {
+            std::fs::remove_dir(d).unwrap();
+        }
+        assert!(ok && !other);
     }
 
     /// Partage un vrai modèle d'Ollama, si cette machine en a un.
