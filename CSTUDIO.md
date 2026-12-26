@@ -94,6 +94,7 @@ Vidéos sur la machine de référence :
 - LingBot-Video lit 16,8 Go sur le SSD à chaque étape. Relevés pendant ce calcul : 1,0 à 1,2 Go de RAM et 1,5 Go de mémoire vidéo.
 - Il restait 1,4 à 2,4 Go de RAM libre sur le PC pendant ces essais.
 - Le téléchargement compressé des 60,3 Go a pris 93 min, à la vitesse de la connexion.
+- Gemma 3 1B, installé dans Ollama et CStudio en cochant les deux cases : un seul téléchargement, et la même réponse juste dans les deux logiciels.
 - Une suite de 3 s en trois passages, avec arrêt forcé et pause au milieu, s'est terminée sans coupure visible. Elle s'assombrissait ; la correction d'exposition ajoutée depuis a été vérifiée sur ces images, pas encore sur une nouvelle suite.
 
 Musique sur la Quadro : 10 s en 22 à 32 s, 30 s en 45 s, 2 min en 2 min 02. Sur le processeur seul, 10 s en 38 s. Bruitage de 5 s en 25 s.
