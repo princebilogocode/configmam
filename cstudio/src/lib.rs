@@ -1,5 +1,6 @@
 //! Moteur d'IA locale pour PC ordinaires. Voir CSTUDIO.md.
 
+pub mod compact;
 pub mod gguf;
 pub mod os;
 pub mod pool;

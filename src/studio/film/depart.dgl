@@ -1,0 +1,13 @@
+# Transforme l'image de départ, qui restera la première image de la vidéo.
+var {
+    vae_path = ""
+    family = ""
+    seed = 1
+}
+
+fn main() {
+    vae = load_tae(vae_path, family = family, params_backend = "disk")
+    rng = make_rng("cpu", seed = seed)
+    pixels = tensor::unsqueeze(image::to_f32(tensor::load("photo.npy")), axis = 2)
+    return {depart = tensor::save("depart.npy", vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng)))}
+}

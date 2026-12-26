@@ -1,0 +1,12 @@
+# Montre la première image de l'ébauche en cours.
+var {
+    vae_path = ""
+    family = ""
+}
+
+fn main() {
+    vae = load_tae(vae_path, family = family, params_backend = "disk", decode_only = true)
+    x = tensor::load("image.npy")
+    pixels = vae_decode(vae, dit_to_vae_latents(vae, x[:, :, 0:1, :, :]))
+    return {apercu = tensor::save("apercu.npy", pixels)}
+}

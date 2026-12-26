@@ -22,9 +22,19 @@ pub fn background_priority() {
 
 /// Les programmes lancés d'ici s'arrêtent avec celui-ci, même après un plantage. Garder la valeur rendue.
 pub fn kill_children_on_exit() -> Option<std::os::windows::io::OwnedHandle> {
+    // SAFETY: pseudo-poignée toujours valable.
+    job(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
+}
+
+/// Lie un programme à la poignée rendue : il s'arrête quand elle se ferme, même si nous sommes tués.
+pub fn bind(c: &std::process::Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::AsRawHandle;
+    job(windows::Win32::Foundation::HANDLE(c.as_raw_handle()))
+}
+
+fn job(process: windows::Win32::Foundation::HANDLE) -> Option<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows::Win32::System::JobObjects::*;
-    use windows::Win32::System::Threading::GetCurrentProcess;
     let mut i = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // SAFETY: objet neuf, structure dimensionnée ; l'objet appartient ensuite à OwnedHandle.
@@ -32,7 +42,7 @@ pub fn kill_children_on_exit() -> Option<std::os::windows::io::OwnedHandle> {
         let j = CreateJobObjectW(None, None).ok()?;
         let own = OwnedHandle::from_raw_handle(j.0);
         SetInformationJobObject(j, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of_val(&i) as u32).ok()?;
-        AssignProcessToJobObject(j, GetCurrentProcess()).ok()?;
+        AssignProcessToJobObject(j, process).ok()?;
         Some(own)
     }
 }

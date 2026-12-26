@@ -11,12 +11,13 @@ pub enum Kind {
     Voice,
     /// Musique et bruitages.
     Music,
+    Video,
     Listen,
 }
 impl Kind {
     pub fn engine(self) -> &'static str {
         match self {
-            Kind::Image => "sd",
+            Kind::Image | Kind::Video => "sd",
             Kind::Voice => "voix",
             Kind::Music => "musique",
             Kind::Listen => "ecoute",
@@ -87,6 +88,25 @@ pub static ASSETS: &[Asset] = &[
         args: &["--diffusion-model", "{0}", "--llm", "{1}", "--vae", "{2}", "--cfg-scale", "1"],
     },
     Asset {
+        id: "wan-5b", name: "Wan 2.2 5B Turbo", what: "Belles vidéos en 4 étapes, à partir d'un texte ou d'une image.", kind: Kind::Video, steps: 4, need: 3.0,
+        files: &[
+            ("wan22-5b-turbo-q4.gguf", hf!("hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF", "Wan2_2-TI2V-5B-Turbo-Q4_K_M.gguf"), 3437927136, "13b3bee8fcafd9f9a3778ed1a0ca973f4a7d152094ea305f8384b0abd7e1ad51"),
+            ("umt5-xxl-q4.gguf", hf!("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf"), 3655145312, "17cf97a5bbbc60a646d6105b832b6f657ce904a8a1ad970e4b59df0c67584a40"),
+            ("taew2_2.safetensors", "https://raw.githubusercontent.com/madebyollin/taehv/main/safetensors/taew2_2.safetensors", 22848048, "b84609b2a133d48434bd9636bfcb44bf05168dc436e2d3cecf26256faa1f5325"),
+        ],
+        args: &["{0}", "{1}", "{2}"],
+    },
+    Asset {
+        id: "lingbot-30b", name: "LingBot-Video 30B", what: "Le plus puissant : 30 milliards de paramètres, compressés de 60 à 18 Go pendant le téléchargement et lus sur le SSD. Une nuit de calcul sur un petit PC.", kind: Kind::Video, steps: 8, need: 4.0,
+        files: &[
+            // Adresse d'un dossier : le modèle est compressé pendant son arrivée, voir flux.rs.
+            ("lingbot-30b-dmd-q4.gguf", "https://huggingface.co/robbyant/lingbot-video-moe-dmd-30b-a3b/resolve/3541a488761a6ce7a19456c3cbf881319565dea6/transformer/", 17650543296, "93525cc9d48f48be8782cd39a70ee1a2aca79b082630e889b23e80100389a1e1"),
+            ("qwen3-vl-4b-q4.gguf", hf!("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf"), 2497281664, "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a"),
+            ("taew2_1.safetensors", "https://raw.githubusercontent.com/madebyollin/taehv/main/safetensors/taew2_1.safetensors", 22642902, "04766eac0221b5390b985ae3fdcca652cbb4b1e8b82b28ea7ff89dfad1b1a93f"),
+        ],
+        args: &["{0}", "{1}", "{2}"],
+    },
+    Asset {
         id: "siwis", name: "Siwis, français", what: "Voix féminine claire.", kind: Kind::Voice, steps: 0, need: 0.4,
         files: &[("vits-piper-fr_FR-siwis-medium", tts!("vits-piper-fr_FR-siwis-medium.tar.bz2"), 67207459, "375909aa30842b3a4efa10b1beb1d761af792960ae6873b4d53889f96c66195b")],
         args: &["{0}", "fr_FR-siwis-medium.onnx"],
@@ -154,15 +174,16 @@ impl Asset {
     /// Place sur cette machine.
     pub fn level(&self, b: &Budget) -> Level {
         match self.kind {
-            Kind::Image | Kind::Music if self.need > b.ram + b.vram => Level::No,
+            Kind::Image | Kind::Music | Kind::Video if self.need > b.ram + b.vram => Level::No,
             Kind::Image if self.need <= b.vram => Level::Great,
             Kind::Image if self.need <= 3.5 => Level::Ok,
-            Kind::Image => Level::Slow,
+            Kind::Video if b.vram >= 8.0 => Level::Great,
+            Kind::Image | Kind::Video => Level::Slow,
             _ if self.need > 1.5 && b.vram < 4.0 => Level::Ok,
             _ => Level::Great,
         }
     }
-    fn args(&self, dir: &Path) -> Vec<String> {
+    pub fn args(&self, dir: &Path) -> Vec<String> {
         self.args
             .iter()
             .map(|a| (0..self.files.len()).fold((*a).to_owned(), |s, i| s.replace(&format!("{{{i}}}"), &dir.join(self.files[i].0).to_string_lossy())))
@@ -199,7 +220,9 @@ pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
             if to.exists() {
                 continue;
             }
-            if url.ends_with(".tar.bz2") {
+            if url.ends_with('/') {
+                flux::install(t, url, &to, sha)?;
+            } else if url.ends_with(".tar.bz2") {
                 let file = dir.join(format!("{name}.tar.bz2"));
                 t.fetch(&what, url, &file, *size, Some(sha))?;
                 t.note("Décompression");
@@ -217,7 +240,7 @@ pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
         t.studio.change(|s| match a.kind {
             Kind::Image => s.image = a.id.into(),
             Kind::Voice => s.voice = a.id.into(),
-            Kind::Music | Kind::Listen => {}
+            Kind::Music | Kind::Video | Kind::Listen => {}
         });
         Ok("Installé".into())
     });
@@ -242,13 +265,17 @@ pub fn remove(s: &Studio, id: &str) -> Result<(), String> {
 
 // ---------------------------------------------------------------- création
 
-/// Dossier des créations, dans Images ou Musique.
+/// Dossier des créations, dans Images, Musique ou Vidéos.
 pub fn out_dir(kind: Kind) -> PathBuf {
-    use windows::Win32::UI::Shell::{FOLDERID_Music, FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::{FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     if std::env::var_os("CSTUDIO_DOSSIER").is_some() {
         return base().join("creations");
     }
-    let id = if kind == Kind::Image { &FOLDERID_Pictures } else { &FOLDERID_Music };
+    let id = match kind {
+        Kind::Image => &FOLDERID_Pictures,
+        Kind::Video => &FOLDERID_Videos,
+        _ => &FOLDERID_Music,
+    };
     // SAFETY: la chaîne rendue par Windows est copiée puis libérée.
     let p = unsafe {
         SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
@@ -260,14 +287,15 @@ pub fn out_dir(kind: Kind) -> PathBuf {
     p.map(PathBuf::from).unwrap_or_else(base).join("CStudio")
 }
 
-fn stamp() -> u128 {
+pub fn stamp() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }
 
 /// Suit un programme : chaque morceau de sa sortie passe par `line`, qui rend faux pour l'arrêter.
-fn follow(mut c: std::process::Command, line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+pub fn follow(mut c: std::process::Command, line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
     cstudio::os::quiet(&mut c);
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Le moteur ne démarre pas : {e}"))?;
+    let _bound = cstudio::os::bind(&child);
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [child.stdout.take().map(|x| Box::new(x) as _), child.stderr.take().map(|x| Box::new(x) as _)];
     for mut p in pipes.into_iter().flatten() {

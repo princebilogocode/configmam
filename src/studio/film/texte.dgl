@@ -1,0 +1,14 @@
+# Comprend la demande une seule fois ; les étapes relisent le résultat.
+var {
+    text_path = ""
+    family = ""
+    prompt = ""
+    width = 832
+    height = 480
+}
+
+fn main() {
+    text = load_text_encoder(text_path, family = family, params_backend = "disk", t5_path = text_path)
+    c = encode_prompt(text, prompt, width = width, height = height)
+    return {texte = tensor::save("texte.npy", c.crossattn)}
+}

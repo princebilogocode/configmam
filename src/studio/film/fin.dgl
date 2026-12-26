@@ -1,0 +1,11 @@
+# Transforme l'ébauche terminée en images ; Windows les assemble ensuite en vidéo.
+var {
+    vae_path = ""
+    family = ""
+}
+
+fn main() {
+    vae = load_tae(vae_path, family = family, params_backend = "disk", decode_only = true)
+    pixels = vae_decode(vae, dit_to_vae_latents(vae, tensor::load("image.npy")))
+    return {images = tensor::save("images.npy", pixels)}
+}

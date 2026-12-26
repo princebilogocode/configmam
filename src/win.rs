@@ -291,6 +291,57 @@ pub fn download(url: &str, to: &std::path::Path, sha: Option<&str>, step: &mut d
     std::fs::rename(&part, to).map_err(disk)
 }
 
+/// Les octets `from..to` d'un fichier distant.
+pub fn piece(url: &str, from: u64, to: u64) -> Result<Vec<u8>, String> {
+    let mut v = Vec::with_capacity((to - from) as usize);
+    stream(url, from, to, &mut |b| {
+        v.extend_from_slice(b);
+        Ok(())
+    })?;
+    Ok(v)
+}
+
+/// Fait passer les octets `at..end` d'un fichier distant dans `sink`, sans les écrire. Reprend après une coupure.
+pub fn stream(url: &str, mut at: u64, end: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    let (host, path) = url.strip_prefix("https://").and_then(|u| u.split_once('/')).ok_or("Adresse invalide.")?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut tries = 0u64;
+    while at < end {
+        let e = match get(host, &format!("/{path}"), &format!("Range: bytes={at}-{}", end - 1)) {
+            Ok(r) => match r.header(WINHTTP_QUERY_STATUS_CODE).as_deref() {
+                Some("206") => loop {
+                    match r.read(&mut buf) {
+                        Ok(0) => break "La connexion a été coupée.".to_owned(),
+                        Ok(n) => {
+                            let n = n.min((end - at) as usize);
+                            sink(&buf[..n])?;
+                            at += n as u64;
+                            tries = 0;
+                            if at == end {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => break e,
+                    }
+                },
+                Some(s @ ("429" | "500" | "502" | "503" | "504")) => status_error(s),
+                Some("200") => return Err("Ce site n'envoie pas les fichiers par morceaux.".into()),
+                s => return Err(status_error(s.unwrap_or("sans réponse"))),
+            },
+            Err(e) => e,
+        };
+        tries += 1;
+        if tries > 12 {
+            return Err(e);
+        }
+        for _ in 0..tries * 5 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            sink(&[])?; // laisse une chance d'arrêter
+        }
+    }
+    Ok(())
+}
+
 pub const STOPPED: &str = "Téléchargement en pause.";
 
 #[cfg(test)]

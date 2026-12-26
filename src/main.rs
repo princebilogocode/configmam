@@ -52,6 +52,8 @@ fn main() {
         [a, x] if a == "--arreter" => std::process::exit(procs::run_elevated(x)),
         [a, x] if a == "--nettoyer" => std::process::exit(installed::run_elevated(x)),
         [a, file] if a == "--cstudio-voix" => std::process::exit(studio::media::speak_process(file)),
+        #[cfg(debug_assertions)]
+        [a, list, to] if a == "--cstudio-flux" => std::process::exit(studio::flux::by_hand(list, to)),
         [a, file, port] if a == "--cstudio" => std::process::exit(studio::serve(file, port)),
         _ => {}
     }

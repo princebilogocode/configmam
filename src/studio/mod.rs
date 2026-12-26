@@ -4,8 +4,10 @@ pub mod chat;
 pub mod connect;
 pub mod docs;
 pub mod engines;
+pub mod flux;
 pub mod install;
 pub mod media;
+pub mod video;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

@@ -3,7 +3,7 @@
 use super::*;
 use crate::studio::install::{self, CSTUDIO, Item, NAMES};
 use crate::studio::media::{self, ASSETS, Asset, Kind, Paint};
-use crate::studio::{self, State, Studio, chat, connect, docs, engines};
+use crate::studio::{self, State, Studio, chat, connect, docs, engines, video};
 use chat::{Join, Live, Msg, Talk};
 use std::path::{Path, PathBuf};
 use studio::lock;
@@ -12,6 +12,7 @@ use studio::lock;
 pub enum View {
     Chat,
     Image,
+    Video,
     Voice,
     Models,
     Connect,
@@ -35,6 +36,17 @@ pub struct Desk {
     seed: Option<u64>,
     from: Option<PathBuf>,
     strength: f32,
+    // vidéos
+    scene: String,
+    clip: String,
+    shape: (u32, u32),
+    secs: u32,
+    opening: Option<PathBuf>,
+    /// Image affichée du film ou de son ébauche.
+    screen: Option<TextureHandle>,
+    shown: (Option<std::time::SystemTime>, u32),
+    playing: Option<Instant>,
+    film: (Instant, Option<video::Film>),
     // voix
     say: String,
     pace: f32,
@@ -71,6 +83,15 @@ impl Desk {
             seed: None,
             from: None,
             strength: 0.6,
+            scene: String::new(),
+            clip: String::new(),
+            shape: (0, 0),
+            secs: 2,
+            opening: None,
+            screen: None,
+            shown: (None, u32::MAX),
+            playing: None,
+            film: (Instant::now(), video::current()),
             say: String::new(),
             pace: 1.0,
             tune: String::new(),
@@ -95,7 +116,7 @@ impl Desk {
         let (folder, r) = self.picking.take()?;
         match r.try_recv() {
             Ok(p) if folder => self.folder = Some(p),
-            Ok(p) => return Some(p).filter(|p| self.view != View::Image || docs::is_image(p)),
+            Ok(p) => return Some(p).filter(|p| !matches!(self.view, View::Image | View::Video) || docs::is_image(p)),
             Err(std::sync::mpsc::TryRecvError::Empty) => self.picking = Some((folder, r)),
             Err(_) => {}
         }
@@ -251,6 +272,7 @@ impl App {
             match self.desk.view {
                 View::Voice => media::listen(&self.desk.studio, self.listener(), f),
                 View::Image if docs::is_image(&f) => self.desk.from = Some(f),
+                View::Video if docs::is_image(&f) => self.desk.opening = Some(f),
                 _ => {
                     self.desk.view = View::Chat;
                     self.join(f);
@@ -259,7 +281,7 @@ impl App {
         }
         title(ui, "CStudio", "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet.");
         ui.horizontal(|ui| {
-            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Voice, "Sons"), (View::Models, "Modèles"), (View::Connect, "Connexions")]);
+            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Voice, "Sons"), (View::Models, "Modèles"), (View::Connect, "Connexions")]);
         });
         ui.add_space(8.0);
         self.setup_card(ui, h);
@@ -270,6 +292,7 @@ impl App {
                     ui.set_width(ui.available_width() - 6.0);
                     match v {
                         View::Image => self.image_view(ui, h),
+                        View::Video => self.video_view(ui, h),
                         View::Voice => self.voice_view(ui, h),
                         View::Models => self.studio_models(ui, h),
                         _ => self.connect_view(ui),
@@ -769,6 +792,166 @@ impl App {
                     }
                 });
             });
+        });
+    }
+
+    // ------------------------------------------------------------ vidéos
+
+    fn video_view(&mut self, ui: &mut Ui, h: &Hw) {
+        let p = pal(ui);
+        let s = self.desk.studio.clone();
+        let usable: Vec<&'static video::Recipe> = video::RECIPES.iter().filter(|r| s.has(r.asset).is_some()).collect();
+        let running = s.running("video");
+        if self.desk.film.0.elapsed() > Duration::from_secs(1) {
+            self.desk.film = (Instant::now(), video::current());
+        }
+        if let Some(r) = usable.iter().find(|r| r.asset == self.desk.clip).or(usable.first()).copied() {
+            if !r.sizes.iter().any(|x| x.0 == self.desk.shape) {
+                self.desk.shape = r.sizes[0].0;
+            }
+            card(ui, |ui| {
+                ui.add(TextEdit::multiline(&mut self.desk.scene).desired_rows(3).desired_width(f32::INFINITY).hint_text(RichText::new("Décris la scène : le sujet, ce qu'il fait, le décor, la lumière, le mouvement de la caméra.").color(p.dim)));
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("video").selected_text(media::asset(r.asset).map_or("", |a| a.name)).width(190.0).show_ui(ui, |ui| {
+                        for x in &usable {
+                            if ui.selectable_label(x.asset == r.asset, media::asset(x.asset).map_or("", |a| a.name)).clicked() {
+                                self.desk.clip = x.asset.into();
+                            }
+                        }
+                    });
+                    // La HD demande une carte capable d'en calculer assez d'images à la fois.
+                    let large = h.best_gpu().is_some_and(|g| g.vram >= 6 << 30);
+                    let sizes: Vec<_> = r.sizes.iter().filter(|x| large || x.1 != "HD").copied().collect();
+                    segmented(ui, &mut self.desk.shape, &sizes);
+                });
+                ui.horizontal(|ui| {
+                    ui.set_min_height(31.0);
+                    ui.label("Durée");
+                    if r.starts_from_image {
+                        segmented(ui, &mut self.desk.secs, &[(1, "1 s"), (2, "2 s"), (5, "5 s"), (10, "10 s"), (20, "20 s")]);
+                    } else {
+                        self.desk.secs = self.desk.secs.min(5);
+                        segmented(ui, &mut self.desk.secs, &[(1, "1 s"), (2, "2 s"), (5, "5 s")]);
+                    }
+                    let t = match video::expect(r, self.desk.shape, self.desk.secs * r.fps + 1) {
+                        Some(t) => format!("Environ {} sur ta machine", video::duration(t)),
+                        None => "La durée sera connue après la première étape".into(),
+                    };
+                    small(ui, t, p.dim).on_hover_text("Tu peux arrêter à tout moment, même éteindre l'ordinateur : le calcul reprend à la dernière étape terminée.");
+                });
+                ui.horizontal(|ui| {
+                    if r.starts_from_image {
+                        match self.desk.opening.clone() {
+                            Some(f) => {
+                                if let Some(t) = self.desk.picture(ui.ctx(), &f, 200) {
+                                    ui.add(Image::new(&t).max_size(vec2(72.0, 54.0)).corner_radius(6));
+                                }
+                                if ui.button("Retirer").clicked() {
+                                    self.desk.opening = None;
+                                }
+                            }
+                            None => {
+                                if ui.button("Partir d'une image").clicked() {
+                                    self.desk.choose(false);
+                                }
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ok = !self.desk.scene.trim().is_empty() && !running;
+                        let b = Button::new(RichText::new("Créer la vidéo").color(p.bg)).fill(if ok { p.brand } else { p.dim });
+                        if ui.add_enabled(ok, b).clicked() {
+                            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64 % 1_000_000_000);
+                            let from = self.desk.opening.clone().filter(|_| r.starts_from_image);
+                            let f = video::Film::new(r.asset, self.desk.scene.trim(), self.desk.shape, self.desk.secs * r.fps + 1, seed, from);
+                            self.start_film(Some(f), h);
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(f) = self.desk.film.1.clone() {
+            card(ui, |ui| self.film_card(ui, h, &f, running));
+            ui.add_space(4.0);
+        }
+        self.asset_card(ui, h, Kind::Video, "Modèles de vidéo");
+    }
+
+    fn start_film(&mut self, new: Option<video::Film>, h: &Hw) {
+        if new.is_some() {
+            (self.desk.screen, self.desk.shown) = (None, (None, u32::MAX));
+        }
+        self.desk.playing = None;
+        if let Some(f) = &new {
+            self.desk.film = (Instant::now() + Duration::from_secs(1), Some(f.clone()));
+        }
+        video::film(&self.desk.studio, new, h.clone());
+    }
+
+    /// La vidéo en cours, en pause ou terminée.
+    fn film_card(&mut self, ui: &mut Ui, h: &Hw, f: &video::Film, running: bool) {
+        let p = pal(ui);
+        let fps = video::recipe(&f.model).map_or(24, |r| r.fps);
+        self.job_line(ui, "video");
+        let show = |d: &mut Desk, i: ColorImage| match &mut d.screen {
+            Some(t) => t.set(i, TextureOptions::LINEAR),
+            None => d.screen = Some(ui.ctx().load_texture("film", i, TextureOptions::LINEAR)),
+        };
+        if f.done.is_some() {
+            let k = self.desk.playing.map_or(0, |t| (t.elapsed().as_secs_f32() * fps as f32) as u32 % f.made.max(1));
+            if self.desk.shown != (None, k) && let Some(i) = video::frame(f, k) {
+                show(&mut self.desk, i);
+                self.desk.shown = (None, k);
+            }
+            if self.desk.playing.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(1000 / fps as u64));
+            }
+        } else if let Some((at, i)) = video::sketch(f, self.desk.shown.0) {
+            show(&mut self.desk, i);
+            self.desk.shown = (Some(at), u32::MAX);
+        }
+        if let Some(t) = &self.desk.screen {
+            let r = ui.add(Image::new(t).max_size(vec2(ui.available_width(), 300.0)).corner_radius(8).sense(Sense::click()));
+            if f.done.is_some() && r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.desk.playing = if self.desk.playing.is_some() { None } else { Some(Instant::now()) };
+            }
+        }
+        ui.horizontal(|ui| {
+            if let Some(path) = &f.done {
+                if ui.button(if self.desk.playing.is_some() { "Pause" } else { "Lire" }).clicked() {
+                    self.desk.playing = if self.desk.playing.is_some() { None } else { Some(Instant::now()) };
+                }
+                if ui.button("Ouvrir").clicked() {
+                    open_path(path);
+                }
+                if ui.button("Voir dans le dossier").clicked() {
+                    show_in_folder(path);
+                }
+                if video::recipe(&f.model).is_some_and(|r| r.starts_from_image) && ui.add_enabled(!running, Button::new("Prolonger de 2 s")).on_hover_text("La suite part de la dernière image. Change la description pour changer l'action.").clicked() {
+                    let mut g = f.clone();
+                    g.extend(2 * fps, self.desk.scene.trim());
+                    if g.keep() {
+                        self.desk.film = (Instant::now(), Some(g));
+                        self.start_film(None, h);
+                    }
+                }
+                small(ui, format!("{:.0} s de vidéo", f.made as f32 / fps as f32), p.dim);
+            } else if !running {
+                if ui.add(Button::new(RichText::new("Reprendre").color(p.bg)).fill(p.brand)).clicked() {
+                    self.start_film(None, h);
+                }
+                if ui.button("Abandonner").clicked() {
+                    video::forget();
+                    self.desk.studio.forget("video");
+                    (self.desk.film.1, self.desk.screen) = (None, None);
+                }
+                small(ui, match f.step {
+                    0 => "En pause".into(),
+                    1 => "En pause, 1 étape terminée".to_owned(),
+                    n => format!("En pause, {n} étapes terminées"),
+                }, p.dim);
+            }
         });
     }
 

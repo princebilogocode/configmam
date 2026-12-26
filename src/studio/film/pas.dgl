@@ -1,0 +1,42 @@
+# Une étape de calcul : relit l'état, avance, réécrit l'état. CStudio choisit la mémoire et la puce avant chaque étape.
+var {
+    model_path = ""
+    vae_path = ""
+    family = ""
+    seed = 1
+    width = 832
+    height = 480
+    frames = 49
+    first = false
+    from_image = false
+    level = 1.0
+    keep_image = 0.0
+    keep_state = 0.0
+    noise = 0.0
+}
+
+fn hold(x, start) {
+    return tensor::replace_slice(x, start, axis = 2, start = 0)
+}
+
+fn main() {
+    rng = make_rng("cpu", seed = seed)
+    before = if first {
+        vae = load_tae(vae_path, family = family, params_backend = "disk")
+        blank = tensor::randn_like(tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames)), rng = rng)
+        if from_image { hold(blank, tensor::load("depart.npy")) } else { blank }
+    } else { tensor::load("etat.npy") }
+    model = load_dit(model_path, family = family, params_backend = "disk")
+    predict = predictor(model, {crossattn = tensor::load("texte.npy")})
+    sigmas = tensor::vector([level, 0.0])
+    image = if from_image {
+        s = tensor::shape(before)
+        mask = tensor::index_fill(tensor::full([s[0], s[1], s[2], 1, 1], 1), axis = 2, indices = [0], value = 0)
+        base = hold(tensor::zeros_like(before), tensor::load("depart.npy"))
+        sample(before, sigmas, predict = predict, method = "euler", rng = rng, base = base, denoise_mask = mask, mask_input = true)
+    } else { sample(before, sigmas, predict = predict, method = "euler", rng = rng) }
+    kept = tensor::add(tensor::mul(image, keep_image), tensor::mul(before, keep_state))
+    after = tensor::add(kept, tensor::mul(tensor::randn_like(before, rng = rng), noise))
+    tensor::save("image.npy", image)
+    return {suite = tensor::save("suite.npy", if from_image { hold(after, tensor::load("depart.npy")) } else { after })}
+}

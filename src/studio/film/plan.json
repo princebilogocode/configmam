@@ -1,0 +1,15 @@
+{"type":"object","additionalProperties":false,"required":["scene","camera","camera_info","elements"],"properties":{
+"scene":{"type":"string","minLength":120,"maxLength":700},
+"camera":{"type":"string","minLength":20,"maxLength":160},
+"camera_info":{"type":"object","additionalProperties":false,"required":["color","frame_size","shot_type_angle","lens_size","composition","lighting","lighting_type"],"properties":{
+"color":{"enum":["Warm","Cool","Mixed","Saturated","Desaturated","Black and white"]},
+"frame_size":{"enum":["Extreme Wide","Wide","Medium Wide","Medium","Medium Close Up","Close Up","Extreme Close Up"]},
+"shot_type_angle":{"enum":["Eye level","Low angle","High angle","Aerial","Over the shoulder","Overhead"]},
+"lens_size":{"enum":["Ultra Wide","Wide","Medium","Long Lens","Macro"]},
+"composition":{"enum":["Center","Balanced","Symmetrical","Left heavy","Right heavy"]},
+"lighting":{"enum":["Soft light","Hard light","Backlight","Side light","Low contrast","High contrast","Silhouette"]},
+"lighting_type":{"enum":["Daylight","Sunny","Overcast","Moonlight","Artificial light","Firelight","Mixed light","Practical light"]}}},
+"elements":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","additionalProperties":false,"required":["name","description","actions","location","relative_size","shape_and_color","texture","appearance_details","relationship","orientation","pose","expression","clothing"],"properties":{
+"name":{"type":"string","maxLength":60},"description":{"type":"string","maxLength":200},
+"actions":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","additionalProperties":false,"required":["timestamp","action"],"properties":{"timestamp":{"type":"string","pattern":"^\\[[0-9]{1,2}\\.[0-9]s - [0-9]{1,2}\\.[0-9]s\\]$"},"action":{"type":"string","maxLength":160}}}},
+"location":{"type":"string","maxLength":80},"relative_size":{"enum":["dominant","large","medium","small"]},"shape_and_color":{"type":"string","maxLength":160},"texture":{"type":"string","maxLength":100},"appearance_details":{"type":"string","maxLength":200},"relationship":{"type":"string","maxLength":140},"orientation":{"type":"string","maxLength":80},"pose":{"type":"string","maxLength":100},"expression":{"type":"string","maxLength":80},"clothing":{"type":"string","maxLength":140}}}}}}
