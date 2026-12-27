@@ -76,6 +76,33 @@ p { max-width: 62ch; text-wrap: pretty; }
 section { padding: clamp(4rem, 9vw, 8rem) var(--marge); }
 section > h2 + p { margin-top: 1.2rem; }
 
+/* CStudio : la règle de mémoire, prolongée par le SSD */
+.cstudio { --ssd: #c2478f; background: var(--clair); }
+.cstudio h2 { max-width: 19ch; }
+.partage { margin: clamp(2rem, 4vw, 3.5rem) 0 0; }
+.bande { display: flex; height: 3.5rem; border-radius: 10px; overflow: hidden; }
+.bande i { flex: 1 1 0; }
+.bande .v { background: var(--vram); }
+.bande .r { background: var(--ram); }
+.bande .s { background: var(--ssd); }
+.partage ul { list-style: none; padding: 0; margin: .8rem 0 1.8rem; display: flex; flex-wrap: wrap; gap: .4rem 1.8rem; font-weight: 600; }
+.partage li::before { content: ""; display: inline-block; width: .8rem; height: .8rem; margin-right: .5rem; border-radius: 3px; background: var(--vram); }
+.partage li.r::before { background: var(--ram); }
+.partage li.s::before { background: var(--ssd); }
+.partage img { width: 100%; border-radius: 12px; }
+.partage figcaption { margin-top: 1rem; max-width: 80ch; }
+.cstudio h3 { font-size: 1.45rem; line-height: 1.15; letter-spacing: -.012em; font-weight: 640; margin-bottom: .6rem; }
+.creer { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(17rem, 1fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; margin-top: clamp(3.5rem, 7vw, 6rem); }
+.creer figure { margin: 0; }
+.creer video { width: 100%; border-radius: 12px; background: var(--app); }
+.creer figcaption { margin-top: .9rem; color: var(--doux); max-width: 62ch; }
+.temps { margin: 1.4rem 0 1rem; }
+.temps div { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .65rem 0; border-bottom: 1px solid var(--trait); }
+.temps dd { margin: 0; font-weight: 640; font-size: 1.25rem; white-space: nowrap; }
+.choisir { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(17rem, 1fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; margin-top: clamp(3.5rem, 7vw, 6rem); }
+.choisir p + h3 { margin-top: 2rem; }
+.choisir img { width: 100%; max-width: 414px; border-radius: 12px; }
+
 /* démonstration filmée */
 .film { background: var(--app); color: #e9f0ef; }
 .film .grand, .film .note { color: #a9bab8; }
@@ -117,7 +144,7 @@ section > h2 + p { margin-top: 1.2rem; }
 footer { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding: 2rem var(--marge); color: var(--doux); }
 
 @media (max-width: 860px) {
-  .accueil .tete, .film .deux, .vue, .nettoyage .deux { grid-template-columns: minmax(0, 1fr); }
+  .accueil .tete, .film .deux, .vue, .nettoyage .deux, .creer, .choisir { grid-template-columns: minmax(0, 1fr); }
   .barre { gap: 1rem; }
   .barre .lien { display: none; }
   .film video { order: -1; }

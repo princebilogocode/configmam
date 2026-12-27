@@ -4,7 +4,7 @@ Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine,
 
 Application Windows native, écrite en Rust. Gratuite, sous licence MIT.
 
-**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (4 Mo, sans droits administrateur) ou [voir le site](https://princebilogocode.github.io/configmam/)
+**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (5 Mo, sans droits administrateur) ou [voir le site](https://princebilogocode.github.io/configmam/)
 
 L'installateur n'est pas signé. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ».
 
