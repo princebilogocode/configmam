@@ -131,6 +131,7 @@ Dans le paquet, l'exécutable se trouve dans `configmam.app/Contents/MacOS/confi
 | `src/*_mac.rs` | Portage macOS : mesures, fiche machine, mémoire, logiciels installés, processus, installation, réseau et icônes |
 | `cstudio/src/os_mac.rs`, `vram_mac.rs` | Portage macOS du moteur CStudio (mémoire, fichiers, cache VRAM absent sur mémoire unifiée) |
 | `outils/aide_video.swift` | Écrit les vidéos MP4 avec AVFoundation sur macOS |
+| `outils/livrer_mac.sh`, `outils/macos-ci.yml` | Construction du paquet macOS et exemple de workflow GitHub Actions |
 | `assets/logo/build_logo.py` | Génère tous les SVG du logo |
 
 ## Mettre à jour les modèles
