@@ -5,6 +5,7 @@ pub mod delta;
 pub mod ear;
 pub mod gemm;
 pub mod gguf;
+mod layers;
 #[cfg(target_os = "windows")]
 pub mod os;
 #[cfg(target_os = "macos")]
@@ -15,6 +16,7 @@ pub mod quant;
 pub mod sha;
 pub mod tern;
 pub mod tokenizer;
+pub mod tune;
 #[cfg(target_os = "windows")]
 pub mod vram;
 #[cfg(target_os = "macos")]

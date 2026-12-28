@@ -151,7 +151,7 @@ pub static ASSETS: &[Asset] = &[
         args: &["--speech-denoiser-dpdfnet-model={0}"],
     },
     Asset {
-        id: "stable-audio-musique", name: "Stable Audio 3, musique", what: "Morceaux instrumentaux en stéréo, jusqu'à deux minutes.", kind: Kind::Music, steps: 8, need: 1.6,
+        id: "stable-audio-musique", name: "Stable Audio 3, musique", what: if cfg!(target_arch = "x86_64") { "Morceaux instrumentaux en stéréo, jusqu'à dix minutes." } else { "Morceaux instrumentaux en stéréo, jusqu'à deux minutes." }, kind: Kind::Music, steps: 8, need: 1.6,
         files: &[
             ("sa3-musique-dit-q8.gguf", hf!("thepatch/stable-audio-3-small-music-GGUF", "stable-audio-3-small-music-dit-0.5B-v1.0-Q8_0.gguf"), 504750784, "a68cfcd0d4c14aef0bc08a53d58b1ab0402822203e48388e2574d84a999d2042"),
             ("sa3-musique-same-f16.gguf", hf!("thepatch/stable-audio-3-small-music-GGUF", "stable-audio-3-small-music-same-s-v1.0-F16.gguf"), 216721728, "ae34819e33cb188e54c4102125e0926d6739978772923b05e00ce9e74684e736"),
@@ -245,8 +245,7 @@ pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
         if t.stopped() {
             return Err(win::STOPPED.into());
         }
-        // La transcription est calculée par notre moteur ; whisper.cpp ne sert qu'aux processeurs sans AVX2.
-        if a.kind != Kind::Listen || !cstudio::ear::cpu_ok() {
+        if !engines::own(a.kind.engine(), &h) {
             engines::install(t, a.kind.engine(), &h)?;
         }
         let dir = t.studio.dirs()[0].join("studio");
@@ -487,48 +486,41 @@ pub fn speak(s: &Studio, voice: String, text: String, speed: f32) {
     });
 }
 
-/// Crée une musique ou un bruitage de `secs` secondes.
-pub fn compose(s: &Studio, model: String, prompt: String, secs: u32, seed: u64) {
-    s.start("musique", "Musique", move |t| {
-        let exe = engines::ready(t, "musique", "sa3-generate.exe")?.ok_or("Installe d'abord un modèle de musique ou de bruitages.")?;
-        let at = t.studio.has(&model).ok_or("Ce modèle n'est plus là.")?;
-        let a = asset(&model).ok_or("Modèle inconnu.")?;
-        t.note("Chargement du modèle");
-        t.studio.free_memory();
-        let dir = t.studio.out(Kind::Music);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        // Ce moteur lit mal les dossiers accentués : il travaille en chemins relatifs, puis le son est déplacé.
-        let name = format!("{}-{}.wav", if model.ends_with("bruitages") { "bruitage" } else { "musique" }, stamp());
-        let (tmp, out) = (at.join(&name), dir.join(&name));
-        let mut c = win::hidden(&exe);
-        c.current_dir(&at).args(a.args(Path::new(""))).args(["--prompt", prompt.trim(), "--duration", &secs.to_string(), "--seed", &seed.to_string(), "--steps", &a.steps.to_string()]);
-        c.args(["--threads", &cstudio::os::physical_cores().to_string(), "--out", &name]);
-        let since = Instant::now();
-        // Ce moteur n'écrit ses étapes qu'à la fin : on montre le temps écoulé.
-        let mut shown = u64::MAX;
-        let r = follow(c, &mut |_| {
-            let now = since.elapsed().as_secs();
-            if now != shown {
-                shown = now;
-                t.note(&format!("Composition, {now} s"));
-                t.studio.0.ctx.request_repaint();
-            }
-            !t.stopped()
-        });
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+/// Musique avec sa3.cpp, pour les cartes de 5 Go et plus et les processeurs sans AVX2.
+pub fn compose_apart(t: &Ticket, a: &Asset, at: &Path, prompt: &str, secs: u32, seed: u64, out: &Path) -> Result<(), String> {
+    let exe = engines::ready(t, "musique", "sa3-generate.exe")?.ok_or("Installe d'abord un modèle de musique ou de bruitages.")?;
+    t.note("Chargement du modèle");
+    t.studio.free_memory();
+    let since = Instant::now();
+    // Ce moteur lit mal les dossiers accentués : il travaille en chemins relatifs, puis le son est déplacé.
+    let name = out.file_name().unwrap_or_default();
+    let tmp = at.join(name);
+    let mut c = win::hidden(&exe);
+    c.current_dir(at).args(a.args(Path::new(""))).args(["--prompt", prompt, "--duration", &secs.to_string(), "--seed", &seed.to_string(), "--steps", &a.steps.to_string()]);
+    c.args(["--threads", &cstudio::os::physical_cores().to_string(), "--out"]).arg(name);
+    // Ce moteur n'écrit ses étapes qu'à la fin : on montre le temps écoulé.
+    let mut shown = u64::MAX;
+    let r = follow(c, &mut |_| {
+        let now = since.elapsed().as_secs();
+        if now != shown {
+            shown = now;
+            t.note(&format!("Composition, {now} s"));
+            t.studio.0.ctx.request_repaint();
         }
-        r?;
-        if !tmp.is_file() {
-            return Err("Le moteur n'a rendu aucun son.".into());
-        }
-        if std::fs::rename(&tmp, &out).is_err() {
-            std::fs::copy(&tmp, &out).map_err(|e| e.to_string())?; // autre disque
-            let _ = std::fs::remove_file(&tmp);
-        }
-        play(&out);
-        Ok(format!("{}\n{:.0} s", out.display(), since.elapsed().as_secs_f32()))
+        !t.stopped()
     });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r?;
+    if !tmp.is_file() {
+        return Err("Le moteur n'a rendu aucun son.".into());
+    }
+    if std::fs::rename(&tmp, out).is_err() {
+        std::fs::copy(&tmp, out).map_err(|e| e.to_string())?; // autre disque
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 /// Processus à part : charge la bibliothèque de voix, lit le texte, écrit le fichier son.
@@ -623,7 +615,7 @@ fn open(dll: &Path, model: &str) -> Result<Tts, String> {
             let create = GetProcAddress(h, s!("SherpaOnnxCreateOfflineTts")).ok_or("bibliothèque de voix inattendue")?;
             let generate = GetProcAddress(h, s!("SherpaOnnxOfflineTtsGenerate")).ok_or("bibliothèque de voix inattendue")?;
             let free = GetProcAddress(h, s!("SherpaOnnxDestroyOfflineTtsGeneratedAudio")).ok_or("bibliothèque de voix inattendue")?;
-            (create, generate, free)
+            (create as *mut c_void, generate as *mut c_void, free as *mut c_void)
         }
     };
     #[cfg(target_os = "macos")]
@@ -695,7 +687,7 @@ pub fn listen(s: &Studio, model: String, file: PathBuf) {
                         !t.stopped()
                     });
                     if t.stopped() {
-                        return Err(win::STOPPED.into());
+                        return Err("Arrêté.".into());
                     }
                     let r = r?.text();
                     return if r.is_empty() { Err("Aucune parole reconnue.".into()) } else { Ok(r) };

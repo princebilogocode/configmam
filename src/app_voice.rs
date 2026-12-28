@@ -14,6 +14,8 @@ pub enum Aim {
     Listen,
     Learn,
     Clean,
+    /// Un morceau à prolonger.
+    Extend,
 }
 
 #[derive(Default)]
@@ -53,6 +55,7 @@ impl App {
             Aim::Listen if v.agreed && !v.name.trim().is_empty() => self.learn_voice(From::File(f)),
             Aim::Listen => media::listen(&s, self.listener(), f),
             Aim::Clean => voice::polish(&s, f),
+            Aim::Extend => self.take_song(&f),
             Aim::Learn => self.learn_voice(From::File(f)),
         }
     }

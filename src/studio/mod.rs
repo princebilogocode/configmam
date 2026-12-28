@@ -8,6 +8,7 @@ pub mod flux;
 pub mod history;
 pub mod install;
 pub mod media;
+pub mod music;
 pub mod speech;
 pub mod video;
 pub mod voice;

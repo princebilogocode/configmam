@@ -1,5 +1,5 @@
 //! Les moteurs officiels téléchargés selon la carte : llama.cpp (texte, vision), stable-diffusion.cpp (images),
-//! sherpa-onnx (voix), sa3.cpp (musique, bruitages) et whisper.cpp (transcription). Versions et empreintes figées : rien d'autre n'est exécuté.
+//! sherpa-onnx (voix), sa3.cpp (musique, bruitages) et whisper.cpp (transcription). Notre moteur remplace les deux derniers quand [`own`] le dit. Versions et empreintes figées : rien d'autre n'est exécuté.
 
 use super::*;
 
@@ -69,6 +69,16 @@ pub fn variant(kind: &str, h: &Hw) -> &'static str {
 #[cfg(target_os = "macos")]
 pub fn variant(kind: &str, _h: &Hw) -> &'static str {
     if kind == "voix" || kind == "ecoute" { "cpu" } else { "metal" }
+}
+
+/// Notre moteur fait-il ce travail ici ? Une carte de 5 Go et plus garde la musique pour elle.
+pub fn own(kind: &str, h: &Hw) -> bool {
+    cstudio::ear::cpu_ok()
+        && match kind {
+            "ecoute" => true,
+            "musique" => h.best_gpu().is_none_or(|g| g.vram < 5 << 30),
+            _ => false,
+        }
 }
 
 pub fn label(v: &str) -> &'static str {

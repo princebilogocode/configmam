@@ -67,9 +67,7 @@ pub struct Desk {
     film: (Instant, Option<video::Film>),
     // sons
     pub own: super::voice_page::VoiceDesk,
-    tune: String,
-    band: String,
-    length: u32,
+    pub music: super::music_page::MusicDesk,
     listen: String,
     pics: std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<TextureHandle>)>,
     /// Destinations cochées pour le modèle dont le menu est ouvert.
@@ -116,9 +114,7 @@ impl Desk {
             playing: None,
             film: (Instant::now(), video::current()),
             own: Default::default(),
-            tune: String::new(),
-            band: String::new(),
-            length: 30,
+            music: Default::default(),
             listen: String::new(),
             pics: Default::default(),
             dest: Default::default(),
@@ -1177,42 +1173,7 @@ impl App {
         let of = |k: Kind| ASSETS.iter().filter(|a| a.kind == k && s.has(a.id).is_some()).collect::<Vec<_>>();
         self.read_card(ui);
         self.own_card(ui);
-        let bands = of(Kind::Music);
-        if !bands.is_empty() {
-            if !bands.iter().any(|b| b.id == self.desk.band) {
-                self.desk.band = bands[0].id.into();
-            }
-            card(ui, |ui| {
-                ui.label(RichText::new("Créer une musique ou un bruitage").font(semi(15.0)));
-                let hint = if self.desk.band.ends_with("bruitages") { "En anglais : heavy rain on a metal roof" } else { "En anglais : calm acoustic guitar and soft piano, 90 BPM" };
-                ui.add(TextEdit::multiline(&mut self.desk.tune).desired_rows(2).desired_width(f32::INFINITY).hint_text(RichText::new(hint).color(p.dim)));
-                ui.horizontal(|ui| {
-                    ComboBox::from_id_salt("musique").selected_text(media::asset(&self.desk.band).map_or("", |a| a.name)).show_ui(ui, |ui| {
-                        for v in &bands {
-                            if ui.selectable_label(v.id == self.desk.band, v.name).clicked() {
-                                self.desk.band = v.id.into();
-                            }
-                        }
-                    });
-                    segmented(ui, &mut self.desk.length, &[(5, "5 s"), (10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min")]);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let ok = !self.desk.tune.trim().is_empty() && !s.running("musique") && self.desk.tune.len() < 2_000;
-                        let b = Button::new(RichText::new("Créer").color(p.bg)).fill(if ok { p.brand } else { p.dim });
-                        if ui.add_enabled(ok, b).clicked() {
-                            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| u64::from(d.subsec_nanos()));
-                            media::compose(&s, self.desk.band.clone(), self.desk.tune.clone(), self.desk.length, seed);
-                        }
-                    });
-                });
-                self.job_line(ui, "musique");
-                if let Some(j) = s.job("musique").filter(|j| j.state == State::Done)
-                    && let Some((path, time)) = j.note.split_once('\n')
-                {
-                    heard(ui, Path::new(path), time);
-                }
-            });
-            ui.add_space(4.0);
-        }
+        self.music_card(ui, h);
         let ears = of(Kind::Listen);
         if !ears.is_empty() {
             let cur = self.listener();

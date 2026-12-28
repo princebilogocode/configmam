@@ -72,8 +72,19 @@ pub unsafe fn block(x: *const f32, ldx: usize, t: usize, w: Right, ins: usize, r
                 let kc = KC.min(ins - k0);
                 let todo = if matches!(w, Right::Ready(_)) { 0 } else { n.div_ceil(NR) };
                 for (p, panel) in pack.chunks_exact_mut(NR * KC).enumerate().take(todo) {
+                    let lines = match w {
+                        Right::Floats { data, row, col: 1 } => Some((&data[(g + p * NR) * row + k0..], row)),
+                        Right::Packed { .. } => Some((&plain[p * NR * ins + k0..], ins)),
+                        _ => None,
+                    };
+                    if let Some((src, row)) = lines.filter(|_| n - p * NR >= NR) {
+                        // SAFETY: seize lignes entières de `kc` valeurs dans `src`, et `NR * KC` cases dans `panel`.
+                        unsafe { turn(src, row, kc, panel) };
+                        continue;
+                    }
                     for j in 0..NR {
                         let r = p * NR + j;
+                        // Une matrice transposée, ou les dernières lignes d'une matrice.
                         let (src, col): (&[f32], usize) = match w {
                             _ if r >= n => (&[], 1),
                             Right::Floats { data, row, col } => (&data[(g + r) * row + k0 * col..], col),
@@ -116,6 +127,39 @@ pub unsafe fn block(x: *const f32, ldx: usize, t: usize, w: Right, ins: usize, r
             }
         }
     })
+}
+
+/// Range `NR` lignes de `kc` valeurs en un panneau, par carrés de 8 × 8.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn turn(src: &[f32], row: usize, kc: usize, panel: &mut [f32]) {
+    assert!((NR - 1) * row + kc <= src.len() && NR * kc <= panel.len());
+    for half in [0, 8] {
+        for k in (0..kc / 8 * 8).step_by(8) {
+            unsafe {
+                let r: [__m256; 8] = std::array::from_fn(|i| _mm256_loadu_ps(src.as_ptr().add((half + i) * row + k)));
+                let (a, b) = (|x, y| _mm256_unpacklo_ps(x, y), |x, y| _mm256_unpackhi_ps(x, y));
+                let t = [a(r[0], r[1]), b(r[0], r[1]), a(r[2], r[3]), b(r[2], r[3]), a(r[4], r[5]), b(r[4], r[5]), a(r[6], r[7]), b(r[6], r[7])];
+                let (a, b) = (|x, y| _mm256_shuffle_ps(x, y, 0x44), |x, y| _mm256_shuffle_ps(x, y, 0xee));
+                let u = [a(t[0], t[2]), b(t[0], t[2]), a(t[1], t[3]), b(t[1], t[3]), a(t[4], t[6]), b(t[4], t[6]), a(t[5], t[7]), b(t[5], t[7])];
+                for i in 0..4 {
+                    let o = panel.as_mut_ptr().add((k + i) * NR + half);
+                    _mm256_storeu_ps(o, _mm256_permute2f128_ps(u[i], u[i + 4], 0x20));
+                    _mm256_storeu_ps(o.add(4 * NR), _mm256_permute2f128_ps(u[i], u[i + 4], 0x31));
+                }
+            }
+        }
+    }
+    for k in kc / 8 * 8..kc {
+        (0..NR).for_each(|j| panel[k * NR + j] = src[j * row + k]);
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn turn(src: &[f32], row: usize, kc: usize, panel: &mut [f32]) {
+    for (k, o) in panel.chunks_exact_mut(NR).enumerate().take(kc) {
+        (0..NR).for_each(|j| o[j] = src[j * row + k]);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

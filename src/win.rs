@@ -91,7 +91,9 @@ pub fn app_data() -> PathBuf {
 
 /// Montre un fichier ou un dossier dans l'Explorateur.
 pub fn reveal(p: &std::path::Path) {
-    let _ = Command::new("explorer.exe").arg(format!("/select,\"{}\"", p.display())).spawn();
+    use std::os::windows::process::CommandExt;
+    // Sans échappement : l'Explorateur ne comprend pas les guillemets protégés par `arg`.
+    let _ = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
 }
 
 struct Net(*mut c_void);

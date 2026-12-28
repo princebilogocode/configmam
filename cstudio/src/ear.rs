@@ -3,11 +3,11 @@
 //! Le son devient une image de fréquences, l'encodeur la résume en une fois, puis le décodeur écrit les mots un par un
 //! en gardant plusieurs phrases possibles en parallèle.
 
-use crate::gemm::{self, Right, block, ready, ready_len};
+use crate::gemm::{self, Right, block};
+use crate::layers::{Keys, Linear};
 use crate::math::{self, Mat};
 use crate::pool::{Out, Pool};
 use crate::quant::{Input, Ty, axpy_f16, decode, decode_fast, dot_f16, dot_f32, encode_q8, to_f16};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,16 +28,6 @@ struct Tensor {
     len: usize,
 }
 
-/// Une couche linéaire : poids dans le fichier (encodeur) ou recodés en Q8 (décodeur), et un biais éventuel.
-struct Linear {
-    ty: Ty,
-    /// Le fichier entier, partagé, et l'endroit où commencent ces poids ; ou les poids recodés, à partir de 0.
-    all: Arc<Vec<u8>>,
-    at: usize,
-    bias: Vec<f32>,
-    ins: usize,
-    outs: usize,
-}
 struct Norm(Vec<f32>, Vec<f32>);
 struct Attention {
     q: Linear,
@@ -223,20 +213,6 @@ impl File {
 }
 
 impl Linear {
-    fn data(&self) -> &[u8] {
-        &self.all[self.at..][..self.ty.row_bytes(self.ins) * self.outs]
-    }
-    fn shift(&self, out: &mut [f32]) {
-        if !self.bias.is_empty() {
-            out.chunks_exact_mut(self.outs).for_each(|r| math::add(r, &self.bias));
-        }
-    }
-    /// Beaucoup de lignes à la fois.
-    fn wide(&self, pool: &Pool, x: &[f32], out: &mut Vec<f32>) {
-        out.resize(x.len() / self.ins * self.outs, 0.0);
-        gemm::mul(pool, x, Right::Packed { ty: self.ty, data: self.data() }, self.ins, self.outs, out);
-        self.shift(out);
-    }
     /// Quelques lignes : les mots en cours d'écriture.
     fn few(&self, pool: &Pool, x: &[f32], tmp: &mut Vec<Input>) -> Vec<f32> {
         let mut out = vec![0.0; x.len() / self.ins * self.outs];
@@ -450,7 +426,8 @@ impl Ear {
         let mut x = self.conv[1].apply(p, &self.conv[0].apply(p, mel, 1), STEP);
         math::add(&mut x, &self.enc_pos);
         // Les mêmes tampons servent à toutes les couches : en demander de neufs coûte autant que le calcul.
-        let [mut y, mut q, mut k, mut v, mut near] = [const { Vec::new() }; 5];
+        let [mut y, mut q, mut k, mut v] = [const { Vec::new() }; 4];
+        let mut keys = Keys::default();
         for l in &self.enc {
             if !go() {
                 return None;
@@ -460,7 +437,10 @@ impl Ear {
             for (l, out) in [(&a.q, &mut q), (&a.k, &mut k), (&a.v, &mut v)] {
                 l.wide(p, &y, out);
             }
-            look(p, [&q, &k, &v], self.heads.0, a.q.outs, &mut near, &mut y);
+            let (n, heads) = (a.q.outs, self.heads.0);
+            let d = n / heads;
+            keys.set(p, &k, &v, n, heads, d);
+            keys.look(p, &q, n, &mut y, |s| math::soften(s, 1.0 / (d as f32).sqrt()));
             a.o.wide(p, &y, &mut q);
             math::add(&mut x, &q);
             l.norm.apply_to(p, &x, &mut y);
@@ -518,41 +498,6 @@ impl Ear {
         }
         self.table.few(pool, &self.dec_norm.apply(&x[(t - last) * n..]), tmp)
     }
-}
-
-/// L'attention de l'encodeur : chaque instant regarde tous les autres.
-fn look(pool: &Pool, [q, k, v]: [&[f32]; 3], heads: usize, n: usize, near: &mut Vec<f32>, out: &mut Vec<f32>) {
-    let (d, t) = (n / heads, q.len() / n);
-    out.resize(t * n, 0.0);
-    // Clés et valeurs de chaque tête, rangées une fois pour tous les paquets de lignes.
-    let (lk, lv) = (ready_len(d, t), ready_len(t, d));
-    near.resize(heads * (lk + lv), 0.0);
-    let np = Out(near.as_mut_ptr());
-    pool.run(heads * 2, |i| {
-        let (h, at) = (i / 2 * d, i / 2 * (lk + lv));
-        // SAFETY: une zone par tête et par tableau.
-        unsafe {
-            if i % 2 == 0 { ready(&k[h..], n, 1, d, t, np.slice(at, lk)) } else { ready(&v[h..], 1, n, t, d, np.slice(at + lk, lv)) }
-        }
-    });
-    let o = Out(out.as_mut_ptr());
-    const PART: usize = 48;
-    let parts = t.div_ceil(PART);
-    thread_local!(static SCORES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) });
-    pool.run(heads * parts, |i| {
-        let (h, from) = (i / parts, i % parts * PART);
-        let rows = PART.min(t - from);
-        let (nk, nv) = near[h * (lk + lv)..][..lk + lv].split_at(lk);
-        SCORES.with_borrow_mut(|s| {
-            s.resize(rows * t, 0.0);
-            // SAFETY: chaque tâche écrit ses lignes et les colonnes de sa tête ; `block` vérifie la matrice de droite.
-            unsafe {
-                block(q.as_ptr().add(from * n + h * d), n, rows, Right::Ready(nk), d, 0..t, s.as_mut_ptr(), t);
-                s.chunks_exact_mut(t).for_each(|s| math::soften(s, 1.0 / (d as f32).sqrt()));
-                block(s.as_ptr(), t, rows, Right::Ready(nv), t, 0..d, o.at(from * n + h * d), n);
-            }
-        })
-    });
 }
 
 /// Le son, vu par le décodeur : clés et valeurs d'une couche, tête par tête, en demi-précision.

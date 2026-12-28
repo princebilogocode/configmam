@@ -182,6 +182,83 @@ pub fn gelu(x: &mut [f32]) {
     }
 }
 
+/// `f` sur huit valeurs à la fois ; la fin de `x` passe par un tampon.
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn each8(x: &mut [f32], f: impl Fn(__m256, usize) -> __m256) {
+    let n = x.len() / 8 * 8;
+    for i in (0..n).step_by(8) {
+        unsafe { _mm256_storeu_ps(x.as_mut_ptr().add(i), f(_mm256_loadu_ps(x.as_ptr().add(i)), i)) };
+    }
+    if n < x.len() {
+        let mut t = [0f32; 8];
+        t[..x.len() - n].copy_from_slice(&x[n..]);
+        unsafe { _mm256_storeu_ps(t.as_mut_ptr(), f(_mm256_loadu_ps(t.as_ptr()), n)) };
+        let l = x.len() - n;
+        x[n..].copy_from_slice(&t[..l]);
+    }
+}
+
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tanh8(x: __m256) -> __m256 {
+    let one = _mm256_set1_ps(1.0);
+    let e = unsafe { exp8(_mm256_add_ps(x, x)) };
+    _mm256_div_ps(_mm256_sub_ps(e, one), _mm256_add_ps(e, one))
+}
+
+/// `x = tanh(k x)`
+pub fn tanh(x: &mut [f32], k: f32) {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn go(x: &mut [f32], k: f32) {
+        let k = _mm256_set1_ps(k);
+        unsafe { each8(x, |v, _| tanh8(_mm256_mul_ps(v, k))) }
+    }
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        go(x, k)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    x.iter_mut().for_each(|v| *v = (*v * k).tanh());
+}
+
+/// `x = tanh(k x) * gain + shift`
+pub fn squash(x: &mut [f32], k: f32, gain: &[f32], shift: &[f32]) {
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+    unsafe fn go(x: &mut [f32], gain: &[f32], shift: &[f32]) {
+        x.iter_mut().zip(gain).zip(shift).for_each(|((x, g), s)| *x = x.mul_add(*g, *s));
+    }
+    tanh(x, k);
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    unsafe { go(x, gain, shift) }
+}
+
+/// `x = gelu(x)`, la forme approchée par une tangente hyperbolique, celle de Gemma.
+pub fn gelu_tanh(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn go(x: &mut [f32]) {
+        let (one, half) = (_mm256_set1_ps(1.0), _mm256_set1_ps(0.5));
+        let (a, b) = (_mm256_set1_ps(0.044_715), _mm256_set1_ps(0.797_884_6));
+        let f = |v: __m256, _| unsafe {
+            let y = _mm256_mul_ps(_mm256_mul_ps(b, v), _mm256_fmadd_ps(a, _mm256_mul_ps(v, v), one));
+            _mm256_mul_ps(_mm256_mul_ps(half, v), _mm256_add_ps(one, tanh8(y)))
+        };
+        unsafe { each8(x, f) }
+    }
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        go(x)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    x.iter_mut().for_each(|v| *v = 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044_715 * *v * *v)).tanh()));
+}
+
 /// `a = silu(a) * b`
 pub fn silu_mul(a: &mut [f32], b: &[f32]) {
     debug_assert_eq!(a.len(), b.len());
@@ -252,6 +329,28 @@ pub fn rms_norm(x: &[f32], g: &[f32], eps: f32, out: &mut [f32]) {
     for ((o, v), g) in out.iter_mut().zip(x).zip(g) {
         *o = v * k * g;
     }
+}
+
+/// `x = x / rms(x) * g`, sur place.
+pub fn rms_scale(x: &mut [f32], g: &[f32], eps: f32) {
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+    unsafe fn go(x: &mut [f32], g: &[f32], eps: f32) {
+        let s: f32 = x.chunks(16).map(|c| c.iter().map(|v| v * v).sum::<f32>()).sum();
+        let k = 1.0 / (s / x.len() as f32 + eps).sqrt();
+        x.iter_mut().zip(g).for_each(|(x, g)| *x *= k * g);
+    }
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    unsafe { go(x, g, eps) }
+}
+
+/// `a += b c`
+pub fn add_mul(a: &mut [f32], b: &[f32], c: &[f32]) {
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+    unsafe fn go(a: &mut [f32], b: &[f32], c: &[f32]) {
+        a.iter_mut().zip(b).zip(c).for_each(|((a, b), c)| *a = b.mul_add(*c, *a));
+    }
+    // SAFETY: AVX2 et FMA vérifiés au chargement du modèle.
+    unsafe { go(a, b, c) }
 }
 
 /// `a += k b`

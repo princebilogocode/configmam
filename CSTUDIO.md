@@ -10,11 +10,11 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 
 | Moteur | Rôle | Origine |
 |---|---|---|
-| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2) et transcription (Whisper) sur processeur compatible AVX2 | Notre code |
+| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2), transcription (Whisper), musique et bruitages (Stable Audio 3) sur processeur compatible AVX2 | Notre code |
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
 | **stable-diffusion.cpp** | Création d'images, calcul des vidéos | Binaire officiel, MIT |
 | **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
-| **sa3.cpp** 0.2.9 | Musique et bruitages (Stable Audio 3) | Binaire du projet, MIT |
+| **sa3.cpp** 0.2.9 | Musique et bruitages, seulement avec une carte de 5 Go et plus, ou un processeur sans AVX2 | Binaire du projet, MIT |
 | **whisper.cpp** | Transcription, seulement pour les processeurs sans AVX2 | Binaire officiel, MIT |
 
 Les binaires sont téléchargés à la demande, selon la plateforme et la carte (CUDA, Vulkan, Metal ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes. Sur macOS, Whisper n'est pas fourni en binaire par son éditeur : CStudio l'installe avec Homebrew (`whisper.cpp`).
@@ -152,7 +152,27 @@ Vidéos sur la machine de référence :
 - Gemma 3 1B, installé dans Ollama et CStudio en cochant les deux cases : un seul téléchargement, et la même réponse juste dans les deux logiciels.
 - Une suite de 3 s en trois passages, avec arrêt forcé et pause au milieu, s'est terminée sans coupure visible. Elle s'assombrissait ; la correction d'exposition ajoutée depuis a été vérifiée sur ces images, pas encore sur une nouvelle suite.
 
-Musique sur la Quadro : 10 s en 22 à 32 s, 30 s en 45 s, 2 min en 2 min 02. Sur le processeur seul, 10 s en 38 s. Bruitage de 5 s en 25 s.
+Musique et bruitages (`cstudio/src/tune.rs`), huit étapes, même texte et même graine, ouverture des modèles comprise :
+
+| Durée du son | sa3.cpp sur la Quadro | sa3.cpp sur le processeur | CStudio, processeur, quatre fils | Pic de mémoire de CStudio |
+|---|---|---|---|---|
+| Bruitage, 5 s | 20 s | non mesuré | 9 s | non mesuré |
+| Musique, 10 s | 24,5 s | 29,9 s | 12 à 14 s | 461 Mo |
+| Musique, 30 s | 44 s | non mesuré | 25,5 s | 474 Mo |
+| Musique, 2 min | 125 s | non mesuré | 92 s | 537 Mo |
+
+- Même son que sa3.cpp sur la carte : les fichiers de musique de 10 s et de 2 min diffèrent de moins de 0,02 %. L'ordre des calculs a été repris du code de sa3.cpp (MIT).
+- Un téléchargement ou un autre calcul en même temps peut doubler ces durées.
+- Une carte de 5 Go et plus garde sa3.cpp jusqu'à 2 min : c'est un choix prudent, non mesuré. Au-delà, notre moteur prend le relais.
+
+Morceaux longs, jusqu'à dix minutes :
+
+- Le modèle compose 2 min d'un seul tenant. Au-delà, le morceau se fait par passages de 90 s : chacun réécoute les 20 dernières secondes, et on lui annonce la durée qui reste pour qu'il ne conclue pas trop tôt.
+- Après chaque passage, le moteur cherche un silence de plus d'une seconde et demie. S'il en trouve un avant la fin, il coupe avant et recompose la suite, quatre fois au plus.
+- Le morceau reste sous sa forme interne d'un bout à l'autre : aucun aller-retour par un codeur, aucun collage.
+- Cette forme est gardée dans le fichier WAV, dans une section que les lecteurs ignorent (11 Ko par seconde de son). C'est elle qui permet « Prolonger » : le début du nouveau fichier est identique, échantillon par échantillon. Un son retravaillé dans un autre logiciel perd cette section et ne peut plus être prolongé. Même chose pour les morceaux créés par sa3.cpp ou par une version plus ancienne.
+- 3 min de guitare et piano à 90 battements par minute : 174 s de calcul, 16 étapes, un seul essai.
+- 10 min du même style : 1 247 s de calcul, en priorité basse et avec d'autres logiciels ouverts, pic de mémoire de 728 Mo, aucun silence de plus d'une seconde avant le fondu final.
 
 Les modèles Stable Audio 3 suivent la [licence communautaire de Stability AI](https://huggingface.co/stabilityai/stable-audio-3-small-music/blob/main/LICENSE.md) : gratuits pour un usage personnel, inscription demandée pour un usage commercial. Powered by Stability AI.
 
@@ -174,7 +194,7 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 - LM Studio 0.4.32 : un modèle installé depuis CStudio y a été reconnu, chargé et a répondu juste. Essai fait une fois, avec un modèle de 1,9 Go partagé avec Ollama sans copie.
 - Vitesse non comparée à Strata, faute d'une carte qu'il accepte.
 - Se répartissent jusqu'au SSD : les modèles Qwen3 à experts (30B, 235B, 480B) et gpt-oss (20B, 120B). Les Qwen3 235B et 480B n'ont pas été essayés.
-- Musique et bruitages : descriptions en anglais, deux minutes au plus.
+- Musique et bruitages : descriptions en anglais, instrumental seulement, dix minutes au plus (deux sans AVX2, donc sur Mac, où sa3.cpp fait la musique). Le modèle ne chante pas de paroles.
 - Vidéos : sans son. Sur un petit PC, compte des dizaines de minutes par seconde de vidéo. Wan 2.2 5B se dégrade nettement sous 832 × 480. LingBot-Video ne part pas d'une image et n'enchaîne pas les passages.
 - Windows 10 et 11, et macOS en version initiale pour les Mac à puce Apple. Linux n'est pas pris en charge.
 - macOS : les paquets officiels des moteurs sont arm64 ; les Mac Intel ne sont pas pris en charge pour l'instant. Les calculs NEON ne sont pas optimisés comme les calculs AVX2 de Windows.

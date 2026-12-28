@@ -577,6 +577,11 @@ pub fn speak(s: &Studio, own: Own, text: String) {
 
 /// Son mono en 16 bits. `note` inscrit dans le fichier ce qu'il est : une voix imitée doit pouvoir se reconnaître.
 pub fn wav(s: &[i16], rate: u32, note: Option<&str>) -> Vec<u8> {
+    wav_of(s, rate, 1, note)
+}
+
+/// Le même, avec `channels` canaux entrelacés.
+pub fn wav_of(s: &[i16], rate: u32, channels: u16, note: Option<&str>) -> Vec<u8> {
     let mut info = vec![];
     if let Some(n) = note {
         let mut b = n.as_bytes().to_vec();
@@ -594,10 +599,12 @@ pub fn wav(s: &[i16], rate: u32, note: Option<&str>) -> Vec<u8> {
     o.extend((36 + n + info.len() as u32).to_le_bytes());
     o.extend(b"WAVEfmt ");
     o.extend(16u32.to_le_bytes());
-    o.extend([1, 0, 1, 0]);
+    o.extend([1, 0]);
+    o.extend(channels.to_le_bytes());
     o.extend(rate.to_le_bytes());
-    o.extend((rate * 2).to_le_bytes());
-    o.extend([2, 0, 16, 0]);
+    o.extend((rate * 2 * u32::from(channels)).to_le_bytes());
+    o.extend((2 * channels).to_le_bytes());
+    o.extend([16, 0]);
     o.extend(info);
     o.extend(b"data");
     o.extend(n.to_le_bytes());

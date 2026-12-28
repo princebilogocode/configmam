@@ -67,6 +67,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 - Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 6,4 tokens/s sur le portable de la démonstration, et moins quand d'autres logiciels occupent la mémoire.
 - Un modèle de 4 milliards de paramètres écrit à 20 tokens/s sur le processeur seul, avec 1,6 Go de RAM. llama.cpp en fait 7 avec le même modèle.
 - Un modèle de 117 milliards de paramètres répond aussi, réparti sur deux SSD : juste, mais à moins d'un token par seconde.
+- Des morceaux de musique instrumentale jusqu'à dix minutes, et la suite d'un morceau déjà créé, avec un autre style si tu veux. Trois minutes de musique demandent environ trois minutes de calcul sur le portable de la démonstration. Sur Mac, deux minutes au plus.
 - Conversation à voix haute, clonage d'une voix, projets et dossiers pour ranger les discussions, et une page de réglages complète.
 - Des vidéos sans grosse carte : un modèle de 30 milliards de paramètres, réduit de 60 à 18 Go pendant son arrivée, a créé une seconde de vidéo en 45 min sur ce même portable, avec une carte de 2 Go. Le calcul peut s'arrêter et reprendre.
 - Les modèles viennent d'Ollama ou de Hugging Face, et s'installent dans CStudio, Ollama, LM Studio ou plusieurs à la fois. configmam conseille le plus adapté.
