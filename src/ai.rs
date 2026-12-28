@@ -283,7 +283,7 @@ pub struct ToolDef {
     /// Débuts possibles du nom de processus, en minuscules.
     procs: &'static [&'static str],
     /// Emplacements connus, relatifs au dossier utilisateur.
-    paths: &'static [&'static str],
+    pub paths: &'static [&'static str],
     /// Programme à chercher dans le PATH.
     bin: &'static str,
     /// Identifiant du paquet officiel.
@@ -292,6 +292,23 @@ pub struct ToolDef {
     pub console: bool,
 }
 
+/// Logiciels proposés sur macOS (installation par Homebrew, ou page officielle).
+#[cfg(target_os = "macos")]
+pub static TOOLS: &[ToolDef] = &[
+    ToolDef { name: "Ollama", what: "Le plus simple, en ligne de commande ou avec son app", url: "https://ollama.com/download", procs: &["ollama"], paths: &["/Applications/Ollama.app"], bin: "ollama", winget: "cask:ollama-app", console: false },
+    ToolDef { name: "Strata", what: "Gros modèles MoE répartis entre GPU, RAM et SSD", url: "https://github.com/Niko1221/Strata", procs: &["strata"], paths: &[], bin: "strata", winget: "", console: false },
+    ToolDef { name: "Pinokio", what: "Installe en un clic les IA d'image, voix et vidéo", url: "https://pinokio.co", procs: &["pinokio"], paths: &["/Applications/Pinokio.app"], bin: "", winget: "", console: false },
+    ToolDef { name: "LM Studio", what: "Interface complète pour chercher et discuter", url: "https://lmstudio.ai", procs: &["lm studio"], paths: &["/Applications/LM Studio.app"], bin: "", winget: "cask:lm-studio", console: false },
+    ToolDef { name: "Jan", what: "Alternative libre à ChatGPT, hors ligne", url: "https://jan.ai", procs: &["jan"], paths: &["/Applications/Jan.app"], bin: "", winget: "cask:jan", console: false },
+    ToolDef { name: "GPT4All", what: "Discussion et questions sur tes documents", url: "https://www.nomic.ai/gpt4all", procs: &["gpt4all"], paths: &["/Applications/GPT4All.app", "/Applications/gpt4all.app"], bin: "", winget: "cask:gpt4all", console: false },
+    ToolDef { name: "ComfyUI", what: "Création d'images et de vidéos par nœuds", url: "https://www.comfy.org/download", procs: &["comfyui"], paths: &["/Applications/Comfy Desktop.app"], bin: "", winget: "cask:comfy", console: false },
+    ToolDef { name: "llama.cpp", what: "Le moteur de référence, pour utilisateurs avancés", url: "https://github.com/ggml-org/llama.cpp/releases", procs: &["llama-server", "llama-cli"], paths: &[], bin: "llama-server", winget: "formula:llama.cpp", console: true },
+    ToolDef { name: "Msty", what: "Plusieurs modèles côte à côte, prise en main facile", url: "https://msty.ai", procs: &["msty"], paths: &["/Applications/Msty.app"], bin: "", winget: "cask:msty", console: false },
+    ToolDef { name: "Lemonade Server", what: "Serveur local d'AMD pour GPU et puces Ryzen AI", url: "https://lemonade-server.ai", procs: &["lemonade"], paths: &[], bin: "", winget: "", console: false },
+];
+
+/// Logiciels proposés sur Windows.
+#[cfg(windows)]
 pub static TOOLS: &[ToolDef] = &[
     ToolDef { name: "Ollama", what: "Le plus simple, en ligne de commande ou avec son app", url: "https://ollama.com/download", procs: &["ollama"], paths: &["AppData/Local/Programs/Ollama/ollama.exe"], bin: "ollama.exe", winget: "Ollama.Ollama", console: false },
     ToolDef { name: "Strata", what: "Gros modèles MoE répartis entre GPU, RAM et SSD", url: "https://github.com/Niko1221/Strata", procs: &["strata"], paths: &["AppData/Local/Strata", ".strata"], bin: "strata.exe", winget: "Niko1221.Strata", console: false },
@@ -320,6 +337,37 @@ pub enum Suits {
 
 /// Ce logiciel convient-il à cette machine ? D'après les exigences publiées par chaque éditeur (décembre 2026).
 pub fn suits(tool: &str, h: &Hw) -> (Suits, String) {
+    #[cfg(target_os = "macos")]
+    {
+        return suits_mac(tool, h);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        suits_other(tool, h)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn suits_mac(tool: &str, h: &Hw) -> (Suits, String) {
+    use Suits::*;
+    let ram = h.ram_total as f32 / 1e9;
+    let r = |s, t: &str| (s, t.to_owned());
+    match tool {
+        "Strata" => r(No, "Demande une carte NVIDIA dédiée, absente de ce Mac"),
+        "Lemonade Server" => r(No, "Pensé pour les puces AMD Ryzen AI"),
+        "LM Studio" if ram < 15.0 => r(Limited, "Conseillé : 16 Go de mémoire unifiée"),
+        "Jan" if ram < 7.5 => r(No, "Demande 8 Go de mémoire"),
+        "ComfyUI" if ram < 8.0 => r(Limited, "Petits modèles seulement, calcul sur le processeur"),
+        "Pinokio" if ram < 8.0 => r(Limited, "Beaucoup de ses IA demandent une carte dédiée"),
+        "Msty" if ram < 7.5 => r(Limited, "8 Go de mémoire conseillés"),
+        "Ollama" => r(Yes, "Fonctionne sur le processeur et profite des puces Apple"),
+        "llama.cpp" => r(Yes, "Fonctionne sur le processeur, et sur Metal en option"),
+        _ => r(Yes, "Ta machine convient"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn suits_other(tool: &str, h: &Hw) -> (Suits, String) {
     use Suits::*;
     let g = h.best_gpu();
     let ram = h.ram_total as f32 / (1u64 << 30) as f32;
@@ -377,9 +425,10 @@ pub struct Local {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
+    crate::win::home()
 }
 
+#[cfg(windows)]
 fn installed_names() -> Vec<String> {
     use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
     const U: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
@@ -391,6 +440,12 @@ fn installed_names() -> Vec<String> {
         v.extend(keys.filter_map(|n| k.open(n).ok()?.get_string("DisplayName").ok()));
     }
     v
+}
+
+/// Les applications installées dans /Applications et ~/Applications.
+#[cfg(target_os = "macos")]
+fn installed_names() -> Vec<String> {
+    crate::installed::list().into_iter().map(|s| s.name).collect()
 }
 
 /// « Jan 0.7.1 » désigne Jan ; « January Planner » non.
@@ -457,7 +512,10 @@ pub fn scan() -> Local {
         .iter()
         .map(|t| {
             names.iter().any(|n| same_product(n, t.name))
-                || t.paths.iter().any(|p| home.join(p).exists())
+                || t.paths.iter().any(|p| {
+                    let p = Path::new(p);
+                    if p.is_absolute() { p.exists() } else { home.join(p).exists() }
+                })
                 || (!t.bin.is_empty() && path.iter().any(|d| d.join(t.bin).is_file()))
         })
         .collect();
@@ -539,6 +597,7 @@ mod tests {
         assert!(c.iter().filter(|m| m.tool == Tool::Ollama).all(|m| crate::hf::id_ok(m.id)));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn tools_match_hardware() {
         use crate::hw::GpuInfo;
@@ -553,6 +612,18 @@ mod tests {
         assert_eq!((suits("Ollama", &rtx).0, suits("Strata", &rtx).0), (Suits::Yes, Suits::Yes));
         assert_eq!(suits("Ollama", &mk(2, (5, 0), "550.00")).0, Suits::Limited);
         assert_eq!(suits("Strata", &Hw { ram_total: 16 << 30, ..Default::default() }).0, Suits::No);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tools_match_hardware() {
+        let h = Hw { ram_total: 16 << 30, ..Default::default() };
+        assert_eq!(suits("Ollama", &h).0, Suits::Yes);
+        assert_eq!(suits("llama.cpp", &h).0, Suits::Yes);
+        assert_eq!(suits("Strata", &h).0, Suits::No);
+        assert_eq!(suits("Lemonade Server", &h).0, Suits::No);
+        let small = Hw { ram_total: 4 << 30, ..Default::default() };
+        assert_eq!(suits("Jan", &small).0, Suits::No);
     }
 
     #[test]

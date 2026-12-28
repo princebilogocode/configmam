@@ -126,7 +126,7 @@ impl App {
             ui.label(RichText::new("Machines virtuelles").font(semi(15.0)));
             for (name, ram) in &share.vms {
                 let never = off.iter().any(|o| o.name == *name && o.never);
-                let detail = if never { "Allumée, ne démarre plus avec Windows" } else { "Allumée" };
+                let detail = if never { if cfg!(windows) { "Allumée, ne démarre plus avec Windows" } else { "Allumée, ne démarre plus à l'ouverture de session" } } else { "Allumée" };
                 machine_row(ui, name, detail, &mem(*ram), |ui| {
                     if danger(ui, "Éteindre") {
                         ask = Some(What::Vm(name.clone(), *ram));
@@ -144,7 +144,7 @@ impl App {
                 });
             }
             for o in stopped {
-                let detail = if o.never { "Éteinte, ne démarre plus avec Windows" } else { "Éteinte" };
+                let detail = if o.never { if cfg!(windows) { "Éteinte, ne démarre plus avec Windows" } else { "Éteinte, ne démarre plus à l'ouverture de session" } } else { "Éteinte" };
                 machine_row(ui, &o.name, detail, "", |ui| {
                     if ui.button("Rallumer").clicked() {
                         ask = Some(What::Start(o.name.clone()));
@@ -165,7 +165,7 @@ impl App {
         let mut change = None;
         card(ui, |ui| {
             let p = pal(ui);
-            ui.label(RichText::new("Au démarrage de Windows").font(semi(15.0)));
+            ui.label(RichText::new(if cfg!(windows) { "Au démarrage de Windows" } else { "À l'ouverture de session" }).font(semi(15.0)));
             let Some(list) = &list else {
                 ui.label(RichText::new("Lecture de la liste").color(p.dim));
                 return;
@@ -193,7 +193,7 @@ impl App {
                 if e.locked {
                     detail += ", réglage protégé";
                 } else if e.admin {
-                    detail += ", Windows demandera une autorisation";
+                    detail += if cfg!(windows) { ", Windows demandera une autorisation" } else { ", macOS demandera ton autorisation" };
                 }
                 let width = r.width() - 90.0;
                 clipped(ui, pos2(r.left() + 28.0, r.center().y - 8.0), width, &e.name, reg(14.0), if e.on { p.text } else { p.dim });
@@ -220,7 +220,7 @@ impl App {
                     if let Some(x) = g.startup.iter_mut().flatten().find(|x| x.key() == e.key()) {
                         x.on = on;
                     }
-                    format!("{} {}", e.name, if on { "s'ouvrira avec Windows." } else { "ne s'ouvrira plus avec Windows." })
+                    format!("{} {}", e.name, if on { if cfg!(windows) { "s'ouvrira avec Windows." } else { "s'ouvrira à l'ouverture de session." } } else if cfg!(windows) { "ne s'ouvrira plus avec Windows." } else { "ne s'ouvrira plus à l'ouverture de session." })
                 }
                 Err(m) => m,
             };
@@ -329,9 +329,9 @@ fn breakdown(ui: &mut Ui, s: &Share) {
         let parts = [
             ("Logiciels et services", s.apps, p.ram, "Ce que chaque programme garde pour lui seul"),
             ("Machines virtuelles", s.virtual_(), p.gpu, "Un autre système qui tourne dans Windows"),
-            ("Mémoire compressée", s.compressed, p.cpu, "Données que Windows a tassées faute de place. Redémarrer le PC la vide."),
-            ("Noyau de Windows", s.kernel, p.disk, "Le cœur du système et son cache"),
-            ("Partagé et pilotes", s.rest(), p.dim, "Fichiers communs à plusieurs logiciels, pilotes, cartes graphiques. Windows ne donne pas le détail."),
+            ("Mémoire compressée", s.compressed, p.cpu, if cfg!(windows) { "Données que Windows a tassées faute de place. Redémarrer le PC la vide." } else { "Données que macOS a compressées faute de place." }),
+            (if cfg!(windows) { "Noyau de Windows" } else { "Noyau de macOS" }, s.kernel, p.disk, "Le cœur du système et son cache"),
+            ("Partagé et pilotes", s.rest(), p.dim, if cfg!(windows) { "Fichiers communs à plusieurs logiciels, pilotes, cartes graphiques. Windows ne donne pas le détail." } else { "Fichiers communs à plusieurs logiciels, pilotes, cartes graphiques. macOS ne donne pas le détail." }),
         ];
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
         ui.painter().rect_filled(r, 4, p.track);

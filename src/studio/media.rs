@@ -304,24 +304,37 @@ pub fn remove(s: &Studio, id: &str) -> Result<(), String> {
 
 /// Dossier des créations, dans Images, Musique ou Vidéos.
 pub fn out_dir(kind: Kind) -> PathBuf {
-    use windows::Win32::UI::Shell::{FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     if std::env::var_os("CSTUDIO_DOSSIER").is_some() {
         return base().join("creations");
     }
-    let id = match kind {
-        Kind::Image => &FOLDERID_Pictures,
-        Kind::Video => &FOLDERID_Videos,
-        _ => &FOLDERID_Music,
-    };
-    // SAFETY: la chaîne rendue par Windows est copiée puis libérée.
-    let p = unsafe {
-        SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
-            let s = p.to_string().ok();
-            windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
-            s
-        })
-    };
-    p.map(PathBuf::from).unwrap_or_else(base).join("CStudio")
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+        let id = match kind {
+            Kind::Image => &FOLDERID_Pictures,
+            Kind::Video => &FOLDERID_Videos,
+            _ => &FOLDERID_Music,
+        };
+        // SAFETY: la chaîne rendue par Windows est copiée puis libérée.
+        let p = unsafe {
+            SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+                let s = p.to_string().ok();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
+                s
+            })
+        };
+        p.map(PathBuf::from).unwrap_or_else(base).join("CStudio")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::win::home();
+        let dir = match kind {
+            Kind::Image => home.join("Pictures"),
+            Kind::Video => home.join("Movies"),
+            _ => home.join("Music"),
+        };
+        dir.join("CStudio")
+    }
 }
 
 pub fn stamp() -> u128 {
@@ -593,8 +606,6 @@ struct Tts {
 impl Tts {
 fn open(dll: &Path, model: &str) -> Result<Tts, String> {
     use std::ffi::{CString, c_void};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    use windows::core::{HSTRING, s};
     let c = |t: &str| CString::new(t.replace('\0', " ")).map_err(|e| e.to_string());
     let (model, tokens, data, cpu, none) = (c(model)?, c("tokens.txt")?, c("espeak-ng-data")?, c("cpu")?, c("")?);
     let e = none.as_ptr();
@@ -602,18 +613,54 @@ fn open(dll: &Path, model: &str) -> Result<Tts, String> {
         model: model.as_ptr(), lexicon: e, tokens: tokens.as_ptr(), data_dir: data.as_ptr(), noise_scale: 0.667, noise_scale_w: 0.8, length_scale: 1.0, dict_dir: e,
         threads: cstudio::os::physical_cores() as i32, debug: 0, provider: cpu.as_ptr(), others: [0; 43], rule_fsts: e, max_sentences: 1, rule_fars: e, silence_scale: 0.2,
     };
-    // SAFETY: bibliothèque à l'empreinte vérifiée ; types repris de son en-tête c-api.h ; chaînes vivantes jusqu'à la fin.
+    #[cfg(windows)]
+    let (create, generate, free) = {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+        use windows::core::{HSTRING, s};
+        // SAFETY: bibliothèque à l'empreinte vérifiée ; types repris de son en-tête c-api.h ; chaînes vivantes jusqu'à la fin.
+        unsafe {
+            let h = LoadLibraryExW(&HSTRING::from(dll), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("bibliothèque de voix : {}", e.message()))?;
+            let create = GetProcAddress(h, s!("SherpaOnnxCreateOfflineTts")).ok_or("bibliothèque de voix inattendue")?;
+            let generate = GetProcAddress(h, s!("SherpaOnnxOfflineTtsGenerate")).ok_or("bibliothèque de voix inattendue")?;
+            let free = GetProcAddress(h, s!("SherpaOnnxDestroyOfflineTtsGeneratedAudio")).ok_or("bibliothèque de voix inattendue")?;
+            (create, generate, free)
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let (create, generate, free) = {
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(dll.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: bibliothèque à l'empreinte vérifiée ; symboles de son en-tête c-api.h.
+        unsafe {
+            let h = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if h.is_null() {
+                let e = libc::dlerror();
+                let m = if e.is_null() { "inconnue".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() };
+                return Err(format!("bibliothèque de voix : {m}"));
+            }
+            let sym = |n: &[u8]| {
+                let p = libc::dlsym(h, n.as_ptr().cast());
+                (!p.is_null()).then_some(p)
+            };
+            (
+                sym(b"SherpaOnnxCreateOfflineTts\0").ok_or("bibliothèque de voix inattendue")?,
+                sym(b"SherpaOnnxOfflineTtsGenerate\0").ok_or("bibliothèque de voix inattendue")?,
+                sym(b"SherpaOnnxDestroyOfflineTtsGeneratedAudio\0").ok_or("bibliothèque de voix inattendue")?,
+            )
+        }
+    };
+    // SAFETY: le symbole vient de la bibliothèque vérifiée ; l'adresse est valide pour toute la durée du processus.
     unsafe {
-        let h = LoadLibraryExW(&HSTRING::from(dll), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("bibliothèque de voix : {}", e.message()))?;
-        let create = GetProcAddress(h, s!("SherpaOnnxCreateOfflineTts")).ok_or("bibliothèque de voix inattendue")?;
-        let generate = GetProcAddress(h, s!("SherpaOnnxOfflineTtsGenerate")).ok_or("bibliothèque de voix inattendue")?;
-        let free = GetProcAddress(h, s!("SherpaOnnxDestroyOfflineTtsGeneratedAudio")).ok_or("bibliothèque de voix inattendue")?;
         let create: unsafe extern "C" fn(*const VoiceConfig) -> *const c_void = std::mem::transmute(create);
         let voice = create(&cfg);
         if voice.is_null() {
             return Err("cette voix n'a pas pu être chargée".into());
         }
-        Ok(Tts { voice, generate: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*const c_void, *const i8, i32, f32) -> *const Sound>(generate), free: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*const Sound)>(free) })
+        Ok(Tts {
+            voice,
+            generate: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void, *const i8, i32, f32) -> *const Sound>(generate),
+            free: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const Sound)>(free),
+        })
     }
 }
 
@@ -692,41 +739,86 @@ pub fn listen(s: &Studio, model: String, file: PathBuf) {
 }
 
 pub fn play(wav: &Path) {
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
-    // SAFETY: Windows copie le nom avant de rendre la main.
-    let _ = unsafe { PlaySoundW(&windows::core::HSTRING::from(wav), None, SND_ASYNC | SND_FILENAME | SND_NODEFAULT) };
+    #[cfg(windows)]
+    {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+        // SAFETY: Windows copie le nom avant de rendre la main.
+        let _ = unsafe { PlaySoundW(&windows::core::HSTRING::from(wav), None, SND_ASYNC | SND_FILENAME | SND_NODEFAULT) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        silence();
+        if let Ok(mut g) = PLAYER.lock() {
+            *g = std::process::Command::new("/usr/bin/afplay")
+                .arg(wav)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok();
+        }
+    }
 }
 pub fn silence() {
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC};
-    // SAFETY: un nom nul arrête la lecture en cours.
-    let _ = unsafe { PlaySoundW(windows::core::PCWSTR::null(), None, SND_ASYNC) };
+    #[cfg(windows)]
+    {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC};
+        // SAFETY: un nom nul arrête la lecture en cours.
+        let _ = unsafe { PlaySoundW(windows::core::PCWSTR::null(), None, SND_ASYNC) };
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(mut g) = PLAYER.lock() {
+        if let Some(mut c) = g.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
-/// Lit une image avec les décodeurs de Windows, réduite à `max` pixels de côté.
+#[cfg(target_os = "macos")]
+static PLAYER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// Lit une image, réduite à `max` pixels de côté.
 pub fn picture(path: &Path, max: u32) -> Option<ColorImage> {
-    use windows::Win32::Foundation::GENERIC_READ;
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-    // SAFETY: interfaces COM comptées par la bibliothèque ; le tampon a la taille annoncée.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let d = f.CreateDecoderFromFilename(&windows::core::HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        let fr = d.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0, 0);
-        fr.GetSize(&mut w, &mut h).ok()?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::GENERIC_READ;
+        use windows::Win32::Graphics::Imaging::*;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+        // SAFETY: interfaces COM comptées par la bibliothèque ; le tampon a la taille annoncée.
+        return unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let d = f.CreateDecoderFromFilename(&windows::core::HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+            let fr = d.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            fr.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let k = (max as f32 / w.max(h) as f32).min(1.0);
+            let (w, h) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+            let s = f.CreateBitmapScaler().ok()?;
+            s.Initialize(&fr, w, h, WICBitmapInterpolationModeFant).ok()?;
+            let c = f.CreateFormatConverter().ok()?;
+            c.Initialize(&s, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let mut b = vec![0u8; (w * h * 4) as usize];
+            c.CopyPixels(std::ptr::null(), w * 4, &mut b).ok()?;
+            Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &b))
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let img = image::open(path).ok()?;
+        let (w, h) = (img.width(), img.height());
         if w == 0 || h == 0 {
             return None;
         }
         let k = (max as f32 / w.max(h) as f32).min(1.0);
-        let (w, h) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
-        let s = f.CreateBitmapScaler().ok()?;
-        s.Initialize(&fr, w, h, WICBitmapInterpolationModeFant).ok()?;
-        let c = f.CreateFormatConverter().ok()?;
-        c.Initialize(&s, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let mut b = vec![0u8; (w * h * 4) as usize];
-        c.CopyPixels(std::ptr::null(), w * 4, &mut b).ok()?;
-        Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &b))
+        let (nw, nh) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+        let img = if k < 1.0 { img.resize(nw, nh, image::imageops::FilterType::Triangle) } else { img };
+        let rgba = img.to_rgba8();
+        Some(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
     }
 }
 
@@ -761,5 +853,14 @@ mod tests {
         let i = picture(&png, 64).unwrap();
         assert!(i.resolution()[0].max(i.resolution()[1]) == 64);
         assert!(picture(Path::new("C:\\rien.png"), 64).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_pictures_on_mac() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon-256.png");
+        let i = picture(&p, 64).unwrap();
+        assert!(i.resolution()[0].max(i.resolution()[1]) == 64);
+        assert!(picture(Path::new("/tmp/rien-qui-nexiste-pas.png"), 64).is_none());
     }
 }

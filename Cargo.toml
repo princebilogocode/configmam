@@ -5,20 +5,19 @@ members = ["cstudio"]
 name = "configmam"
 version = "1.3.1"
 edition = "2024"
-description = "Configuration de la machine, IA locales compatibles et ressources en temps r??el"
+description = "Configuration de la machine, IA locales compatibles et ressources en temps réel"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow"] }
-nvml-wrapper = "0.13"
-wmi = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cstudio = { path = "cstudio" }
-windows-registry = "0.6"
 
-[dependencies.windows]
-version = "0.62"
-features = [
+[target.'cfg(windows)'.dependencies]
+nvml-wrapper = "0.13"
+wmi = "0.18"
+windows-registry = "0.6"
+windows = { version = "0.62", features = [
   "ApplicationModel",
   "Foundation_Collections",
   "Management_Deployment",
@@ -47,9 +46,20 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
-]
+] }
 
-[build-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+# Réseau HTTPS, empreintes, lecture système, icônes et documents.
+ureq = "2"
+sha2 = "0.10"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+plist = "1"
+pdf-extract = "0.12"
+# Micro et sortie son : CoreAudio sur macOS.
+cpal = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [profile.dev]

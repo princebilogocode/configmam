@@ -11,13 +11,14 @@ pub struct Agent {
     pub get: &'static str,
 }
 pub static AGENTS: &[Agent] = &[
-    Agent { name: "Claude Code", what: "L'agent d'Anthropic, dans le terminal", bin: "claude", get: "irm https://claude.ai/install.ps1 | iex" },
+    Agent { name: "Claude Code", what: "L'agent d'Anthropic, dans le terminal", bin: "claude", get: if cfg!(windows) { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" } },
     Agent { name: "opencode", what: "Agent libre, dans le terminal", bin: "opencode", get: "npm install -g opencode-ai" },
     Agent { name: "Codex", what: "L'agent d'OpenAI, dans le terminal", bin: "codex", get: "npm install -g @openai/codex" },
     Agent { name: "DeepSeek Harness", what: "L'agent de DeepSeek, dans le navigateur", bin: "dsh", get: "npm install -g @deepseek-ai/dsh@0.3.0-rc.4" },
 ];
 
 impl Agent {
+    #[cfg(windows)]
     pub fn find(&self) -> Option<PathBuf> {
         let extra = [("USERPROFILE", r".local\bin"), ("APPDATA", "npm")].into_iter().filter_map(|(v, d)| Some(PathBuf::from(std::env::var_os(v)?).join(d)));
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -25,13 +26,30 @@ impl Agent {
         let app = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Programs\DeepSeek Harness\resources\runtime\cli\bin"));
         std::env::split_paths(&path).chain(extra).chain(app).flat_map(|d| ["exe", "cmd"].map(|e| d.join(format!("{}.{e}", self.bin)))).find(|p| p.is_file())
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn find(&self) -> Option<PathBuf> {
+        let home = crate::win::home();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let app = PathBuf::from("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin");
+        // `claude` s'installe dans ~/.local/bin, npm dans le préfixe Homebrew.
+        let extra = [home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
+        std::env::split_paths(&path).chain(extra).chain([app]).map(|d| d.join(self.bin)).find(|p| p.is_file())
+    }
 }
 
 /// Une valeur placée dans un fichier .cmd : seuls des caractères sans effet passent.
 fn safe(s: &str) -> Result<&str, String> {
     if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { Err("Nom de modèle invalide.".into()) } else { Ok(s) }
 }
+/// Un chemin pour une variable d'environnement : `%` doublé dans un fichier .cmd.
+fn env_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) { s.replace('%', "%%") } else { s.into_owned() }
+}
+
 /// Un chemin entre guillemets dans un fichier .cmd. Windows interdit déjà les guillemets dans les noms.
+#[cfg(windows)]
 fn quoted(p: &Path) -> Result<String, String> {
     let s = p.to_string_lossy();
     if s.contains(['"', '\r', '\n']) { Err("Dossier invalide.".into()) } else { Ok(format!("\"{}\"", s.replace('%', "%%"))) }
@@ -84,7 +102,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             // Les compétences écrites pour Claude rempliraient à elles seules la mémoire du modèle.
             env.push(("OPENCODE_DISABLE_CLAUDE_CODE", "1".into()));
             env.push(("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1".into()));
-            env.push(("XDG_CONFIG_HOME", home.to_string_lossy().replace('%', "%%")));
+            env.push(("XDG_CONFIG_HOME", env_path(&home)));
             String::new()
         }
         "Codex" => {
@@ -93,7 +111,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             files.push((home.join("config.toml"), format!(
                 "model = \"{model}\"\nmodel_provider = \"cstudio\"\nmodel_context_window = {context}\nweb_search = \"disabled\"\n\n[model_providers.cstudio]\nname = \"CStudio\"\nbase_url = \"{url}/v1\"\nwire_api = \"responses\"\nenv_key = \"CSTUDIO_API_KEY\"\nstream_idle_timeout_ms = 3600000\n"
             )));
-            env.push(("CODEX_HOME", home.to_string_lossy().replace('%', "%%")));
+            env.push(("CODEX_HOME", env_path(&home)));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
             String::new()
         }
@@ -109,7 +127,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
                 format!("- insert:\n    - id: llm-pi-ai-cstudio\n      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n      config:\n        provider: cstudio\n{}", pad(8))
             };
             files.push((home.join("cordis.patch.yml"), format!("{entry}- id: agent-default-model\n  config:\n    provider: cstudio\n    model: {model}\n")));
-            env.push(("DSH_HOME", home.to_string_lossy().replace('%', "%%")));
+            env.push(("DSH_HOME", env_path(&home)));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
             env.push(("DSH_TELEMETRY_DISABLED", "1".into()));
             // Port libre au choix : l'application de bureau peut déjà être ouverte.
@@ -117,12 +135,31 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
         }
         _ => return Err("Outil inconnu.".into()),
     };
-    let mut s = String::from("@echo off\r\nchcp 65001 >nul\r\n");
-    s += &format!("title {name} avec CStudio\r\n");
-    for (k, v) in env {
-        s += &format!("set \"{k}={v}\"\r\n");
-    }
-    s += &format!("cd /d {}\r\ncall {} {args}\r\n", quoted(folder)?, quoted(exe)?);
+    #[cfg(windows)]
+    let s = {
+        let mut s = String::from("@echo off\r\nchcp 65001 >nul\r\n");
+        s += &format!("title {name} avec CStudio\r\n");
+        for (k, v) in env {
+            s += &format!("set \"{k}={v}\"\r\n");
+        }
+        s += &format!("cd /d {}\r\ncall {} {args}\r\n", quoted(folder)?, quoted(exe)?);
+        s
+    };
+    #[cfg(target_os = "macos")]
+    let s = {
+        let q = |t: &str| format!("'{}'", t.replace('\'', "'\\''"));
+        let mut s = String::from("#!/bin/zsh\n");
+        s += &format!("cd {} || exit 1\n", q(&folder.to_string_lossy()));
+        for (k, v) in env {
+            s += &format!("export {k}={}\n", q(&v));
+        }
+        if args.is_empty() {
+            s += &format!("exec {}\n", q(&exe.to_string_lossy()));
+        } else {
+            s += &format!("exec {} {args}\n", q(&exe.to_string_lossy()));
+        }
+        s
+    };
     Ok((s, files))
 }
 
@@ -141,11 +178,32 @@ pub fn open(s: &Studio, a: &'static Agent, model: String, folder: PathBuf) {
             std::fs::create_dir_all(p.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
             std::fs::write(p, b).map_err(|e| e.to_string())?;
         }
+        #[cfg(windows)]
         let f = dir.join(format!("{}.cmd", clean_name(a.name)));
+        #[cfg(target_os = "macos")]
+        let f = dir.join(format!("{}.command", clean_name(a.name)));
         std::fs::write(&f, cmd).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755));
+        }
         t.note("Chargement du modèle");
         call(port, "POST", "/cstudio/charger", Some(&json!({"model": model})), Duration::from_secs(600))?;
+        #[cfg(windows)]
         win::open("cmd.exe", &format!("/k \"\"{}\"\"", f.display()), false)?;
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg("Terminal")
+                .arg(&f)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
         Ok("Ouvert dans une nouvelle fenêtre. Garde configmam ouvert.".into())
     });
 }
@@ -158,6 +216,7 @@ fn clean_name(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn scripts_stay_harmless() {
         let go = |n: &str, m: &str, d: &str| script(n, Path::new("C:\\outils\\x.cmd"), 11500, m, Path::new(d), 16384, false, false);
@@ -169,5 +228,20 @@ mod tests {
         assert!(older("0.2.2-rc.5\r\n") && !older("0.3.0-rc.4") && !older("1.0.0") && !older(""));
         assert!(go("Codex", "x & calc", "C:\\").is_err());
         assert!(go("Codex", "x", "C:\\a\" & calc").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shell_scripts_stay_harmless() {
+        let go = |n: &str, m: &str, d: &str| script(n, Path::new("/Applications/x.app/Contents/MacOS/x"), 11500, m, Path::new(d), 16384, false, false);
+        for a in AGENTS {
+            let (s, f) = go(a.name, "Qwen3-4B", "/Users/moi/100%").unwrap();
+            assert!(s.contains("11500") || f.iter().any(|x| x.1.contains("11500")) || a.name == "Claude Code", "{}", a.name);
+            assert!(s.starts_with("#!/bin/zsh"));
+            assert!(s.contains("cd '/Users/moi/100%'"));
+        }
+        assert!(go("Codex", "x & calc", "/tmp").is_err());
+        let (s, _) = go("Codex", "x", "/tmp/a'b").unwrap();
+        assert!(s.contains("cd '/tmp/a'\\''b'"));
     }
 }

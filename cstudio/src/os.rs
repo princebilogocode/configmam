@@ -13,6 +13,9 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 
 pub const PAGE: usize = 4096;
 
+/// La poignée qui garde les enfants liés à ce processus (travail Windows).
+pub type Bound = std::os::windows::io::OwnedHandle;
+
 /// La date du jour, selon les quelques codes que demandent les gabarits de dialogue.
 pub fn today(format: &str) -> String {
     // SAFETY: aucun paramètre.
@@ -37,18 +40,18 @@ pub fn background_priority() {
 }
 
 /// Les programmes lancés d'ici s'arrêtent avec celui-ci, même après un plantage. Garder la valeur rendue.
-pub fn kill_children_on_exit() -> Option<std::os::windows::io::OwnedHandle> {
+pub fn kill_children_on_exit() -> Option<Bound> {
     // SAFETY: pseudo-poignée toujours valable.
     job(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
 }
 
 /// Lie un programme à la poignée rendue : il s'arrête quand elle se ferme, même si nous sommes tués.
-pub fn bind(c: &std::process::Child) -> Option<std::os::windows::io::OwnedHandle> {
+pub fn bind(c: &std::process::Child) -> Option<Bound> {
     use std::os::windows::io::AsRawHandle;
     job(windows::Win32::Foundation::HANDLE(c.as_raw_handle()))
 }
 
-fn job(process: windows::Win32::Foundation::HANDLE) -> Option<std::os::windows::io::OwnedHandle> {
+fn job(process: windows::Win32::Foundation::HANDLE) -> Option<Bound> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows::Win32::System::JobObjects::*;
     let mut i = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -70,6 +73,18 @@ pub fn secret() -> Result<String, String> {
     // SAFETY: tampon de la taille annoncée par la tranche.
     unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().map_err(|e| e.message())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Lit à une position donnée sans déplacer la position du fichier.
+pub fn read_at(f: &std::fs::File, b: &mut [u8], at: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    f.seek_read(b, at)
+}
+
+/// Écrit à une position donnée sans déplacer la position du fichier.
+pub fn write_at(f: &std::fs::File, b: &[u8], at: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    f.seek_write(b, at)
 }
 
 /// Lance sans fenêtre noire, et laisse la priorité aux autres logiciels.

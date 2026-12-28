@@ -13,7 +13,6 @@ use crate::sha::Sha;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
@@ -227,12 +226,15 @@ fn io(e: io::Error) -> String {
 
 /// Crée un fichier de taille fixe dont les trous n'occupent rien : le remplir dans le désordre n'écrit rien deux fois.
 fn reserve(p: &Path, len: u64) -> io::Result<File> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{Foundation::HANDLE, System::IO::DeviceIoControl};
     let f = File::options().read(true).write(true).create(true).truncate(false).open(p)?;
-    // SAFETY: poignée valable, aucun tampon. FSCTL_SET_SPARSE ; un refus ne coûte que des écritures en plus.
-    unsafe {
-        let _ = DeviceIoControl(HANDLE(f.as_raw_handle()), 0x000900C4, None, 0, None, 0, None, None);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::IO::DeviceIoControl};
+        // SAFETY: poignée valable, aucun tampon. FSCTL_SET_SPARSE ; un refus ne coûte que des écritures en plus.
+        unsafe {
+            let _ = DeviceIoControl(HANDLE(f.as_raw_handle()), 0x000900C4, None, 0, None, 0, None, None);
+        }
     }
     f.set_len(len)?;
     Ok(f)
@@ -240,7 +242,7 @@ fn reserve(p: &Path, len: u64) -> io::Result<File> {
 
 fn write_at(f: &File, mut b: &[u8], mut at: u64) -> io::Result<()> {
     while !b.is_empty() {
-        let n = f.seek_write(b, at)?;
+        let n = crate::os::write_at(f, b, at)?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -486,7 +488,7 @@ pub fn same(src: &Path, dir: &Path, threads: usize, stop: &AtomicBool, progress:
     let read = |f: &File, at: u64, len: usize| -> io::Result<Vec<u8>> {
         let (mut b, mut n) = (vec![0; len], 0);
         while n < len {
-            match f.seek_read(&mut b[n..], at + n as u64)? {
+            match crate::os::read_at(f, &mut b[n..], at + n as u64)? {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 k => n += k,
             }

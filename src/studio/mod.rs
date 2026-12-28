@@ -299,19 +299,35 @@ pub fn room(dir: &Path, need: u64) -> Result<(), String> {
 }
 
 pub fn free_space(dir: &Path) -> u64 {
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let mut free = 0;
-    let up = dir.ancestors().find(|p| p.is_dir()).unwrap_or(dir);
-    // SAFETY: chaîne terminée, nombre de 8 octets.
-    let _ = unsafe { GetDiskFreeSpaceExW(&windows::core::HSTRING::from(up), Some(&mut free), None, None) };
-    free
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut free = 0;
+        let up = dir.ancestors().find(|p| p.is_dir()).unwrap_or(dir);
+        // SAFETY: chaîne terminée, nombre de 8 octets.
+        let _ = unsafe { GetDiskFreeSpaceExW(&windows::core::HSTRING::from(up), Some(&mut free), None, None) };
+        free
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let up = dir.ancestors().find(|p| p.is_dir()).unwrap_or(dir);
+        let Ok(c) = CString::new(up.as_os_str().as_bytes()) else { return 0 };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: structure de sortie valide.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return 0;
+        }
+        (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+    }
 }
 
 /// Dossier de l'application : moteurs, réglages, discussions.
 pub fn base() -> PathBuf {
     match std::env::var_os("CSTUDIO_DOSSIER") {
         Some(d) => d.into(),
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"configmam\cstudio"),
+        None => win::app_data().join("cstudio"),
     }
 }
 

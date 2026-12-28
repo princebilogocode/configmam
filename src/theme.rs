@@ -51,10 +51,15 @@ pub fn reg(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-/// Segoe UI est déjà sur la machine : rien à embarquer dans l'exécutable.
+/// Les polices sont déjà sur la machine : rien à embarquer dans l'exécutable.
 pub fn install(ctx: &Context) {
-    let dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
-    let load = |names: &[&str]| names.iter().find_map(|n| std::fs::read(format!("{dir}{n}")).ok());
+    #[cfg(windows)]
+    let load = |names: &[&str]| {
+        let dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
+        names.iter().find_map(|n| std::fs::read(format!("{dir}{n}")).ok())
+    };
+    #[cfg(target_os = "macos")]
+    let load = |names: &[&str]| names.iter().find_map(|n| std::fs::read(n).ok());
     let mut f = FontDefinitions::empty();
     let mut fams = |fam: FontFamily, key: &str, files: &[&str]| {
         if let Some(b) = load(files) {
@@ -62,9 +67,18 @@ pub fn install(ctx: &Context) {
             f.families.insert(fam, vec![key.into()]);
         }
     };
-    fams(FontFamily::Proportional, "reg", &["segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
-    fams(FontFamily::Name("semi".into()), "semi", &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "arial.ttf", "tahoma.ttf"]);
-    fams(FontFamily::Monospace, "mono", &["consola.ttf", "cour.ttf", "segoeui.ttf", "arial.ttf"]);
+    #[cfg(windows)]
+    {
+        fams(FontFamily::Proportional, "reg", &["segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
+        fams(FontFamily::Name("semi".into()), "semi", &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "arial.ttf", "tahoma.ttf"]);
+        fams(FontFamily::Monospace, "mono", &["consola.ttf", "cour.ttf", "segoeui.ttf", "arial.ttf"]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        fams(FontFamily::Proportional, "reg", &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"]);
+        fams(FontFamily::Name("semi".into()), "semi", &["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"]);
+        fams(FontFamily::Monospace, "mono", &["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Supplemental/Courier New.ttf"]);
+    }
     ctx.set_fonts(f);
 
     for (theme, p) in [(Theme::Dark, DARK), (Theme::Light, LIGHT)] {

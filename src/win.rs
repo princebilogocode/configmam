@@ -79,6 +79,21 @@ pub fn wait_exit(pid: u32) {
     }
 }
 
+/// Dossier du compte.
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Dossier des réglages de configmam.
+pub fn app_data() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("configmam")
+}
+
+/// Montre un fichier ou un dossier dans l'Explorateur.
+pub fn reveal(p: &std::path::Path) {
+    let _ = Command::new("explorer.exe").arg(format!("/select,\"{}\"", p.display())).spawn();
+}
+
 struct Net(*mut c_void);
 impl Drop for Net {
     fn drop(&mut self) {

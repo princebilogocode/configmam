@@ -87,13 +87,12 @@ pub struct App {
 }
 
 const BTN: f32 = 148.0;
-const SETTINGS: &str = "Software\\configmam";
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, page: Option<&str>) -> Self {
         let ctx = cc.egui_ctx.clone();
         install(&ctx);
-        let saved = windows_registry::CURRENT_USER.open(SETTINGS).and_then(|k| k.get_string("theme")).unwrap_or_default();
+        let saved = crate::prefs::get("theme");
         ctx.set_theme(match saved.as_str() {
             "clair" => ThemePreference::Light,
             "sombre" => ThemePreference::Dark,
@@ -230,9 +229,7 @@ impl App {
             }
             if ui.button(if dark { "Thème clair" } else { "Thème sombre" }).clicked() {
                 ui.ctx().set_theme(if dark { ThemePreference::Light } else { ThemePreference::Dark });
-                if let Ok(k) = windows_registry::CURRENT_USER.create(SETTINGS) {
-                    let _ = k.set_string("theme", if dark { "clair" } else { "sombre" });
-                }
+                crate::prefs::set("theme", if dark { "clair" } else { "sombre" });
             }
         });
     }
@@ -243,7 +240,7 @@ impl App {
         let p = pal(ui);
         title(ui, "En direct", &if s.ready { format!("{} processus et {} threads, relevés en {:.0} ms", s.processes, s.threads, s.sample_ms) } else { "Première mesure".into() });
         let main = s.gpus.first();
-        let freq = format!("{} GHz", format!("{:.2}", s.mhz / 1000.0).replace('.', ","));
+        let freq = if s.mhz > 0.0 { format!("{} GHz", format!("{:.2}", s.mhz / 1000.0).replace('.', ",")) } else { "fréquence non exposée".into() };
         columns(ui, 2, 178.0, |ui, i| match i {
             0 => meter(ui, "Processeur", &pct(s.cpu), &freq, &s.hist.cpu, p.cpu),
             _ => meter(
@@ -259,7 +256,11 @@ impl App {
         columns(ui, 2, 178.0, |ui, i| match i {
             0 => match main {
                 Some(g) => {
-                    let mut d = format!("{} sur {} de VRAM", mem(g.used), gib(g.dedicated));
+                    let mut d = if cfg!(target_os = "macos") && !g.is_discrete() {
+                        format!("{} utilisés, mémoire partagée avec le processeur", mem(g.used))
+                    } else {
+                        format!("{} sur {} de VRAM", mem(g.used), gib(g.dedicated))
+                    };
                     if g.is_nvidia() {
                         if let Some(t) = s.nv.temp {
                             d += &format!(", {t} °C");
@@ -310,7 +311,7 @@ impl App {
                 row(ui, "Réseau", format!("reçu {}, envoyé {}", rate(s.net_down), rate(s.net_up)));
                 match s.gpus.get(1) {
                     Some(g) => row(ui, &g.name, pct(g.load)),
-                    None => row(ui, "Mémoire engagée", format!("{} sur {}", gib(s.commit_used), gib(s.commit_total))),
+                    None => row(ui, if cfg!(windows) { "Mémoire engagée" } else { "Mémoire et échange" }, format!("{} sur {}", gib(s.commit_used), gib(s.commit_total))),
                 }
             }
         });
@@ -715,7 +716,7 @@ type Section = (&'static str, Vec<(String, String)>);
 fn spec(h: &Hw) -> Vec<Section> {
     let row = |k: &str, v: String| (k.to_owned(), v);
     let mut cpu = vec![row("Modèle", h.cpu.clone()), row("Cœurs", format!("{} physiques, {} logiques", h.cores, h.threads))];
-    cpu.push(row("Fréquence de base", format!("{} GHz", format!("{:.2}", h.cpu_mhz as f32 / 1000.0).replace('.', ","))));
+    cpu.push(row(if cfg!(target_os = "macos") { "Fréquence" } else { "Fréquence de base" }, format!("{} GHz", format!("{:.2}", h.cpu_mhz as f32 / 1000.0).replace('.', ","))));
     if h.l3_kb > 0 {
         cpu.push(row("Cache L3", format!("{} Mo", h.l3_kb / 1024)));
     }
@@ -751,7 +752,11 @@ fn spec(h: &Hw) -> Vec<Section> {
         })
         .collect();
 
-    let mut sys = vec![row("Windows", h.os.clone()), row("Carte mère", h.board.clone()), row("BIOS", h.bios.clone())];
+    let mut sys = vec![
+        row(if cfg!(target_os = "macos") { "macOS" } else { "Windows" }, h.os.clone()),
+        row(if cfg!(target_os = "macos") { "Modèle" } else { "Carte mère" }, h.board.clone()),
+        row(if cfg!(target_os = "macos") { "Micrologiciel" } else { "BIOS" }, h.bios.clone()),
+    ];
     if let Some(b) = &h.battery {
         sys.push(row("Batterie au démarrage", b.clone()));
     }

@@ -181,6 +181,7 @@ pub fn fold(s: &str) -> String {
 // ---------------------------------------------------------------- dates
 
 /// Décalage de l'heure locale en millisecondes.
+#[cfg(windows)]
 fn offset() -> i64 {
     use windows::Win32::{Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime};
     let t = 133_000_000_000_000_000i64 + now() as i64 % DAY * 10_000;
@@ -189,6 +190,17 @@ fn offset() -> i64 {
     match unsafe { FileTimeToLocalFileTime(&a, &mut b) } {
         Ok(()) => (((b.dwHighDateTime as i64) << 32 | b.dwLowDateTime as i64) - t) / 10_000,
         Err(_) => 0,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn offset() -> i64 {
+    // SAFETY: appels standard ; la structure locale est remplie par localtime_r.
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm.tm_gmtoff * 1000
     }
 }
 fn day(ms: u64) -> i64 {

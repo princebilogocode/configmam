@@ -25,8 +25,8 @@ pub fn read(p: &Path) -> Result<String, String> {
         "odt" => paragraphs(&engines::member(p, "content.xml").ok_or("Document illisible.")?, &["</text:p>", "</text:h>"]),
         "pptx" => (1..200).map_while(|i| engines::member(p, &format!("ppt/slides/slide{i}.xml"))).map(|x| paragraphs(&x, &["</a:p>"])).collect::<Vec<_>>().join("\n\n"),
         x if TEXT.contains(&x) => decode(&std::fs::read(p).map_err(|e| e.to_string())?),
-        // PDF, Excel et le reste : le lecteur que Windows utilise pour sa propre recherche.
-        _ => filter(p).ok_or_else(|| if e == "pdf" { "Ce PDF ne contient pas de texte lisible : c'est sans doute un scan. Joins plutôt une image de la page.".to_owned() } else { format!("Windows ne sait pas lire le texte d'un fichier .{e}.") })?,
+        // PDF, Excel et le reste : le lecteur du système.
+        _ => filter(p).ok_or_else(|| if e == "pdf" { "Ce PDF ne contient pas de texte lisible : c'est sans doute un scan. Joins plutôt une image de la page.".to_owned() } else { format!("{} ne sait pas lire le texte d'un fichier .{e}.", if cfg!(windows) { "Windows" } else { "macOS" }) })?,
     };
     let t = t.trim().to_owned();
     if t.is_empty() { Err("Ce document ne contient pas de texte.".into()) } else { Ok(t) }
@@ -64,6 +64,7 @@ fn paragraphs(xml: &[u8], ends: &[&str]) -> String {
 }
 
 /// Le lecteur que Windows associe à une extension.
+#[cfg(windows)]
 fn reader(ext: &str) -> Option<windows::core::GUID> {
     let root = windows_registry::CLASSES_ROOT;
     let get = |k: String| root.open(k).ok()?.get_string("").ok();
@@ -73,6 +74,7 @@ fn reader(ext: &str) -> Option<windows::core::GUID> {
     u128::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 32).map(windows::core::GUID::from_u128)
 }
 
+#[cfg(windows)]
 fn filter(p: &Path) -> Option<String> {
     use windows::Win32::Storage::IndexServer::*;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistStream};
@@ -133,6 +135,19 @@ fn filter(p: &Path) -> Option<String> {
     })
     .join()
     .ok()?
+}
+
+/// macOS lit les PDF avec PDFKit (via pdf-extract) et les documents bureautiques avec `textutil`.
+#[cfg(target_os = "macos")]
+fn filter(p: &Path) -> Option<String> {
+    match ext(p).as_str() {
+        "pdf" => pdf_extract::extract_text(p).ok().filter(|s| !s.trim().is_empty()),
+        "doc" | "docx" | "rtf" | "rtfd" | "html" | "htm" | "odt" | "wordml" => {
+            let out = std::process::Command::new("/usr/bin/textutil").args(["-convert", "txt", "-stdout"]).arg(p).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| !s.trim().is_empty())
+        }
+        _ => None,
+    }
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -211,6 +226,7 @@ pub fn passages(text: &str, question: &str, max: usize) -> (String, f32) {
 ///
 /// La boîte vit dans son propre fil et la fenêtre ne l'attend jamais : la boîte lui envoie des messages
 /// en s'ouvrant, et les deux se bloqueraient. Le choix arrive par le canal, qui se ferme si on annule.
+#[cfg(windows)]
 pub fn pick(folder: bool, ctx: eframe::egui::Context) -> std::sync::mpsc::Receiver<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
@@ -239,6 +255,35 @@ pub fn pick(folder: bool, ctx: eframe::egui::Context) -> std::sync::mpsc::Receiv
     rx
 }
 
+/// Fenêtre « Ouvrir » de macOS, dans son propre fil comme sous Windows.
+#[cfg(target_os = "macos")]
+pub fn pick(folder: bool, ctx: eframe::egui::Context) -> std::sync::mpsc::Receiver<PathBuf> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let script = if folder {
+            "POSIX path of (choose folder with prompt \"Choisis un dossier pour configmam\")"
+        } else {
+            "POSIX path of (choose file with prompt \"Choisis un fichier pour configmam\")"
+        };
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", script])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if !s.is_empty() {
+                let _ = tx.send(PathBuf::from(s));
+            }
+        }
+        drop(tx);
+        ctx.request_repaint();
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +302,7 @@ mod tests {
         assert_eq!(passages("court", "x", 3000), ("court".into(), 1.0));
     }
 
+    #[cfg(windows)]
     #[test]
     fn reads_documents() {
         let d = std::env::temp_dir().join(format!("cstudio-doc-{}", std::process::id()));
@@ -270,6 +316,23 @@ mod tests {
         std::fs::write(d.join("latin.txt"), b"\xe9t\xe9").unwrap();
         assert_eq!(read(&d.join("latin.txt")).unwrap(), "été");
         // un PDF minimal, lu par Windows
+        std::fs::write(d.join("b.pdf"), pdf("Bonjour le monde")).unwrap();
+        assert!(read(&d.join("b.pdf")).unwrap().contains("Bonjour le monde"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_documents_on_mac() {
+        let d = std::env::temp_dir().join(format!("cstudio-doc-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("word")).unwrap();
+        std::fs::write(d.join("word").join("document.xml"), "<w:p><w:t>Été &amp; hiver</w:t></w:p><w:p><w:t>Deux</w:t></w:p>").unwrap();
+        let z = d.join("a.docx");
+        let ok = std::process::Command::new("/usr/bin/zip").args(["-q", "-r"]).arg(&z).arg("word").current_dir(&d).status().unwrap().success();
+        assert!(ok);
+        assert_eq!(read(&z).unwrap(), "Été & hiver\nDeux");
+        std::fs::write(d.join("latin.txt"), b"\xe9t\xe9").unwrap();
+        assert_eq!(read(&d.join("latin.txt")).unwrap(), "été");
         std::fs::write(d.join("b.pdf"), pdf("Bonjour le monde")).unwrap();
         assert!(read(&d.join("b.pdf")).unwrap().contains("Bonjour le monde"));
         std::fs::remove_dir_all(&d).unwrap();

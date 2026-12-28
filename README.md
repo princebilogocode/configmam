@@ -2,11 +2,11 @@
 
 Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine, trie les modèles qui tiennent dans sa mémoire et les lance avec Ollama. Son onglet CStudio fait tourner des IA sans autre logiciel, même plus grosses que ta mémoire. configmam montre aussi, en direct, quel logiciel utilise quoi, et désinstalle les logiciels avec leurs restes.
 
-Application Windows native, écrite en Rust. Gratuite, sous licence MIT.
+Applications natives Windows et macOS, écrites en Rust. Gratuites, sous licence MIT.
 
-**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (5 Mo, sans droits administrateur) ou [voir le site](https://princebilogocode.github.io/configmam/)
+**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (5 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) · [voir le site](https://princebilogocode.github.io/configmam/)
 
-L'installateur n'est pas signé. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ».
+L'installateur Windows et le paquet macOS ne sont pas signés par un développeur. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ». Sous macOS, au premier lancement d'une version téléchargée, fais un clic droit sur l'application, puis « Ouvrir ».
 
 ## Démonstration
 
@@ -36,7 +36,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 
 ![Page En direct](docs/media/direct.webp)
 
-**Mémoire.** Ce qui occupe vraiment la RAM, y compris les machines virtuelles que le Gestionnaire des tâches réunit sous le nom « vmmem ». Tu peux éteindre une machine Hyper-V, arrêter WSL et choisir les logiciels qui s'ouvrent avec Windows. Rien n'est forcé ni désinstallé, et chaque réglage se remet comme avant.
+**Mémoire.** Ce qui occupe vraiment la RAM, y compris les machines virtuelles que le Gestionnaire des tâches réunit sous le nom « vmmem ». Tu peux éteindre une machine Hyper-V, arrêter WSL et choisir les logiciels qui s'ouvrent avec Windows. Rien n'est forcé ni désinstallé, et chaque réglage se remet comme avant. Sous macOS, la page montre la mémoire et les agents de démarrage (launchd), que tu peux activer ou désactiver.
 
 ![Page Mémoire](docs/media/memoire.webp)
 
@@ -44,7 +44,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 
 ![Menu du clic droit sur un logiciel](docs/media/logiciels.webp)
 
-**Installer.** Tous les logiciels installés, triés par place occupée. La désinstallation en profondeur cherche ensuite les dossiers et clés de registre oubliés, et te montre la liste avant de supprimer.
+**Installer.** Tous les logiciels installés, triés par place occupée. La désinstallation en profondeur cherche ensuite les dossiers et clés de registre oubliés (sous macOS : les préférences, caches et agents de démarrage), et te montre la liste avant de supprimer.
 
 ![Page des logiciels installés](docs/media/installer.webp)
 ![Liste des restes trouvés après une désinstallation](docs/media/nettoyage.webp)
@@ -79,6 +79,8 @@ Les captures masquent les logiciels personnels de la machine de test.
 
 ## Compiler
 
+### Windows
+
 ```powershell
 cargo test
 cargo build --release
@@ -89,6 +91,24 @@ Pour produire l'installateur publié (Inno Setup 6 et Git Bash requis) : `bash o
 L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans droits administrateur.
 
 `configmam.exe --page ia` ouvre directement une page (`direct`, `memoire`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `modeles`, `huggingface`).
+
+### macOS
+
+Sur un Mac à puce Apple, avec les outils de développement (Xcode Command Line Tools) :
+
+```sh
+cargo test
+cargo build --release
+bash outils/livrer_mac.sh
+```
+
+Le script crée `dist/configmam.app`, `dist/configmam-mac.dmg` et `dist/configmam-mac.zip`. Il signe l'application avec une signature ad hoc et efface les chemins personnels de l'exécutable. Les moteurs de CStudio (llama.cpp, stable-diffusion.cpp, sa3.cpp, sherpa-onnx) sont téléchargés au premier usage, comme sous Windows.
+
+L'aide Swift qui écrit les vidéos en MP4 est compilée automatiquement si `swiftc` est présent. Sinon, CStudio utilise `ffmpeg` s'il est installé (`brew install ffmpeg`).
+
+Un exemple de workflow GitHub Actions pour construire le paquet macOS est rangé dans `outils/macos-ci.yml` ; le copier dans `.github/workflows/macos.yml` pour l'activer.
+
+Dans le paquet, l'exécutable se trouve dans `configmam.app/Contents/MacOS/configmam` ; `--page ia` y fonctionne de la même façon.
 
 ## Code
 
@@ -108,6 +128,9 @@ L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans
 | `src/win.rs` | Lancement de programmes, élévation, HTTPS par WinHTTP |
 | `src/essai.rs` | Rejoue les clics écrits dans un fichier (`CONFIGMAM_ESSAI`) pour filmer les démonstrations, absent de la version livrée |
 | `src/app*.rs`, `src/theme.rs` | Les pages, les couleurs, les composants |
+| `src/*_mac.rs` | Portage macOS : mesures, fiche machine, mémoire, logiciels installés, processus, installation, réseau et icônes |
+| `cstudio/src/os_mac.rs`, `vram_mac.rs` | Portage macOS du moteur CStudio (mémoire, fichiers, cache VRAM absent sur mémoire unifiée) |
+| `outils/aide_video.swift` | Écrit les vidéos MP4 avec AVFoundation sur macOS |
 | `assets/logo/build_logo.py` | Génère tous les SVG du logo |
 
 ## Mettre à jour les modèles
@@ -125,7 +148,7 @@ Pour écrire un token, la machine relit les poids actifs du modèle. La vitesse 
 ## Limites connues
 
 - Les processus protégés (antivirus, système) ne peuvent pas être arrêtés.
-- La page Mémoire ne montre ni les services ni les tâches planifiées qui se lancent avec Windows.
+- La page Mémoire ne montre ni les services ni les tâches planifiées qui se lancent avec Windows. Sous macOS, seuls les agents launchd des dossiers LaunchAgents et LaunchDaemons sont listés, pas les éléments d’ouverture de session des réglages Système.
 - Allumer ou éteindre une machine Hyper-V demande une autorisation administrateur. Les machines éteintes en dehors de configmam ne sont pas listées.
 - Les restes rangés sous un nom sans rapport avec le logiciel ne sont pas trouvés.
 - La taille des modèles Hugging Face est estimée d'après leur nom, puis exacte dans « Voir les versions ».
@@ -133,6 +156,10 @@ Pour écrire un token, la machine relit les poids actifs du modèle. La vitesse 
 - Le réseau est mesuré pour la machine entière, pas par logiciel : cela demanderait les droits administrateur.
 - La colonne « E/S » d'un logiciel compte toutes ses lectures et écritures, y compris le cache et les échanges entre processus.
 - L'exécutable n'est pas signé : SmartScreen peut avertir au premier lancement sur un autre PC.
+- La version macOS est prévue pour les Mac à puce Apple (arm64). Les paquets officiels des moteurs de CStudio sont arm64 ; les Mac Intel ne sont pas pris en charge pour l'instant.
+- Sur macOS, CStudio n'utilise pas de cache VRAM dédié : les experts restent en RAM et sur le SSD. Les calculs NEON ne sont pas optimisés comme les calculs AVX2 de Windows ; la version peut être plus lente.
+- La transcription macOS utilise `whisper-cli` (whisper.cpp), installé avec Homebrew ; sans Homebrew, elle n'est pas disponible. La création de vidéos utilise AVFoundation (livré avec macOS) ou `ffmpeg`.
+- La version macOS n'est pas notariée : au premier lancement, fais un clic droit sur l'application, puis « Ouvrir ». Le micro demande l'autorisation de macOS.
 
 ## Licence
 

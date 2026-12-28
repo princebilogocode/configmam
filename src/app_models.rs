@@ -277,7 +277,7 @@ impl App {
                     }
                 }
                 _ => {
-                    line3 = (format!("Installation, {secs} s. Dis oui si Windows demande."), p.text);
+                    line3 = (format!("Installation, {secs} s. {}", if cfg!(windows) { "Dis oui si Windows demande." } else { "Saisis ton mot de passe si macOS le demande." }), p.text);
                 }
             }
         } else if ram > 0 {

@@ -2,10 +2,12 @@
 
 use crate::pool::{Out, Pool};
 use crate::quant::{Input, Ty, dot, dot_n};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// exp() sur 8 valeurs, erreur relative ~2e-7 (réduction par ln 2 puis polynôme).
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp8(x: __m256) -> __m256 {
     let x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(88.0)), _mm256_set1_ps(-87.0));
@@ -25,7 +27,10 @@ pub fn softmax(x: &mut [f32]) {
     let max = x.iter().fold(f32::MIN, |a, &b| a.max(b));
     let mut sum = 0.0;
     // SAFETY: AVX2 vérifié au chargement du modèle.
+    #[cfg(target_arch = "x86_64")]
     unsafe { exp_shifted(x, max) };
+    #[cfg(not(target_arch = "x86_64"))]
+    x.iter_mut().for_each(|v| *v = (*v - max).exp());
     for v in x.iter() {
         sum += *v;
     }
@@ -33,6 +38,7 @@ pub fn softmax(x: &mut [f32]) {
     x.iter_mut().for_each(|v| *v *= k);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp_shifted(x: &mut [f32], max: f32) {
     let m = _mm256_set1_ps(max);
@@ -45,16 +51,26 @@ unsafe fn exp_shifted(x: &mut [f32], max: f32) {
 
 /// `x = softmax(k x)`, sommes comprises en vectoriel : pour les longues lignes du son et de l'image.
 pub fn soften(x: &mut [f32], k: f32) {
-    // SAFETY: AVX2 vérifié au chargement du modèle.
-    let sum = unsafe { exp_sum::<true>(x, k) }.1;
+    #[cfg(target_arch = "x86_64")]
+    let sum = {
+        // SAFETY: AVX2 vérifié au chargement du modèle.
+        unsafe { exp_sum::<true>(x, k) }.1
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let sum = exp_sum_scalar::<true>(x, k).1;
     let k = 1.0 / sum;
     x.iter_mut().for_each(|v| *v *= k);
 }
 
 /// `x = ln(softmax(x))` ; les valeurs interdites (-inf) le restent.
 pub fn log_softmax(x: &mut [f32]) {
-    // SAFETY: AVX2 vérifié au chargement du modèle.
-    let (top, sum) = unsafe { exp_sum::<false>(x, 1.0) };
+    #[cfg(target_arch = "x86_64")]
+    let (top, sum) = {
+        // SAFETY: AVX2 vérifié au chargement du modèle.
+        unsafe { exp_sum::<false>(x, 1.0) }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (top, sum) = exp_sum_scalar::<false>(x, 1.0);
     if top.is_finite() {
         let k = top + sum.ln();
         x.iter_mut().for_each(|v| *v -= k);
@@ -62,6 +78,22 @@ pub fn log_softmax(x: &mut [f32]) {
 }
 
 /// Le maximum de `k x`, et la somme de `exp(k x - max)`, écrite dans `x` si `KEEP`.
+#[cfg(not(target_arch = "x86_64"))]
+fn exp_sum_scalar<const KEEP: bool>(x: &mut [f32], k: f32) -> (f32, f32) {
+    let top = x.iter().fold(f32::NEG_INFINITY, |a, v| a.max(k * *v));
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        let e = (k * *v - top).exp();
+        sum += e;
+        if KEEP {
+            *v = e;
+        }
+    }
+    (top, sum)
+}
+
+/// Le maximum de `k x`, et la somme de `exp(k x - max)`, écrite dans `x` si `KEEP`.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp_sum<const KEEP: bool>(x: &mut [f32], k: f32) -> (f32, f32) {
     let kv = _mm256_set1_ps(k);
@@ -100,6 +132,7 @@ unsafe fn exp_sum<const KEEP: bool>(x: &mut [f32], k: f32) -> (f32, f32) {
 
 /// `x = gelu(x)`, la forme exacte : x fois la probabilité qu'une loi normale soit sous x.
 pub fn gelu(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn go(x: &mut [f32]) {
         let (one, half, sign) = (_mm256_set1_ps(1.0), _mm256_set1_ps(0.5), _mm256_set1_ps(-0.0));
@@ -130,56 +163,86 @@ pub fn gelu(x: &mut [f32]) {
         one8(last.as_mut_ptr());
         r.copy_from_slice(&last[..r.len()]);
     }
-    // SAFETY: AVX2 vérifié au chargement du modèle.
-    unsafe { go(x) }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: AVX2 vérifié au chargement du modèle.
+        unsafe { go(x) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for v in x.iter_mut() {
+        let a = *v;
+        let z = a.abs() * std::f32::consts::FRAC_1_SQRT_2;
+        let t = 1.0 / (1.0 + 0.327_591_1 * z);
+        let mut s = 1.061_405_4;
+        for c in [-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
+            s = s * t + c;
+        }
+        let tail = if z < 6.0 { 0.5 * s * t * (-z * z).exp() } else { 0.0 };
+        *v = if a < 0.0 { tail } else { 1.0 - tail } * a;
+    }
 }
 
 /// `a = silu(a) * b`
 pub fn silu_mul(a: &mut [f32], b: &[f32]) {
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn go(a: &mut [f32], b: &[f32]) {
-        let one = _mm256_set1_ps(1.0);
-        let n = a.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            unsafe {
-                let x = _mm256_loadu_ps(a.as_ptr().add(i));
-                let e = exp8(_mm256_sub_ps(_mm256_setzero_ps(), x));
-                let s = _mm256_div_ps(x, _mm256_add_ps(one, e));
-                _mm256_storeu_ps(a.as_mut_ptr().add(i), _mm256_mul_ps(s, _mm256_loadu_ps(b.as_ptr().add(i))));
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn go(a: &mut [f32], b: &[f32]) {
+            let one = _mm256_set1_ps(1.0);
+            let n = a.len() / 8 * 8;
+            for i in (0..n).step_by(8) {
+                unsafe {
+                    let x = _mm256_loadu_ps(a.as_ptr().add(i));
+                    let e = exp8(_mm256_sub_ps(_mm256_setzero_ps(), x));
+                    let s = _mm256_div_ps(x, _mm256_add_ps(one, e));
+                    _mm256_storeu_ps(a.as_mut_ptr().add(i), _mm256_mul_ps(s, _mm256_loadu_ps(b.as_ptr().add(i))));
+                }
+            }
+            for i in n..a.len() {
+                a[i] = a[i] / (1.0 + (-a[i]).exp()) * b[i];
             }
         }
-        for i in n..a.len() {
-            a[i] = a[i] / (1.0 + (-a[i]).exp()) * b[i];
-        }
+        // SAFETY: AVX2 vérifié au chargement, longueurs égales.
+        unsafe { go(a, b) }
     }
-    debug_assert_eq!(a.len(), b.len());
-    // SAFETY: AVX2 vérifié au chargement, longueurs égales.
-    unsafe { go(a, b) }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (a, b) in a.iter_mut().zip(b) {
+        *a = *a / (1.0 + (-*a).exp()) * *b;
+    }
 }
 
 /// L'activation de gpt-oss : `a = sigmoïde(1,702 a) * a * (b + 1)`, entrées bornées à 7.
 pub fn swiglu_oai(a: &mut [f32], b: &[f32]) {
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn go(a: &mut [f32], b: &[f32]) {
-        let (one, k) = (_mm256_set1_ps(1.0), _mm256_set1_ps(-1.702));
-        let (top, low) = (_mm256_set1_ps(7.0), _mm256_set1_ps(-7.0));
-        let n = a.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            unsafe {
-                let x = _mm256_min_ps(_mm256_loadu_ps(a.as_ptr().add(i)), top);
-                let y = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(b.as_ptr().add(i)), top), low);
-                let s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_mul_ps(k, x))));
-                _mm256_storeu_ps(a.as_mut_ptr().add(i), _mm256_mul_ps(s, _mm256_add_ps(y, one)));
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn go(a: &mut [f32], b: &[f32]) {
+            let (one, k) = (_mm256_set1_ps(1.0), _mm256_set1_ps(-1.702));
+            let (top, low) = (_mm256_set1_ps(7.0), _mm256_set1_ps(-7.0));
+            let n = a.len() / 8 * 8;
+            for i in (0..n).step_by(8) {
+                unsafe {
+                    let x = _mm256_min_ps(_mm256_loadu_ps(a.as_ptr().add(i)), top);
+                    let y = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(b.as_ptr().add(i)), top), low);
+                    let s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_mul_ps(k, x))));
+                    _mm256_storeu_ps(a.as_mut_ptr().add(i), _mm256_mul_ps(s, _mm256_add_ps(y, one)));
+                }
+            }
+            for i in n..a.len() {
+                let x = a[i].min(7.0);
+                a[i] = x / (1.0 + (-1.702 * x).exp()) * (b[i].clamp(-7.0, 7.0) + 1.0);
             }
         }
-        for i in n..a.len() {
-            let x = a[i].min(7.0);
-            a[i] = x / (1.0 + (-1.702 * x).exp()) * (b[i].clamp(-7.0, 7.0) + 1.0);
-        }
+        // SAFETY: AVX2 vérifié au chargement, longueurs égales.
+        unsafe { go(a, b) }
     }
-    debug_assert_eq!(a.len(), b.len());
-    // SAFETY: AVX2 vérifié au chargement, longueurs égales.
-    unsafe { go(a, b) }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (a, b) in a.iter_mut().zip(b) {
+        let x = a.min(7.0);
+        *a = x / (1.0 + (-1.702 * x).exp()) * (b.clamp(-7.0, 7.0) + 1.0);
+    }
 }
 
 /// `out = x / rms(x) * g`
@@ -193,12 +256,17 @@ pub fn rms_norm(x: &[f32], g: &[f32], eps: f32, out: &mut [f32]) {
 
 /// `a += k b`
 pub fn add_scaled(a: &mut [f32], k: f32, b: &[f32]) {
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn go(a: &mut [f32], k: f32, b: &[f32]) {
-        a.iter_mut().zip(b).for_each(|(a, b)| *a = b.mul_add(k, *a));
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn go(a: &mut [f32], k: f32, b: &[f32]) {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a = b.mul_add(k, *a));
+        }
+        // SAFETY: AVX2 et FMA vérifiés au chargement du modèle.
+        unsafe { go(a, k, b) }
     }
-    // SAFETY: AVX2 et FMA vérifiés au chargement du modèle.
-    unsafe { go(a, k, b) }
+    #[cfg(not(target_arch = "x86_64"))]
+    a.iter_mut().zip(b).for_each(|(a, b)| *a = b.mul_add(k, *a));
 }
 
 pub fn add(a: &mut [f32], b: &[f32]) {

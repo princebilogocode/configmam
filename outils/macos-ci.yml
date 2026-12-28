@@ -1,0 +1,52 @@
+# Exemple de workflow GitHub Actions pour construire le paquet macOS.
+# Le copier dans .github/workflows/macos.yml pour l'activer.
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  configmam-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Vérifier la puce
+        run: test "$(uname -m)" = arm64
+
+      - name: Tests
+        run: cargo test --workspace -- --test-threads=1
+
+      - name: Application et image disque
+        run: bash outils/livrer_mac.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: configmam-macos
+          path: |
+            dist/configmam-mac.dmg
+            dist/configmam-mac.zip
+          if-no-files-found: warn
+
+      - name: Joindre à la version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --prerelease --title "configmam $GITHUB_REF_NAME" --notes "Version macOS (Mac à puce Apple)."
+          fi
+          files=(dist/configmam-mac.zip)
+          if [ -f dist/configmam-mac.dmg ]; then files+=(dist/configmam-mac.dmg); fi
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber

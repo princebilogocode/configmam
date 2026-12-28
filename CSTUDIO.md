@@ -10,16 +10,16 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 
 | Moteur | Rôle | Origine |
 |---|---|---|
-| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2) et transcription (Whisper) sur processeur | Notre code |
+| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2) et transcription (Whisper) sur processeur compatible AVX2 | Notre code |
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
 | **stable-diffusion.cpp** | Création d'images, calcul des vidéos | Binaire officiel, MIT |
 | **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
 | **sa3.cpp** 0.2.9 | Musique et bruitages (Stable Audio 3) | Binaire du projet, MIT |
 | **whisper.cpp** | Transcription, seulement pour les processeurs sans AVX2 | Binaire officiel, MIT |
 
-Les binaires sont téléchargés à la demande, selon la carte (CUDA, Vulkan ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes.
+Les binaires sont téléchargés à la demande, selon la plateforme et la carte (CUDA, Vulkan, Metal ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes. Sur macOS, Whisper n'est pas fourni en binaire par son éditeur : CStudio l'installe avec Homebrew (`whisper.cpp`).
 
-### Cartes prises en charge
+### Matériel pris en charge
 
 | Matériel | Moteur choisi | Vérification |
 |---|---|---|
@@ -28,8 +28,9 @@ Les binaires sont téléchargés à la demande, selon la carte (CUDA, Vulkan ou 
 | Intel | Vulkan | Lecture d'images essayée sur HD 530. Cartes Arc non essayées |
 | AMD | Vulkan | Choix et répartition couverts par des tests automatiques. **Aucun essai sur une vraie carte AMD** |
 | Sans carte | Processeur | Texte essayé avec le même binaire, hors de l'application |
+| Apple Silicon (Mac à puce Apple) | Metal | Texte essayé dans l'application avec llama.cpp Metal sur un MacBook Pro M1 de 8 Go (modèle d'essai de 1,1 Mo) ; voix essayée avec sherpa-onnx. Images, vidéos et musique non essayées sur Mac |
 
-Si un moteur ne démarre pas, CStudio essaie le suivant : CUDA, puis Vulkan, puis le processeur. Apple viendra avec la version macOS.
+Si un moteur ne démarre pas, CStudio essaie le suivant : CUDA, puis Vulkan, puis le processeur. Sur macOS, il n'y a pas de choix de carte : les moteurs officiels utilisent Metal, la voix reste sur le processeur, et la transcription passe par whisper.cpp (notre moteur exige AVX2, absent des puces Apple). Le cache VRAM dédié (Direct3D 12) n'existe pas : les experts restent en RAM et sur le SSD.
 
 ## Les idées du moteur
 
@@ -175,7 +176,9 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 - Se répartissent jusqu'au SSD : les modèles Qwen3 à experts (30B, 235B, 480B) et gpt-oss (20B, 120B). Les Qwen3 235B et 480B n'ont pas été essayés.
 - Musique et bruitages : descriptions en anglais, deux minutes au plus.
 - Vidéos : sans son. Sur un petit PC, compte des dizaines de minutes par seconde de vidéo. Wan 2.2 5B se dégrade nettement sous 832 × 480. LingBot-Video ne part pas d'une image et n'enchaîne pas les passages.
-- Windows seulement. macOS et Linux viendront plus tard.
+- Windows 10 et 11, et macOS en version initiale pour les Mac à puce Apple. Linux n'est pas pris en charge.
+- macOS : les paquets officiels des moteurs sont arm64 ; les Mac Intel ne sont pas pris en charge pour l'instant. Les calculs NEON ne sont pas optimisés comme les calculs AVX2 de Windows.
+- macOS : la transcription utilise whisper.cpp, installé avec Homebrew (`whisper-cli`) ; notre moteur de transcription exige AVX2. Les vidéos s'écrivent avec AVFoundation, livré avec macOS ; `ffmpeg` sert de repli.
 - Les agents de code envoient des milliers de mots avant la première question. À 25 tokens/s de lecture, compte plusieurs minutes sur un petit PC.
 
 ## Règle

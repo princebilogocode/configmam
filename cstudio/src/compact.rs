@@ -6,7 +6,6 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io;
-use std::os::windows::fs::FileExt;
 
 /// Taille des morceaux lus, en octets d'origine.
 const CHUNK: usize = 8 << 20;
@@ -201,7 +200,7 @@ impl<'a> Pour<'a> {
 
 fn write_at(f: &File, mut b: &[u8], mut at: u64) -> io::Result<()> {
     while !b.is_empty() {
-        let n = f.seek_write(b, at)?;
+        let n = crate::os::write_at(f, b, at)?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }

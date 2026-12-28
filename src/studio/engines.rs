@@ -18,6 +18,7 @@ macro_rules! llama { ($f:literal) => { concat!("https://github.com/ggml-org/llam
 macro_rules! sd { ($f:literal) => { concat!("https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/", $f) }; }
 macro_rules! sa3 { ($f:literal) => { concat!("https://github.com/betweentwomidnights/sa3.cpp/releases/download/v0.2.9/", $f) }; }
 
+#[cfg(windows)]
 static PACKS: &[Pack] = &[
     pk("llama", "cpu", llama!("llama-b13712-bin-win-cpu-x64.zip"), 27791311, "6581956c33d377e206cb29090cbc36266412b47c2e9a20f710739e7f1ab3957a"),
     pk("llama", "vulkan", llama!("llama-b13712-bin-win-vulkan-x64.zip"), 31192005, "af10159ab94a14ed420f0b47107d6e912bf9385e6729e8991a0d27692c9e865b"),
@@ -37,7 +38,17 @@ static PACKS: &[Pack] = &[
     pk("ecoute", "cpu", "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", 9168428, "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"),
 ];
 
+/// Paquets officiels pour un Mac Apple Silicon (Metal). Whisper vient de Homebrew.
+#[cfg(target_os = "macos")]
+static PACKS: &[Pack] = &[
+    pk("llama", "metal", llama!("llama-b13712-bin-macos-arm64.tar.gz"), 17924305, "cafd1a6f5144847ca7189efe24558b932ac1e88e84f6e38be1b4b53d7500e5d8"),
+    pk("sd", "metal", sd!("sd-master-0a45f1e-bin-Darwin-macOS-26.7.3-arm64.zip"), 48843882, "01c76ce533a1b1071a6e9c790de6a48f0cbdf254b19f039948e4b94caa6b3b11"),
+    pk("musique", "metal", sa3!("sa3-v0.2.9-macos-universal.zip"), 21859351, "2d856d3af0bae04fbba6fafbadaac52562b2884dcbf274b1cb5f48ad0bac0aa0"),
+    pk("voix", "cpu", "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-osx-arm64-shared.tar.bz2", 20314448, "b10e5c7e2c30ea03de9c442655d14860d9edc475c6251d58a8f5f06e913a1d56"),
+];
+
 /// Le moteur qui convient à cette machine. CUDA pèse près d'1 Go : réservé aux cartes qui en profitent vraiment.
+#[cfg(windows)]
 pub fn variant(kind: &str, h: &Hw) -> &'static str {
     if matches!(kind, "voix" | "ecoute") {
         return "cpu";
@@ -54,19 +65,60 @@ pub fn variant(kind: &str, h: &Hw) -> &'static str {
     if h.gpus.is_empty() { "cpu" } else { "vulkan" }
 }
 
+/// Sur un Mac, les binaires officiels utilisent Metal ; la voix et la transcription restent sur le processeur.
+#[cfg(target_os = "macos")]
+pub fn variant(kind: &str, _h: &Hw) -> &'static str {
+    if kind == "voix" || kind == "ecoute" { "cpu" } else { "metal" }
+}
+
 pub fn label(v: &str) -> &'static str {
     match v {
         "cuda12" | "cuda13" => "NVIDIA CUDA",
         "vulkan" => "Vulkan",
+        "metal" => "Metal",
         _ => "processeur",
     }
 }
 
+/// Nom du programme sur ce système, à partir du nom Windows employé par les appels de l'application.
+pub fn exe_name(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.to_owned()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match name {
+            "sherpa-onnx-c-api.dll" => "libsherpa-onnx-c-api.dylib".to_owned(),
+            x => x.strip_suffix(".exe").unwrap_or(x).to_owned(),
+        }
+    }
+}
+
+/// Whisper n'est pas publié en programme macOS par son éditeur : Homebrew le fournit.
+#[cfg(target_os = "macos")]
+fn mac_whisper() -> Option<PathBuf> {
+    [
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+        "/opt/homebrew/opt/whisper.cpp/bin/whisper-cli",
+        "/opt/homebrew/opt/whisper-cpp/bin/whisper-cli",
+        "/usr/local/opt/whisper.cpp/bin/whisper-cli",
+        "/usr/local/opt/whisper-cpp/bin/whisper-cli",
+    ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+const VARIANTS: [&str; 4] = ["cuda13", "cuda12", "vulkan", "cpu"];
+#[cfg(target_os = "macos")]
+const VARIANTS: [&str; 2] = ["metal", "cpu"];
+
 pub fn size(kind: &str, variant: &str) -> u64 {
     PACKS.iter().filter(|p| p.kind == kind && p.variant == variant).map(|p| p.size).sum()
 }
-
-const VARIANTS: [&str; 4] = ["cuda13", "cuda12", "vulkan", "cpu"];
 
 fn home(kind: &str, v: &str) -> PathBuf {
     base().join("moteurs").join(format!("{kind}-{v}"))
@@ -94,14 +146,26 @@ pub fn ready(t: &Ticket, kind: &str, name: &str) -> Result<Option<PathBuf>, Stri
 
 /// Chemin d'un programme du moteur, où que l'archive l'ait rangé.
 pub fn exe(kind: &str, name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if kind == "ecoute" {
+        return mac_whisper();
+    }
+    let name = exe_name(name);
     let (d, _) = find(kind)?;
     let sub = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
     let dirs: Vec<PathBuf> = std::iter::once(d.clone()).chain(sub).collect();
-    dirs.iter().flat_map(|d| [d.join(name), d.join("bin").join(name), d.join("lib").join(name)]).find(|p| p.is_file())
+    dirs.iter().flat_map(|d| [d.join(&name), d.join("bin").join(&name), d.join("lib").join(&name)]).find(|p| p.is_file())
 }
 
 fn tar() -> PathBuf {
-    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join(r"System32\tar.exe")
+    #[cfg(windows)]
+    {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join(r"System32\tar.exe")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/usr/bin/tar")
+    }
 }
 
 /// Décompresse une archive vérifiée avec l'outil livré avec Windows.
@@ -117,6 +181,7 @@ pub fn member(archive: &Path, name: &str) -> Option<Vec<u8>> {
 }
 
 /// Les moteurs à essayer, du meilleur au plus sûr : une carte NVIDIA sans CUDA utilisable garde Vulkan.
+#[cfg(windows)]
 fn choices(best: &'static str) -> &'static [&'static str] {
     match best {
         "cuda13" => &["cuda13", "vulkan", "cpu"],
@@ -126,8 +191,20 @@ fn choices(best: &'static str) -> &'static [&'static str] {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn choices(best: &'static str) -> &'static [&'static str] {
+    match best {
+        "metal" => &["metal"],
+        _ => &["cpu"],
+    }
+}
+
 /// Installe le moteur voulu ; s'il ne démarre pas sur cette machine, le suivant prend le relais.
 pub fn install(t: &Ticket, kind: &str, h: &Hw) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if kind == "ecoute" {
+        return install_whisper(t);
+    }
     if find(kind).is_some() {
         return Ok(());
     }
@@ -139,6 +216,30 @@ pub fn install(t: &Ticket, kind: &str, h: &Hw) -> Result<(), String> {
         }
     }
     last
+}
+
+#[cfg(target_os = "macos")]
+fn install_whisper(t: &Ticket) -> Result<(), String> {
+    if mac_whisper().is_some() {
+        return Ok(());
+    }
+    let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].into_iter().map(PathBuf::from).find(|p| p.is_file()).ok_or("Homebrew est absent : installe whisper.cpp depuis brew.sh, ou utilise un autre modèle.")?;
+    t.note("Installation de Whisper avec Homebrew");
+    let mut path = std::ffi::OsString::from("/opt/homebrew/bin:/usr/local/bin:");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let out = win::hidden(&brew)
+        .args(["install", "whisper.cpp"])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("PATH", path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Homebrew ne démarre pas : {e}"))?;
+    if out.status.success() && mac_whisper().is_some() {
+        Ok(())
+    } else {
+        let e = String::from_utf8_lossy(&out.stderr);
+        Err(format!("Homebrew n'a pas pu installer whisper.cpp. {}", e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()))
+    }
 }
 
 fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
@@ -162,7 +263,8 @@ fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
         "voix" => ("sherpa-onnx-offline-tts.exe", &["--help"]),
         _ => ("whisper-cli.exe", &["--help"]),
     };
-    let ok = exe(kind, name).and_then(|x| win::hidden(x).args(args).output().ok()).is_some_and(|o| o.status.success() || matches!(kind, "voix" | "ecoute") && o.status.code().is_some_and(|c| (0..256).contains(&c)));
+    let name = exe_name(name);
+    let ok = exe(kind, &name).and_then(|x| win::hidden(x).args(args).output().ok()).is_some_and(|o| o.status.success() || matches!(kind, "voix" | "ecoute") && o.status.code().is_some_and(|c| (0..256).contains(&c)));
     if !ok {
         let _ = std::fs::remove_file(dir.join("pret"));
         return Err("Ce moteur ne démarre pas sur cette machine.".into());
@@ -171,6 +273,7 @@ fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
 }
 
 /// Mesure les disques et choisit le plus rapide pour les modèles, si ce n'est pas déjà fait.
+#[cfg(windows)]
 pub fn choose_home(t: &Ticket, h: &Hw) -> Result<(), String> {
     static ONE: Mutex<()> = Mutex::new(()); // deux installations lancées ensemble mesureraient mal
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,6 +303,28 @@ pub fn choose_home(t: &Ticket, h: &Hw) -> Result<(), String> {
     Ok(())
 }
 
+/// Sur macOS, un seul disque de démarrage : on mesure le dossier du compte.
+#[cfg(target_os = "macos")]
+pub fn choose_home(t: &Ticket, _h: &Hw) -> Result<(), String> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if t.studio.settings().models.as_os_str().is_empty() {
+        t.note("Mesure de ton disque");
+        let path = base().join("modeles");
+        let new = !path.exists();
+        let speed = cstudio::os::disk_speed(&path).unwrap_or(0.0);
+        if new {
+            let _ = std::fs::remove_dir(&path); // refuse de lui-même un dossier non vide
+        }
+        if speed <= 0.0 {
+            return Err("Le dossier des modèles n'a pas pu être mesuré. Vérifie l'espace libre.".into());
+        }
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        t.studio.change(|s| (s.models, s.disks) = (path.clone(), vec![Disk { letter: "Disque de démarrage".into(), path, speed: speed as f32 }]));
+    }
+    Ok(())
+}
+
 /// Premier lancement : choisit le disque, puis prend le moteur de la carte.
 pub fn first_run(t: &Ticket, h: &Hw) -> Result<String, String> {
     choose_home(t, h)?;
@@ -210,8 +335,10 @@ pub fn first_run(t: &Ticket, h: &Hw) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::hw::GpuInfo;
 
+    #[cfg(windows)]
     #[test]
     fn picks_the_engine_for_the_card() {
         let gpu = |vram: u64, driver: &str, cuda, nvidia| Hw { gpus: vec![GpuInfo { vram: vram << 30, driver: driver.into(), discrete: true, nvidia, cuda, ..Default::default() }], ..Default::default() };
@@ -237,5 +364,22 @@ mod tests {
                 assert_eq!(size(k, v) > 0, !matches!((k, v), ("sd", "cuda13") | ("musique", "cuda12" | "cuda13") | ("voix" | "ecoute", "vulkan" | "cuda12" | "cuda13")), "{k} {v}");
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn picks_metal_on_mac() {
+        assert_eq!(variant("llama", &Hw::default()), "metal");
+        assert_eq!(variant("sd", &Hw::default()), "metal");
+        assert_eq!(variant("musique", &Hw::default()), "metal");
+        assert_eq!(variant("voix", &Hw::default()), "cpu");
+        assert_eq!(variant("ecoute", &Hw::default()), "cpu");
+        assert_eq!(choices("metal"), ["metal"]);
+        for k in ["llama", "sd", "musique", "voix"] {
+            assert!(size(k, variant(k, &Hw::default())) > 0, "{k}");
+        }
+        assert_eq!(exe_name("llama-server.exe"), "llama-server");
+        assert_eq!(exe_name("sherpa-onnx-c-api.dll"), "libsherpa-onnx-c-api.dylib");
+        assert_eq!(label("metal"), "Metal");
     }
 }

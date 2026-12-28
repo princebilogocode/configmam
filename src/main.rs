@@ -2,19 +2,52 @@
 
 mod ai;
 mod app;
+#[cfg(windows)]
+mod hw;
+#[cfg(target_os = "macos")]
+#[path = "hw_mac.rs"]
 mod hw;
 mod catalogue;
 #[cfg(debug_assertions)]
 mod essai;
 mod hf;
+#[cfg(windows)]
 mod icons;
+#[cfg(target_os = "macos")]
+#[path = "icons_mac.rs"]
+mod icons;
+#[cfg(windows)]
 mod installed;
+#[cfg(target_os = "macos")]
+#[path = "installed_mac.rs"]
+mod installed;
+#[cfg(windows)]
 mod memory;
+#[cfg(target_os = "macos")]
+#[path = "memory_mac.rs"]
+mod memory;
+mod prefs;
+#[cfg(windows)]
 mod procs;
+#[cfg(target_os = "macos")]
+#[path = "procs_mac.rs"]
+mod procs;
+#[cfg(windows)]
+mod setup;
+#[cfg(target_os = "macos")]
+#[path = "setup_mac.rs"]
 mod setup;
 mod studio;
+#[cfg(windows)]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "sys_mac.rs"]
 mod sys;
 mod theme;
+#[cfg(windows)]
+mod win;
+#[cfg(target_os = "macos")]
+#[path = "win_mac.rs"]
 mod win;
 
 use eframe::egui::{ColorImage, IconData, ViewportBuilder};
@@ -29,6 +62,7 @@ pub fn logo() -> ColorImage {
 /// Sur un PC à deux GPU, demande à Windows d'afficher la fenêtre avec le circuit intégré :
 /// ouverture plus rapide, et la mémoire vidéo reste libre pour les IA.
 /// C'est le réglage de Paramètres > Affichage > Graphiques ; un choix déjà fait est respecté.
+#[cfg(windows)]
 fn prefer_integrated_gpu() {
     let gpus = sys::list_gpus();
     if !(gpus.iter().any(sys::Gpu::is_discrete) && gpus.iter().any(|g| !g.is_discrete())) {
@@ -47,7 +81,7 @@ fn prefer_integrated_gpu() {
 }
 
 fn main() {
-    // Tâche unique demandée par l'instance normale, après accord de l'utilisateur dans la fenêtre Windows.
+    // Tâche unique demandée par l'instance normale, après accord de l'utilisateur.
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match raw.as_slice() {
         [a, x] if a == "--arreter" => std::process::exit(procs::run_elevated(x)),
@@ -61,6 +95,7 @@ fn main() {
         [a, file, port] if a == "--cstudio" => std::process::exit(studio::serve(file, port)),
         _ => {}
     }
+    #[cfg(windows)]
     prefer_integrated_gpu();
     // « --page ia » ouvre directement une page.
     let args: Vec<String> = std::env::args().collect();
@@ -77,12 +112,18 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native("configmam", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc, page.as_deref()))))) {
-        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        use windows::core::{HSTRING, w};
-        let t = HSTRING::from(format!(
+        let message = format!(
             "configmam n'a pas pu ouvrir sa fenêtre. Mets à jour le pilote de ta carte graphique, puis réessaie.\n\nDétail : {e}"
-        ));
-        // SAFETY: chaînes valides pendant l'appel.
-        unsafe { MessageBoxW(None, &t, w!("configmam"), MB_ICONERROR) };
+        );
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+            use windows::core::{HSTRING, w};
+            let t = HSTRING::from(message);
+            // SAFETY: chaîne valide pendant l'appel.
+            unsafe { MessageBoxW(None, &t, w!("configmam"), MB_ICONERROR) };
+        }
+        #[cfg(not(windows))]
+        eprintln!("{message}");
     }
 }

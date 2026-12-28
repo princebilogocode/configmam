@@ -4,6 +4,7 @@
 
 use crate::pool::{Out, Pool};
 use crate::quant::{Ty, decode_fast};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -117,6 +118,7 @@ pub unsafe fn block(x: *const f32, ldx: usize, t: usize, w: Right, ins: usize, r
     })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn kernel(m: usize, kc: usize, x: *const f32, ldx: usize, w: *const f32, o: *mut f32, ldo: usize, add: bool) {
@@ -133,6 +135,7 @@ unsafe fn kernel(m: usize, kc: usize, x: *const f32, ldx: usize, w: *const f32, 
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn tile<const M: usize>(kc: usize, x: *const f32, ldx: usize, w: *const f32, o: *mut f32, ldo: usize, add: bool) {
     unsafe {
@@ -153,6 +156,23 @@ unsafe fn tile<const M: usize>(kc: usize, x: *const f32, ldx: usize, w: *const f
         for (l, s) in s.iter().enumerate() {
             _mm256_storeu_ps(o.add(l * ldo), s[0]);
             _mm256_storeu_ps(o.add(l * ldo + 8), s[1]);
+        }
+    }
+}
+
+/// Version scalaire pour les puces sans AVX2 (Apple Silicon) : même produit, sans intrinsèques x86.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kernel(m: usize, kc: usize, x: *const f32, ldx: usize, w: *const f32, o: *mut f32, ldo: usize, add: bool) {
+    unsafe {
+        for l in 0..m {
+            for j in 0..NR {
+                let mut sum = if add { *o.add(l * ldo + j) } else { 0.0 };
+                for k in 0..kc {
+                    sum += *x.add(l * ldx + k) * *w.add(k * NR + j);
+                }
+                *o.add(l * ldo + j) = sum;
+            }
         }
     }
 }

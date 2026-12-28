@@ -14,6 +14,7 @@
 
 use crate::pool::{Out, Pool};
 use crate::quant::{Input, Ty, f16_to_f32};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Poids par groupe, octets de valeurs par groupe, poids par échelle.
@@ -33,6 +34,7 @@ const fn shape(ty: Ty, ins: usize) -> (usize, usize) {
     }
 }
 /// Avance de lecture, en octets.
+#[cfg(target_arch = "x86_64")]
 const AHEAD: usize = 768;
 
 /// Octets d'une matrice, marge de lecture comprise.
@@ -71,32 +73,59 @@ fn values(ty: Ty, src: &[u8], out: &mut [u8], scales: &mut [u8]) -> bool {
     out.fill(0);
     scales.fill(0);
     if ty == Ty::T2 {
-        // Huit valeurs à la fois : 16 bits lus deviennent huit octets, au rang de leur quart de bloc.
-        #[target_feature(enable = "bmi2")]
-        fn place(b: &[u8], half: usize, out: &mut [u8]) -> bool {
-            let mut bad = 0;
-            for j in 0..8 {
-                let x = u16::from_le_bytes([b[2 + j * 2], b[3 + j * 2]]) as u64;
-                bad |= x & x >> 1 & 0x5555;
-                let o = out[j % 4 * 8..].first_chunk_mut::<8>().unwrap();
-                let v = _pdep_u64(x, 0x0303_0303_0303_0303) << (half * 2 + j / 4) * 2;
-                *o = (u64::from_le_bytes(*o) | v).to_le_bytes();
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Huit valeurs à la fois : 16 bits lus deviennent huit octets, au rang de leur quart de bloc.
+            #[target_feature(enable = "bmi2")]
+            fn place(b: &[u8], half: usize, out: &mut [u8]) -> bool {
+                let mut bad = 0;
+                for j in 0..8 {
+                    let x = u16::from_le_bytes([b[2 + j * 2], b[3 + j * 2]]) as u64;
+                    bad |= x & x >> 1 & 0x5555;
+                    let o = out[j % 4 * 8..].first_chunk_mut::<8>().unwrap();
+                    let v = _pdep_u64(x, 0x0303_0303_0303_0303) << (half * 2 + j / 4) * 2;
+                    *o = (u64::from_le_bytes(*o) | v).to_le_bytes();
+                }
+                bad == 0
             }
-            bad == 0
+            for (i, b) in src.chunks_exact(SRC).enumerate() {
+                let s = &mut scales[i / 2 * 2..][..2];
+                if i % 2 == 0 {
+                    s.copy_from_slice(&b[..2]);
+                } else if s != &b[..2] {
+                    return false;
+                }
+                // SAFETY: BMI2 accompagne AVX2, vérifié au chargement du modèle.
+                if !unsafe { place(b, i % 2, &mut out[i / 2 * 32..][..32]) } {
+                    return false;
+                }
+            }
+            return true;
         }
-        for (i, b) in src.chunks_exact(SRC).enumerate() {
-            let s = &mut scales[i / 2 * 2..][..2];
-            if i % 2 == 0 {
-                s.copy_from_slice(&b[..2]);
-            } else if s != &b[..2] {
-                return false;
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // Le même rangement, valeurs par valeurs.
+            for (i, b) in src.chunks_exact(SRC).enumerate() {
+                let s = &mut scales[i / 2 * 2..][..2];
+                if i % 2 == 0 {
+                    s.copy_from_slice(&b[..2]);
+                } else if s != &b[..2] {
+                    return false;
+                }
+                for j in 0..8 {
+                    let x = u16::from_le_bytes([b[2 + j * 2], b[3 + j * 2]]);
+                    if x & (x >> 1) & 0x5555 != 0 {
+                        return false;
+                    }
+                    for k in 0..8 {
+                        let code = ((x >> (2 * k)) & 3) as u8;
+                        let at = i / 2 * 32 + j % 4 * 8 + k;
+                        out[at] |= code << ((i % 2 * 2 + j / 4) * 2);
+                    }
+                }
             }
-            // SAFETY: BMI2 accompagne AVX2, vérifié au chargement du modèle.
-            if !unsafe { place(b, i % 2, &mut out[i / 2 * 32..][..32]) } {
-                return false;
-            }
+            return true;
         }
-        return true;
     }
     let mut trits = [1u8; GROUP];
     for (g, part) in src.chunks(SRC * GROUP / 64).enumerate() {
@@ -177,6 +206,7 @@ pub fn row(ty: Ty, m: &[u8], ins: usize, outs: usize, r: usize, out: &mut [f32])
 /// `3q` sur des octets. Écrit en assembleur : laissé libre, le compilateur fusionne les triplements successifs en
 /// multiplications par 27 et 81, qu'AVX2 n'a pas sur des octets et qu'il émule deux fois plus lentement.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn triple(q: __m256i) -> __m256i {
     let r;
@@ -189,6 +219,7 @@ fn triple(q: __m256i) -> __m256i {
 /// `DENSE` : rangement `T3`, sinon `T2`. Tout se passe en entiers.
 /// # Safety
 /// AVX2 ; `n` ≤ 120 blocs lisibles, et 32 octets après les échelles ; `x` préparés pour ce format.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot<const N: usize, const DENSE: bool>(w: *const u8, scales: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     unsafe {
@@ -272,6 +303,35 @@ unsafe fn dot<const N: usize, const DENSE: bool>(w: *const u8, scales: *const u8
     }
 }
 
+/// Produit scalaire d'une ligne, version scalaire, sur l'entrée quantifiée.
+/// # Safety
+/// `n` blocs lisibles, 32 octets après les échelles ; `x` préparé pour ce format.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn dot<const N: usize, const DENSE: bool>(w: *const u8, scales: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    debug_assert!(n <= MAX);
+    let mut out = [0f32; N];
+    for b in 0..n {
+        unsafe {
+            let scale = i16::from_le_bytes([*scales.add(b * 2), *scales.add(b * 2 + 1)]) as f32;
+            for c in 0..N {
+                let mut sum = 0f32;
+                for j in 0..SCALE {
+                    let i = b * SCALE + j;
+                    let q = if DENSE {
+                        let x = (*w.add(i / GROUP * BYTES + j) ^ 0x80).wrapping_mul([1, 3, 9, 27, 81][i % GROUP / SCALE]);
+                        (x as u32 * 3 >> 8) as u8
+                    } else {
+                        *w.add(i / SCALE * 32 + i % 32) >> ((i % 128) / 32 * 2) & 3
+                    };
+                    sum += (q as f32 - 1.0) * x[c].q[i] as f32;
+                }
+                out[c] += sum * scale;
+            }
+        }
+    }
+    out
+}
+
 /// Lignes par paquet : assez de paquets pour équilibrer les fils, et un paquet tient dans le cache L2.
 pub fn chunk(ty: Ty, ins: usize, outs: usize, threads: usize) -> usize {
     (outs / (threads * 4)).clamp(8, ((96 << 10) / shape(ty, ins).1).max(8))
@@ -352,37 +412,58 @@ pub unsafe fn rows(ty: Ty, m: *const u8, ins: usize, outs: usize, inputs: &[Inpu
 
 /// Transformée de Walsh-Hadamard normalisée, par blocs de 512. Elle est sa propre inverse.
 pub fn hadamard(x: &mut [f32]) {
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn go(x: &mut [f32; 512]) {
-        unsafe {
-            let p = x.as_mut_ptr();
-            let k = _mm256_set1_ps(1.0 / 512f32.sqrt());
-            for i in (0..512).step_by(8) {
-                let v = _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), k);
-                let f = |v: __m256, w: __m256, m: __m256| _mm256_add_ps(v, _mm256_xor_ps(w, m));
-                // Paires voisines, puis à distance 2, puis 4 : la moitié haute prend a − b.
-                let a = f(_mm256_shuffle_ps::<0b10_11_00_01>(v, v), v, _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0));
-                let b = f(_mm256_shuffle_ps::<0b01_00_11_10>(a, a), a, _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0));
-                let c = f(_mm256_permute2f128_ps::<1>(b, b), b, _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0));
-                _mm256_storeu_ps(p.add(i), c);
-            }
-            let mut h = 8;
-            while h < 512 {
-                for i in (0..512).step_by(2 * h) {
-                    for j in (i..i + h).step_by(8) {
-                        let (a, b) = (_mm256_loadu_ps(p.add(j)), _mm256_loadu_ps(p.add(j + h)));
-                        _mm256_storeu_ps(p.add(j), _mm256_add_ps(a, b));
-                        _mm256_storeu_ps(p.add(j + h), _mm256_sub_ps(a, b));
-                    }
+    debug_assert_eq!(x.len() % 512, 0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn go(x: &mut [f32; 512]) {
+            unsafe {
+                let p = x.as_mut_ptr();
+                let k = _mm256_set1_ps(1.0 / 512f32.sqrt());
+                for i in (0..512).step_by(8) {
+                    let v = _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), k);
+                    let f = |v: __m256, w: __m256, m: __m256| _mm256_add_ps(v, _mm256_xor_ps(w, m));
+                    // Paires voisines, puis à distance 2, puis 4 : la moitié haute prend a − b.
+                    let a = f(_mm256_shuffle_ps::<0b10_11_00_01>(v, v), v, _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0));
+                    let b = f(_mm256_shuffle_ps::<0b01_00_11_10>(a, a), a, _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0));
+                    let c = f(_mm256_permute2f128_ps::<1>(b, b), b, _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0));
+                    _mm256_storeu_ps(p.add(i), c);
                 }
-                h *= 2;
+                let mut h = 8;
+                while h < 512 {
+                    for i in (0..512).step_by(2 * h) {
+                        for j in (i..i + h).step_by(8) {
+                            let (a, b) = (_mm256_loadu_ps(p.add(j)), _mm256_loadu_ps(p.add(j + h)));
+                            _mm256_storeu_ps(p.add(j), _mm256_add_ps(a, b));
+                            _mm256_storeu_ps(p.add(j + h), _mm256_sub_ps(a, b));
+                        }
+                    }
+                    h *= 2;
+                }
             }
         }
+        for b in x.as_chunks_mut::<512>().0 {
+            // SAFETY: AVX2 vérifié au chargement du modèle.
+            unsafe { go(b) };
+        }
     }
-    debug_assert_eq!(x.len() % 512, 0);
+    #[cfg(not(target_arch = "x86_64"))]
     for b in x.as_chunks_mut::<512>().0 {
-        // SAFETY: AVX2 vérifié au chargement du modèle.
-        unsafe { go(b) };
+        let k = 1.0 / 512f32.sqrt();
+        for v in b.iter_mut() {
+            *v *= k;
+        }
+        let mut h = 1;
+        while h < 512 {
+            for i in (0..512).step_by(2 * h) {
+                for j in i..i + h {
+                    let (a, c) = (b[j], b[j + h]);
+                    b[j] = a + c;
+                    b[j + h] = a - c;
+                }
+            }
+            h *= 2;
+        }
     }
 }
 

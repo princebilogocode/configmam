@@ -78,7 +78,7 @@ pub fn soft_menu(resp: &Response, a: &Soft) -> Option<Act> {
         ui.label(RichText::new(&a.name).font(semi(14.0)));
         ui.separator();
         if procs::is_vital(&a.key) {
-            ui.label(RichText::new("Indispensable à Windows,\nil ne peut pas être arrêté.").color(pal(ui).dim));
+            ui.label(RichText::new(format!("Indispensable à {},\nil ne peut pas être arrêté.", if cfg!(windows) { "Windows" } else { "macOS" })).color(pal(ui).dim));
         } else {
             if ui.button("Fermer normalement").clicked() {
                 act = Some(Act::Close(a.key.clone()));
@@ -105,8 +105,7 @@ pub fn soft_menu(resp: &Response, a: &Soft) -> Option<Act> {
 }
 
 fn show_in_explorer(p: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+    crate::win::reveal(p);
 }
 
 fn size(b: u64) -> String {
@@ -401,7 +400,7 @@ impl App {
                     });
                 }
                 StopState::Denied(t) => {
-                    ui.label("Windows protège ces processus. Il faut les droits administrateur :");
+                    ui.label(format!("{} protège ces processus. Il faut des droits administrateur :", if cfg!(windows) { "Windows" } else { "macOS" }));
                     process_list(ui, t);
                     buttons(ui, |ui| {
                         if danger(ui, "Réessayer en administrateur") {
@@ -410,7 +409,7 @@ impl App {
                             background(ctx, move || {
                                 let m = match crate::win::elevated(&procs::to_args(&t)) {
                                     Ok(0) => "Tout est arrêté.".to_owned(),
-                                    Ok(n) => format!("{n} processus résistent. Windows les protège, comme un antivirus."),
+                                    Ok(n) => format!("{n} processus résistent. {} les protège.", if cfg!(windows) { "Windows" } else { "macOS" }),
                                     Err(e) => format!("Arrêt annulé. {e}"),
                                 };
                                 lock(&s).state = StopState::Done(m);
@@ -448,7 +447,7 @@ impl App {
             match &mut g.step {
                 Step::Ask => {
                     if g.prog.is_store() {
-                        ui.label("Windows retire l'application et ses données.");
+                        ui.label("Le magasin retire l'application et ses données.");
                     } else {
                         choice(ui, &mut g.deep, false, "Désinstaller", "Lance le désinstalleur officiel du logiciel.");
                         if !g.prog.is_self() {
@@ -457,7 +456,11 @@ impl App {
                                 &mut g.deep,
                                 true,
                                 "Désinstaller en profondeur",
-                                "Puis cherche ses dossiers, données, raccourcis et entrées du registre. Tu vois la liste avant toute suppression.",
+                                if cfg!(windows) {
+                                    "Puis cherche ses dossiers, données, raccourcis et entrées du registre. Tu vois la liste avant toute suppression."
+                                } else {
+                                    "Puis cherche ses dossiers, données et agents de démarrage. Tu vois la liste avant toute suppression."
+                                },
                             );
                         }
                     }
@@ -483,7 +486,7 @@ impl App {
                     });
                 }
                 Step::Scanning => {
-                    ui.label("Recherche des dossiers, raccourcis et entrées du registre restants");
+                    ui.label(if cfg!(windows) { "Recherche des dossiers, raccourcis et entrées du registre restants" } else { "Recherche des dossiers, préférences et agents de démarrage restants" });
                 }
                 Step::Pick(items) => {
                     let n = items.iter().filter(|i| i.1).count();
@@ -492,7 +495,7 @@ impl App {
                     ui.add_space(4.0);
                     ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        for (name, group) in [("Dossiers et fichiers", [Kind::Dir, Kind::File]), ("Registre", [Kind::Key, Kind::Value])] {
+                        for (name, group) in [("Dossiers et fichiers", [Kind::Dir, Kind::File]), (if cfg!(windows) { "Registre" } else { "Préférences et agents" }, [Kind::Key, Kind::Value])] {
                             if !items.iter().any(|i| group.contains(&i.0.kind)) {
                                 continue;
                             }
@@ -507,7 +510,7 @@ impl App {
                     if !g.bin {
                         ui.label(RichText::new("Les fichiers seront effacés définitivement.").color(p.warn));
                     }
-                    ui.label(RichText::new("Le registre est sauvegardé avant d'être modifié. Le logiciel est arrêté s'il tourne encore.").color(p.dim).size(13.0));
+                    ui.label(RichText::new(if cfg!(windows) { "Le registre est sauvegardé avant d'être modifié. Le logiciel est arrêté s'il tourne encore." } else { "Les préférences et agents sont sauvegardés avant d'être modifiés. Le logiciel est arrêté s'il tourne encore." }).color(p.dim).size(13.0));
                     let (bin, chosen): (bool, Vec<Item>) = (g.bin, items.iter().filter(|i| i.1).map(|i| i.0.clone()).collect());
                     buttons(ui, |ui| {
                         ui.add_enabled_ui(n > 0, |ui| {
@@ -546,7 +549,7 @@ impl App {
                 Step::Done(t, backup) => {
                     ui.label(t.as_str());
                     if let Some(b) = backup
-                        && ui.link("Voir la sauvegarde du registre").clicked()
+                        && ui.link(if cfg!(windows) { "Voir la sauvegarde du registre" } else { "Voir la sauvegarde" }).clicked()
                     {
                         show_in_explorer(b);
                     }

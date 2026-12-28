@@ -6,6 +6,7 @@
 
 use crate::math::{rms_norm, silu_mul};
 use crate::pool::{Out, Pool};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Largeur d'une tête, clés et valeurs.
@@ -189,6 +190,7 @@ impl Delta {
 /// Seuls les `keep` premiers tokens modifient le tableau. `y` reçoit les réponses des tokens après les `mute` premiers.
 /// # Safety
 /// AVX2 et FMA présents, `s` de 128 lignes de 128.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn sweep(s: &mut [f32], turns: &[Turn], keep: usize, y: &mut [[f32; S]], mute: usize) {
     unsafe {
@@ -224,6 +226,7 @@ unsafe fn sweep(s: &mut [f32], turns: &[Turn], keep: usize, y: &mut [[f32; S]], 
 
 /// Deux produits scalaires avec la même ligne.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dots(p: *const f32, k: &[f32; S], q: &[f32; S]) -> (f32, f32) {
     unsafe {
@@ -241,6 +244,47 @@ unsafe fn dots(p: *const f32, k: &[f32; S], q: &[f32; S]) -> (f32, f32) {
         let t = _mm_hadd_ps(t, t);
         (_mm_cvtss_f32(t), _mm_cvtss_f32(_mm_shuffle_ps::<1>(t, t)))
     }
+}
+
+/// La même suite d'opérations, scalaire, pour les machines sans AVX2.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn sweep(s: &mut [f32], turns: &[Turn], keep: usize, y: &mut [[f32; S]], mute: usize) {
+    unsafe {
+        let root = 1.0 / (S as f32).sqrt();
+        let mut spare = [0f32; S];
+        for (j, r) in s.chunks_exact_mut(S).enumerate() {
+            let mut p = r.as_mut_ptr();
+            for (i, t) in turns.iter().enumerate() {
+                let to = if i < keep { p } else { spare.as_mut_ptr() };
+                let (sk, sq) = match t.q {
+                    Some(q) => dots(p, t.k, q),
+                    None => (dots(p, t.k, t.k).0, 0.0),
+                };
+                let d = (t.v[j] - t.g * sk) * t.b;
+                if i >= mute {
+                    y[i - mute][j] = (t.g * sq + d * t.kq) * root;
+                }
+                if i < keep || i + 1 < turns.len() {
+                    for k in 0..S {
+                        *to.add(k) = *p.add(k) * t.g + d * t.k[k];
+                    }
+                }
+                p = to;
+            }
+        }
+    }
+}
+
+/// Produit scalaire double, version scalaire.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn dots(p: *const f32, k: &[f32; S], q: &[f32; S]) -> (f32, f32) {
+    let (mut a, mut b) = (0f32, 0f32);
+    for i in 0..S {
+        let x = unsafe { *p.add(i) };
+        a += x * k[i];
+        b += x * q[i];
+    }
+    (a, b)
 }
 
 #[cfg(test)]

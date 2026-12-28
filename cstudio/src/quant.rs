@@ -1,6 +1,7 @@
 //! Formats de poids GGUF et produits scalaires AVX2.
 //! Dispositions des blocs : ggml (MIT). Le calcul est écrit ici.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -133,9 +134,16 @@ impl Input {
                 }
             }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        if !matches!(ty, Ty::F32 | Ty::F16 | Ty::BF16) {
+            // Les produits scalaires portables décodent les poids et s'appuient sur l'entrée d'origine.
+            self.f.clear();
+            self.f.extend_from_slice(x);
+        }
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
     unsafe {
@@ -176,11 +184,13 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 unsafe fn half(p: *const u8) -> f32 {
     unsafe { _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(p.cast::<u16>().read_unaligned() as i32))) }
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum(v: __m256) -> f32 {
     let q = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -189,6 +199,7 @@ unsafe fn hsum(v: __m256) -> f32 {
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn load(p: *const u8) -> __m256i {
     unsafe { _mm256_loadu_si256(p.cast()) }
@@ -196,6 +207,7 @@ unsafe fn load(p: *const u8) -> __m256i {
 
 /// Deux échelles i16, une par moitié de 128 bits.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn two(a: i32, b: i32) -> __m256i {
     _mm256_set_m128i(_mm_set1_epi16(b as i16), _mm_set1_epi16(a as i16))
@@ -203,6 +215,7 @@ unsafe fn two(a: i32, b: i32) -> __m256i {
 
 /// 32 bits -> 32 octets valant 0 ou 0xFF.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn spread(bits: u32) -> __m256i {
     let v = _mm256_shuffle_epi8(
@@ -229,6 +242,7 @@ fn scales6(s: &[u8]) -> ([u8; 8], [u8; 8]) {
 /// Produit scalaire d'une ligne `w` au format `ty` avec l'entrée préparée.
 /// # Safety
 /// AVX2, FMA et F16C présents ; `w` contient `ty.row_bytes(n)` octets ; `x` préparé pour `ty`.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
     unsafe {
@@ -259,6 +273,7 @@ pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
 
 /// # Safety
 /// AVX2 et FMA présents, `n` valeurs lisibles des deux côtés.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
     unsafe {
@@ -280,6 +295,7 @@ pub unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
 
 /// # Safety
 /// AVX2, FMA et F16C présents, `n` valeurs lisibles des deux côtés.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_f16(a: *const u16, b: *const f32, n: usize) -> f32 {
     unsafe {
@@ -302,6 +318,7 @@ pub unsafe fn dot_f16(a: *const u16, b: *const f32, n: usize) -> f32 {
 /// `y += k * a`, avec `a` en demi-précision.
 /// # Safety
 /// AVX2, FMA et F16C présents, `y.len()` valeurs lisibles dans `a`.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn axpy_f16(y: &mut [f32], k: f32, a: *const u16) {
     unsafe {
@@ -323,6 +340,7 @@ pub unsafe fn axpy_f16(y: &mut [f32], k: f32, a: *const u16) {
 
 /// # Safety
 /// F16C présent.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c")]
 pub unsafe fn to_f16(x: &[f32], out: *mut u16) {
     unsafe {
@@ -341,6 +359,7 @@ pub unsafe fn to_f16(x: &[f32], out: *mut u16) {
 }
 
 /// Blocs de 32 : `K` vaut 0 pour Q4_0, 5 pour Q5_0, 8 pour Q8_0.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_32<const N: usize, const K: u8>(mut w: *const u8, x: [&Input; N], nb: usize) -> [f32; N] {
     unsafe {
@@ -378,6 +397,7 @@ unsafe fn dot_32<const N: usize, const K: u8>(mut w: *const u8, x: [&Input; N], 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q2k(mut w: *const u8, x: &Input, nb: usize) -> f32 {
     unsafe {
@@ -416,6 +436,7 @@ fn scales_q3(s: &[u8]) -> [i32; 16] {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q3k(mut w: *const u8, x: &Input, nb: usize) -> f32 {
     unsafe {
@@ -508,6 +529,7 @@ fn half_up(v: f32) -> (u16, f32) {
 
 /// Échelles et minimums 6 bits, en i16 : (échelles répétées dans les deux moitiés, minimums).
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn scales_vec(p: *const u8) -> (__m256i, __m128i) {
     unsafe {
@@ -527,12 +549,14 @@ unsafe fn scales_vec(p: *const u8) -> (__m256i, __m128i) {
 
 /// Copie l'échelle numéro `k` dans les 16 cases.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn pick_scale(sc: __m256i, k: usize) -> __m256i {
     _mm256_shuffle_epi8(sc, _mm256_set1_epi16((2 * k as i16) | (2 * k as i16 + 1) << 8))
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum4(q: __m128) -> f32 {
     let q = _mm_add_ps(q, _mm_movehl_ps(q, q));
@@ -540,6 +564,7 @@ unsafe fn hsum4(q: __m128) -> f32 {
 }
 
 /// Une ligne contre `N` vecteurs : les poids ne sont décodés qu'une fois.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q45k<const N: usize, const FIVE: bool>(mut w: *const u8, x: [&Input; N], nb: usize) -> [f32; N] {
     unsafe {
@@ -587,6 +612,7 @@ unsafe fn dot_q45k<const N: usize, const FIVE: bool>(mut w: *const u8, x: [&Inpu
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q6k<const N: usize>(mut w: *const u8, x: [&Input; N], nb: usize) -> [f32; N] {
     unsafe {
@@ -637,6 +663,7 @@ unsafe fn dot_q6k<const N: usize>(mut w: *const u8, x: [&Input; N], nb: usize) -
 /// # Safety
 /// Comme [`dot`], pour chaque vecteur.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_n<const N: usize>(ty: Ty, w: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     unsafe {
@@ -656,11 +683,13 @@ pub unsafe fn dot_n<const N: usize>(ty: Ty, w: *const u8, x: [&Input; N], n: usi
 /// Produit avec un expert en deux couches ; `detail` nul : l'ébauche seule.
 /// # Safety
 /// AVX2, FMA, F16C ; `n / 256` blocs lisibles dans chaque couche ; `x` préparés pour un format K.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_layers<const N: usize>(w: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     unsafe { if detail.is_null() { layers::<N, false>(w, w, x, n) } else { layers::<N, true>(w, detail, x, n) } }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn layers<const N: usize, const FULL: bool>(mut w: *const u8, mut detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     unsafe {
@@ -725,6 +754,7 @@ fn mx_scale(e: u8) -> f32 {
 }
 
 /// Table des 16 codes décalés de `up` pour être positifs, comme le demande la multiplication d'octets.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn mx_table(t: [i8; 16], up: i8) -> __m256i {
     let t = t.map(|v| v + up);
@@ -733,11 +763,13 @@ fn mx_table(t: [i8; 16], up: i8) -> __m256i {
 }
 
 /// Blocs traités à la suite, au plus : une ligne de 8192 valeurs.
+#[cfg(target_arch = "x86_64")]
 const MX_RUN: usize = 256;
 
 /// Prépare une ligne : l'échelle de chaque bloc pour chaque entrée, et ce que le décalage des poids a ajouté.
 /// `exp` : un exposant par bloc, lisible jusqu'au multiple de 8 suivant.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mx_scales<const N: usize>(exp: *const u8, from: usize, nb: usize, x: &[&Input; N], k: &mut [[f32; MX_RUN]; N]) -> [f32; N] {
     unsafe {
@@ -758,6 +790,7 @@ unsafe fn mx_scales<const N: usize>(exp: *const u8, from: usize, nb: usize, x: &
 
 /// Un bloc de 32 poids décalés contre chaque entrée, ajouté à `acc`.
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mx_block<const N: usize>(q: __m256i, at: usize, b: usize, x: &[&Input; N], k: &[[f32; MX_RUN]; N], acc: &mut [__m256; N]) {
     unsafe {
@@ -769,6 +802,7 @@ unsafe fn mx_block<const N: usize>(q: __m256i, at: usize, b: usize, x: &[&Input;
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_mx<const N: usize>(w: *const u8, x: [&Input; N], nb: usize) -> [f32; N] {
     unsafe {
@@ -845,11 +879,13 @@ pub fn join_mx(sk: &[u8], de: &[u8], n: usize, w: &mut [u8]) {
 /// Produit avec une ligne MXFP4 en deux couches ; `detail` nul : l'ébauche seule.
 /// # Safety
 /// AVX2 et FMA ; tailles de [`mx_row`] lisibles ; `n` multiple de 64 ; `x` préparés pour MXFP4.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_mx_layers<const N: usize>(sk: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     unsafe { if detail.is_null() { mx_layers::<N, false>(sk, sk, x, n) } else { mx_layers::<N, true>(sk, detail, x, n) } }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mx_layers<const N: usize, const FULL: bool>(sk: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     unsafe {
@@ -960,6 +996,7 @@ pub fn decode(ty: Ty, w: &[u8], out: &mut [f32]) {
 }
 
 /// Comme [`decode`], en vectoriel pour les formats du son et de l'image.
+#[cfg(target_arch = "x86_64")]
 pub fn decode_fast(ty: Ty, w: &[u8], out: &mut [f32]) {
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn go(ty: Ty, w: &[u8], out: &mut [f32]) {
@@ -995,6 +1032,7 @@ pub fn decode_fast(ty: Ty, w: &[u8], out: &mut [f32]) {
 }
 
 /// Range une ligne en Q8_0.
+#[cfg(target_arch = "x86_64")]
 pub fn encode_q8(x: &[f32], out: &mut [u8]) {
     let mut q = [0i8; 32];
     for (x, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
@@ -1008,6 +1046,244 @@ pub fn encode_q8(x: &[f32], out: &mut [u8]) {
     }
 }
 
+
+/// Sur une puce sans AVX2 (Apple Silicon), le décodage exact sert de version rapide.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn decode_fast(ty: Ty, w: &[u8], out: &mut [f32]) {
+    decode(ty, w, out);
+}
+
+/// Sur une puce sans AVX2, la quantification reste scalaire.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn encode_q8(x: &[f32], out: &mut [u8]) {
+    let mut q = [0i8; 32];
+    for (x, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+        // SAFETY: 32 valeurs et une échelle.
+        let d = unsafe { quantize(x, &mut q) };
+        o[..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+        o[2..].iter_mut().zip(q).for_each(|(o, q)| *o = q as u8);
+    }
+}
+
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
+    let max = x.iter().fold(0f32, |a, &b| a.max(b.abs()));
+    if max == 0.0 {
+        q.fill(0);
+        return 0.0;
+    }
+    let k = 127.0 / max;
+    for (o, &v) in q.iter_mut().zip(x) {
+        *o = (v * k).round().clamp(-127.0, 127.0) as i8;
+    }
+    max / 127.0
+}
+
+/// Conversion f32 vers demi-précision, arrondie au plus proche pair.
+#[cfg(not(target_arch = "x86_64"))]
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // infini, ou NaN avec une charge utile non nulle
+        return sign | 0x7c00 | ((mant >> 13) as u16) | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 112; // biais 127 -> 15
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1u32 << shift) - 1);
+        let mut h = m >> shift;
+        if rem > half || (rem == half && (h & 1) != 0) {
+            h += 1;
+        }
+        return sign | h as u16;
+    }
+    let mut m = (mant >> 13) as u16;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (m & 1) != 0) {
+        m += 1;
+    }
+    let mut e = e;
+    if m >= 0x400 {
+        m = 0;
+        e += 1;
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | ((e as u16) << 10) | m
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
+    let mut r = 0f32;
+    for i in 0..n {
+        unsafe {
+            r += a.add(i).read_unaligned() * b.add(i).read_unaligned();
+        }
+    }
+    r
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn dot_f16(a: *const u16, b: *const f32, n: usize) -> f32 {
+    let mut r = 0f32;
+    for i in 0..n {
+        unsafe {
+            r += f16_to_f32(a.add(i).read_unaligned()) * b.add(i).read_unaligned();
+        }
+    }
+    r
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn axpy_f16(y: &mut [f32], k: f32, a: *const u16) {
+    for (i, y) in y.iter_mut().enumerate() {
+        unsafe {
+            *y += k * f16_to_f32(a.add(i).read_unaligned());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn to_f16(x: &[f32], out: *mut u16) {
+    for (i, &v) in x.iter().enumerate() {
+        unsafe {
+            out.add(i).write(f32_to_f16(v));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
+    match ty {
+        Ty::F32 => unsafe { dot_f32(w.cast(), x.f.as_ptr(), n) },
+        Ty::F16 => unsafe { dot_f16(w.cast(), x.f.as_ptr(), n) },
+        Ty::BF16 => {
+            let mut r = 0f32;
+            for i in 0..n {
+                unsafe {
+                    r += f32::from_bits((w.cast::<u16>().add(i).read_unaligned() as u32) << 16) * x.f[i];
+                }
+            }
+            r
+        }
+        Ty::T2 | Ty::T3 => unreachable!("passe par tern::mul"),
+        _ => {
+            let (v, size) = ty.block();
+            let data = unsafe { std::slice::from_raw_parts(w, ty.row_bytes(n)) };
+            let mut tmp = [0f32; 256];
+            let mut r = 0f32;
+            for (bi, block) in data.chunks_exact(size).enumerate() {
+                decode(ty, block, &mut tmp[..v]);
+                for i in 0..v {
+                    r += tmp[i] * x.f[bi * v + i];
+                }
+            }
+            r
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn dot_n<const N: usize>(ty: Ty, w: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    if matches!(ty, Ty::F32 | Ty::F16 | Ty::BF16) {
+        let mut r = [0f32; N];
+        for c in 0..N {
+            r[c] = unsafe { dot(ty, w, x[c], n) };
+        }
+        return r;
+    }
+    if matches!(ty, Ty::T2 | Ty::T3) {
+        unreachable!("passe par tern::mul");
+    }
+    let (v, size) = ty.block();
+    let data = unsafe { std::slice::from_raw_parts(w, ty.row_bytes(n)) };
+    let mut tmp = [0f32; 256];
+    let mut r = [0f32; N];
+    for (bi, block) in data.chunks_exact(size).enumerate() {
+        decode(ty, block, &mut tmp[..v]);
+        for c in 0..N {
+            for i in 0..v {
+                r[c] += tmp[i] * x[c].f[bi * v + i];
+            }
+        }
+    }
+    r
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn dot_layers<const N: usize>(w: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    let full = !detail.is_null();
+    let mut r = [0f32; N];
+    for b in 0..n / 256 {
+        let sk = unsafe { std::slice::from_raw_parts(w.add(b * SKETCH), SKETCH) };
+        let de = full.then(|| unsafe { std::slice::from_raw_parts(detail.add(b * DETAIL), DETAIL) });
+        let (sc, mn) = scales6(&sk[4..16]);
+        let d = f16_to_f32(u16::from_le_bytes([sk[0], sk[1]]));
+        let dm = f16_to_f32(u16::from_le_bytes([sk[2], sk[3]]));
+        for i in 0..256 {
+            let at = i / 128 * 32 + i % 32;
+            let sh = i % 128 / 32 * 2;
+            let hi = ((sk[16 + at] >> sh) & 3) as f32;
+            let q = match de {
+                Some(de) => hi * 4.0 + ((de[at] >> sh) & 3) as f32,
+                // Le détail absent : milieu de l'intervalle caché, comme le fait la version vectorielle.
+                None => hi * 4.0 + 1.5,
+            };
+            let weight = d * sc[i / 32] as f32 * q - dm * mn[i / 32] as f32;
+            let at = b * 256 + i;
+            for c in 0..N {
+                r[c] += weight * x[c].f[at];
+            }
+        }
+    }
+    r
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn dot_mx_layers<const N: usize>(sk: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    let nb = n / 32;
+    let sketch = unsafe { std::slice::from_raw_parts(sk, nb * 9) };
+    let de = (!detail.is_null()).then(|| unsafe { std::slice::from_raw_parts(detail, nb * 8) });
+    let mut r = [0f32; N];
+    let mut at = 0;
+    while at < n {
+        let step = if n - at >= 128 { 32 } else { 16 };
+        for j in 0..step {
+            let hi = sketch[nb + at / 4 + j];
+            let lo = de.map_or(0, |de| de[at / 4 + j]);
+            for k in 0..4 {
+                let i = at + j + k * step;
+                let scale = mx_scale(sketch[i / 32]);
+                let h = (hi >> (k * 2)) & 3;
+                let weight = if de.is_some() {
+                    let code = (h << 2) | ((lo >> (k * 2)) & 3);
+                    scale * MX[code as usize] as f32
+                } else {
+                    // Moyennes des grandeurs de chaque groupe, comme la version vectorielle.
+                    scale * [1.25, 6.0, -1.25, -6.0][h as usize]
+                };
+                for c in 0..N {
+                    r[c] += weight * x[c].f[i];
+                }
+            }
+        }
+        at += step * 4;
+    }
+    r
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -408,6 +408,7 @@ pub fn read_block(f: &Direct, at: u64, len: usize) -> Result<(Region, usize), St
 impl Model {
     /// `g` décrit le modèle ; `experts` est fourni pour les MoE, dont les poids vivent ailleurs.
     pub fn load(g: &Gguf, files: &[&Path], experts: Option<Experts>, threads: usize) -> Result<Model, String> {
+        #[cfg(target_arch = "x86_64")]
         if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") || !is_x86_feature_detected!("f16c") {
             return Err("ce processeur est trop ancien pour le moteur CStudio (AVX2 absent)".into());
         }
@@ -422,7 +423,12 @@ impl Model {
                 let (ins, outs) = (t.dims[0], t.len() / t.dims[0]);
                 let ty = Ty::T2;
                 let bad = || format!("poids à trois valeurs d'une forme non gérée ({n})");
+                #[cfg(target_arch = "x86_64")]
                 if ins % 128 != 0 || !is_x86_feature_detected!("bmi2") {
+                    return Err(bad());
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                if ins % 128 != 0 {
                     return Err(bad());
                 }
                 let (r, at) = read_block(&direct[t.file], t.offset, crate::tern::source_row(ins, t.raw == 142) * outs)?;

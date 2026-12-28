@@ -193,7 +193,7 @@ fn open_path(p: &Path) {
     let _ = crate::win::open(&p.to_string_lossy(), "", false);
 }
 fn show_in_folder(p: &Path) {
-    let _ = crate::win::open("explorer.exe", &format!("/select,\"{}\"", p.display()), false);
+    crate::win::reveal(p);
 }
 
 pub fn small(ui: &mut Ui, t: impl Into<String>, c: Color32) -> Response {

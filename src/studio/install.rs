@@ -102,7 +102,7 @@ pub fn present(l: Option<&ai::Local>) -> [bool; 3] {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
+    crate::win::home()
 }
 
 /// Dossier des modèles de LM Studio : celui de ses réglages, sinon celui par défaut.
@@ -228,8 +228,29 @@ fn ollama_pull(t: &Ticket, id: &str) -> Result<(), String> {
     t.note("Téléchargement par Ollama");
     let up = || call(11434, "GET", "/api/version", None, Duration::from_secs(2)).is_ok();
     if !up() {
-        let exe = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Programs\Ollama\ollama.exe");
-        let _ = win::hidden(if exe.is_file() { exe } else { "ollama".into() }).arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        #[cfg(windows)]
+        {
+            let exe = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Programs\Ollama\ollama.exe");
+            let _ = win::hidden(if exe.is_file() { exe } else { "ollama".into() }).arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // L'application Ollama démarre son serveur ; la version Homebrew lance `ollama serve`.
+            let brew = ["/opt/homebrew/bin/ollama", "/usr/local/bin/ollama"].into_iter().map(PathBuf::from).find(|p| p.is_file());
+            let mut c = match brew {
+                Some(b) => {
+                    let mut c = win::hidden(b);
+                    c.arg("serve");
+                    c
+                }
+                None => {
+                    let mut c = win::hidden("/usr/bin/open");
+                    c.args(["-a", "Ollama"]);
+                    c
+                }
+            };
+            let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        }
         let s = Instant::now();
         while !up() {
             if s.elapsed() > Duration::from_secs(20) || t.stopped() {

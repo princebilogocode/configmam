@@ -8,7 +8,9 @@ use cstudio::os;
 use std::process::Child;
 use std::sync::atomic::AtomicU32;
 use std::thread::JoinHandle;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::*;
+#[cfg(windows)]
 use windows::core::HSTRING;
 
 /// Échantillons par seconde de nos enregistrements : la qualité que le nettoyage attend.
@@ -98,6 +100,7 @@ impl Mic {
     }
 }
 
+#[cfg(windows)]
 fn format(rate: u32) -> WAVEFORMATEX {
     WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 1, nSamplesPerSec: rate, nAvgBytesPerSec: rate * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 }
 }
@@ -115,6 +118,7 @@ fn capture(stop: &AtomicBool, level: &AtomicU32) -> Result<Vec<f32>, String> {
 }
 
 /// Donne le son du micro par blocs de 50 ms, jusqu'à `stop` ou tant que `keep` rend vrai.
+#[cfg(windows)]
 pub(super) fn record(stop: &AtomicBool, level: &AtomicU32, keep: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), String> {
     const N: usize = RATE as usize / 20;
     // Essais : un son enregistré tient lieu de micro, deux fois, puis le silence.
@@ -172,17 +176,122 @@ pub(super) fn record(stop: &AtomicBool, level: &AtomicU32, keep: &mut dyn FnMut(
     Ok(())
 }
 
+/// Micro sur macOS (CoreAudio via cpal) : blocs mono de 50 ms à 48 kHz, comme sous Windows.
+#[cfg(target_os = "macos")]
+pub(super) fn record(stop: &AtomicBool, level: &AtomicU32, keep: &mut dyn FnMut(&[f32]) -> bool) -> Result<(), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::Mutex;
+
+    const N: usize = RATE as usize / 20;
+    #[cfg(debug_assertions)]
+    if let Some(f) = std::env::var_os("CONFIGMAM_MICRO") {
+        static USED: AtomicU32 = AtomicU32::new(0);
+        let mut x = if USED.fetch_add(1, Relaxed) >= 2 { vec![] } else { decode(Path::new(&f), RATE, LONGEST)? };
+        x.resize(x.len() + RATE as usize * 600, 0.0);
+        for b in x.chunks(N) {
+            std::thread::sleep(Duration::from_millis(50));
+            level.store(b.iter().fold(0f32, |a, v| a.max(v.abs())).to_bits(), Relaxed);
+            if stop.load(Relaxed) || !keep(b) {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or("Aucun micro disponible. Autorise l'accès au microphone dans Réglages Système, Confidentialité et sécurité, Microphone.")?;
+    let default = device.default_input_config().map_err(|e| format!("Aucun micro disponible : {e}"))?;
+    // macOS accepte presque toujours 48 kHz ; sinon on rééchantillonne par morceaux.
+    let mut chosen: Option<(cpal::StreamConfig, cpal::SampleFormat)> = None;
+    if let Ok(ranges) = device.supported_input_configs() {
+        for r in ranges {
+            if r.min_sample_rate().0 <= RATE && RATE <= r.max_sample_rate().0 {
+                chosen = Some((r.with_sample_rate(cpal::SampleRate(RATE)).into(), r.sample_format()));
+                if r.sample_format() == cpal::SampleFormat::F32 {
+                    break;
+                }
+            }
+        }
+    }
+    let (config, format) = chosen.unwrap_or_else(|| {
+        let f = default.sample_format();
+        (default.into(), f)
+    });
+    let channels = config.channels as usize;
+    let device_rate = config.sample_rate.0;
+    let shared: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let sh = shared.clone();
+    let err = |_e| {};
+    let stream = match format {
+        cpal::SampleFormat::F32 => device.build_input_stream(&config, move |d: &[f32], _: &cpal::InputCallbackInfo| push_frames(d, channels, &sh), err, None),
+        cpal::SampleFormat::I16 => device.build_input_stream(&config, move |d: &[i16], _: &cpal::InputCallbackInfo| push_frames(d, channels, &sh), err, None),
+        cpal::SampleFormat::U16 => device.build_input_stream(&config, move |d: &[u16], _: &cpal::InputCallbackInfo| push_frames(d, channels, &sh), err, None),
+        cpal::SampleFormat::I32 => device.build_input_stream(&config, move |d: &[i32], _: &cpal::InputCallbackInfo| push_frames(d, channels, &sh), err, None),
+        f => return Err(format!("Format de micro non géré par configmam ({f}).")),
+    }
+    .map_err(|e| format!("Le micro n'a pas pu s'ouvrir : {e}"))?;
+    stream.play().map_err(|e| format!("Le micro n'a pas pu démarrer : {e}"))?;
+
+    fn push_frames<T>(data: &[T], channels: usize, sh: &Arc<std::sync::Mutex<Vec<f32>>>)
+    where
+        T: cpal::SizedSample + cpal::Sample,
+        f32: cpal::FromSample<T>,
+    {
+        let mut g = sh.lock().unwrap_or_else(|e| e.into_inner());
+        for frame in data.chunks(channels.max(1)) {
+            let mut sum = 0.0f32;
+            for x in frame {
+                sum += x.to_sample::<f32>();
+            }
+            g.push(sum / frame.len().max(1) as f32);
+        }
+    }
+
+    let mut dev_pending: Vec<f32> = Vec::new();
+    let mut ready: Vec<f32> = Vec::new();
+    while !stop.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(15));
+        let mut fresh = Vec::new();
+        std::mem::swap(&mut fresh, &mut *shared.lock().unwrap_or_else(|e| e.into_inner()));
+        if device_rate == RATE {
+            ready.extend_from_slice(&fresh);
+        } else {
+            dev_pending.extend_from_slice(&fresh);
+            let step = (device_rate / 10) as usize;
+            if dev_pending.len() >= step {
+                let mut part = resample(&dev_pending, device_rate, RATE);
+                dev_pending.clear();
+                ready.append(&mut part);
+            }
+        }
+        while ready.len() >= N {
+            let block: Vec<f32> = ready.drain(..N).collect();
+            let peak = block.iter().fold(0f32, |a, v| a.max(v.abs()));
+            level.store(peak.to_bits(), Relaxed);
+            if !keep(&block) {
+                drop(stream);
+                return Ok(());
+            }
+        }
+    }
+    drop(stream);
+    Ok(())
+}
+
 // ---------------------------------------------------------------- lecture en direct
 
 /// Sortie son alimentée par morceaux.
+#[cfg(windows)]
 pub(super) struct Player {
     h: HWAVEOUT,
     #[expect(clippy::vec_box, reason = "Windows garde l'adresse de chaque en-tête")]
     queue: Vec<Box<(WAVEHDR, Vec<i16>)>>,
 }
 // SAFETY: une sortie son s'utilise depuis n'importe quel fil, un seul à la fois ici.
+#[cfg(windows)]
 unsafe impl Send for Player {}
 
+#[cfg(windows)]
 impl Player {
     const HEAD: u32 = size_of::<WAVEHDR>() as u32;
     pub(super) fn open(rate: u32) -> Option<Player> {
@@ -224,6 +333,7 @@ impl Player {
         self.queue.is_empty()
     }
 }
+#[cfg(windows)]
 impl Drop for Player {
     fn drop(&mut self) {
         // SAFETY: après waveOutReset, Windows n'utilise plus aucun tampon.
@@ -234,6 +344,68 @@ impl Drop for Player {
     }
 }
 
+/// Sortie son sur macOS (CoreAudio via cpal), alimentée par morceaux.
+#[cfg(target_os = "macos")]
+pub(super) struct Player {
+    _stream: cpal::Stream,
+    queue: Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>,
+    from: u32,
+    to: u32,
+}
+// SAFETY: la sortie reste sur le fil qui l'a créée ; un seul fil s'en sert à la fois.
+#[cfg(target_os = "macos")]
+unsafe impl Send for Player {}
+
+#[cfg(target_os = "macos")]
+impl Player {
+    pub(super) fn open(rate: u32) -> Option<Player> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let host = cpal::default_host();
+        let device = host.default_output_device()?;
+        let default = device.default_output_config().ok()?;
+        let format = default.sample_format();
+        let to = default.sample_rate().0;
+        let config: cpal::StreamConfig = default.into();
+        let channels = config.channels as usize;
+        let queue: Arc<std::sync::Mutex<std::collections::VecDeque<f32>>> = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let q = queue.clone();
+        let err = |_e| {};
+        fn fill<T>(data: &mut [T], channels: usize, q: &Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>)
+        where
+            T: cpal::SizedSample + cpal::Sample,
+            T: cpal::FromSample<f32>,
+        {
+            let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+            for frame in data.chunks_mut(channels.max(1)) {
+                let s = g.pop_front().unwrap_or(0.0);
+                let v = T::from_sample(s);
+                for x in frame {
+                    *x = v;
+                }
+            }
+        }
+        let stream = match format {
+            cpal::SampleFormat::F32 => device.build_output_stream(&config, move |d: &mut [f32], _: &cpal::OutputCallbackInfo| fill(d, channels, &q), err, None),
+            cpal::SampleFormat::I16 => device.build_output_stream(&config, move |d: &mut [i16], _: &cpal::OutputCallbackInfo| fill(d, channels, &q), err, None),
+            cpal::SampleFormat::U16 => device.build_output_stream(&config, move |d: &mut [u16], _: &cpal::OutputCallbackInfo| fill(d, channels, &q), err, None),
+            _ => return None,
+        }
+        .ok()?;
+        stream.play().ok()?;
+        Some(Player { _stream: stream, queue, from: rate, to })
+    }
+    pub(super) fn push(&mut self, s: Vec<i16>) {
+        let x: Vec<f32> = s.iter().map(|v| *v as f32 / 32768.0).collect();
+        let y = if self.from != self.to { resample(&x, self.from, self.to) } else { x };
+        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        g.extend(y);
+    }
+    /// Rend vrai si tout a été joué.
+    pub(super) fn clear(&mut self) -> bool {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+}
+
 // ---------------------------------------------------------------- moteur
 
 struct Voice {
@@ -241,7 +413,7 @@ struct Voice {
     port: u16,
     key: String,
     used: Instant,
-    _bound: Option<std::os::windows::io::OwnedHandle>,
+    _bound: Option<os::Bound>,
 }
 static ENGINE: Mutex<Option<Voice>> = Mutex::new(None);
 
@@ -437,7 +609,8 @@ pub fn pcm(s: &[f32]) -> Vec<i16> {
     s.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
 }
 
-/// Lit le son d'un fichier audio ou vidéo avec les décodeurs de Windows, en mono, `secs` secondes au plus.
+/// Lit le son d'un fichier audio ou vidéo, en mono, `secs` secondes au plus.
+#[cfg(windows)]
 pub fn decode(path: &Path, rate: u32, secs: f32) -> Result<Vec<f32>, String> {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -483,6 +656,63 @@ pub fn decode(path: &Path, rate: u32, secs: f32) -> Result<Vec<f32>, String> {
         Ok(v) => Ok(v),
         Err(_) => Err("Ce fichier n'a pas pu être lu. Windows ouvre les formats wav, mp3, m4a, flac, wma et mp4.".into()),
     }
+}
+
+/// macOS décode wav, mp3, m4a, aac, flac, aiff et l'audio des vidéos avec CoreAudio (`afconvert`).
+#[cfg(target_os = "macos")]
+pub fn decode(path: &Path, rate: u32, secs: f32) -> Result<Vec<f32>, String> {
+    let tmp = std::env::temp_dir().join(format!("configmam-son-{}-{}.wav", std::process::id(), media::stamp()));
+    let out = std::process::Command::new("/usr/bin/afconvert")
+        .args(["-f", "WAVE", "-d", &format!("LEI16@{rate}"), "-c", "1"])
+        .arg(path)
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let ok = out.is_ok_and(|s| s.success());
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Ce fichier n'a pas pu être lu. macOS ouvre les formats wav, mp3, m4a, aac, flac, aiff et l'audio des vidéos.".into());
+    }
+    let b = std::fs::read(&tmp).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&tmp);
+    let b = b?;
+    let mut pcm: Vec<f32> = Vec::new();
+    // RIFF, puis les morceaux : fmt pour le format, data pour les échantillons.
+    if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        return Err("Ce fichier ne contient aucun son.".into());
+    }
+    let mut i = 12;
+    let (mut bits, mut channels) = (16u16, 1u16);
+    while i + 8 <= b.len() {
+        let id = &b[i..i + 4];
+        let len = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
+        let from = i + 8;
+        let to = (from + len).min(b.len());
+        if id == b"fmt " && to >= from + 16 {
+            channels = u16::from_le_bytes([b[from + 2], b[from + 3]]).max(1);
+            bits = u16::from_le_bytes([b[from + 14], b[from + 15]]);
+        } else if id == b"data" {
+            let data = &b[from..to];
+            match bits {
+                16 => pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect(),
+                8 => pcm = data.iter().map(|x| (*x as f32 - 128.0) / 128.0).collect(),
+                32 => pcm = data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                _ => return Err("Format sonore inattendu.".into()),
+            }
+            break;
+        }
+        i = from + len + (len & 1);
+    }
+    if channels > 1 {
+        pcm = pcm.chunks_exact(channels as usize).map(|c| c.iter().sum::<f32>() / channels as f32).collect();
+    }
+    pcm.truncate((rate as f32 * secs) as usize);
+    if pcm.is_empty() {
+        return Err("Ce fichier ne contient aucun son.".into());
+    }
+    Ok(pcm)
 }
 
 /// Change la cadence par un filtre à fenêtre : une simple interpolation ferait siffler les aigus.

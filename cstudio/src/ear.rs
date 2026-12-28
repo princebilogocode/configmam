@@ -362,8 +362,15 @@ struct Word<'a> {
 }
 
 /// Ce processeur a-t-il les instructions que ce moteur utilise ?
+#[cfg(target_arch = "x86_64")]
 pub fn cpu_ok() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")
+}
+
+/// Sur Apple Silicon, la transcription passe par whisper.cpp, plus rapide que les noyaux scalaires.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn cpu_ok() -> bool {
+    false
 }
 
 impl Ear {

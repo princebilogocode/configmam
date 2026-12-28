@@ -581,6 +581,7 @@ pub fn sketch(f: &Film, seen: Option<std::time::SystemTime>) -> Option<(std::tim
 }
 
 /// Écrit la vidéo en MP4 avec l'encodeur H.264 de Windows.
+#[cfg(windows)]
 fn mp4(f: &Film, fps: u32, out: &Path) -> Result<(), String> {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -635,6 +636,59 @@ fn mp4(f: &Film, fps: u32, out: &Path) -> Result<(), String> {
         }
     };
     write().map_err(|e| format!("Windows n'a pas pu créer le fichier MP4 : {}. Les images sont gardées : reprends pour réessayer.", e.message()))
+}
+
+/// Écrit la vidéo en MP4 (H.264) : avec l'aide AVFoundation livrée, sinon avec ffmpeg.
+#[cfg(target_os = "macos")]
+fn mp4(f: &Film, fps: u32, out: &Path) -> Result<(), String> {
+    let raw = dir().join("film.rgb");
+    let mut helper_error = None;
+    // L'aide est compilée avec l'application et déposée dans un dossier temporaire le temps d'écrire la vidéo.
+    const AIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/configmam-video"));
+    if !AIDE.is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = std::env::temp_dir().join(format!("configmam-video-{}", std::process::id()));
+        if std::fs::write(&helper, AIDE).is_ok() && std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).is_ok() {
+            let run = std::process::Command::new(&helper)
+                .arg(f.size.0.to_string())
+                .arg(f.size.1.to_string())
+                .arg(fps.to_string())
+                .arg(&raw)
+                .arg(out)
+                .stdin(std::process::Stdio::null())
+                .output();
+            let _ = std::fs::remove_file(&helper);
+            match run {
+                Ok(r) if r.status.success() && out.is_file() => return Ok(()),
+                Ok(r) => helper_error = Some(String::from_utf8_lossy(&r.stderr).trim().to_owned()),
+                Err(e) => helper_error = Some(e.to_string()),
+            }
+        }
+    }
+    // Repli : ffmpeg, s'il est installé.
+    let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].into_iter().map(PathBuf::from).find(|p| p.is_file())
+        .or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("ffmpeg")).find(|p| p.is_file())));
+    let Some(ffmpeg) = ffmpeg else {
+        return Err(match helper_error {
+            Some(e) if !e.is_empty() => format!("La vidéo n'a pas pu être écrite : {e}. Les images sont gardées : reprends pour réessayer."),
+            _ => "La vidéo n'a pas pu être écrite : l'aide AVFoundation manque et ffmpeg n'est pas installé. Installe ffmpeg avec « brew install ffmpeg », puis reprends la vidéo : les images calculées sont gardées.".into(),
+        });
+    };
+    let run = std::process::Command::new(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s"])
+        .arg(format!("{}x{}", f.size.0, f.size.1))
+        .args(["-r", &fps.to_string(), "-i"])
+        .arg(&raw)
+        .args(["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+        .arg(out)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("ffmpeg ne démarre pas : {e}"))?;
+    if run.status.success() && out.exists() {
+        Ok(())
+    } else {
+        Err(format!("ffmpeg n'a pas pu créer le fichier MP4 : {}. Les images sont gardées : reprends pour réessayer.", String::from_utf8_lossy(&run.stderr).trim()))
+    }
 }
 
 #[cfg(test)]
@@ -711,5 +765,31 @@ mod tests {
         assert_eq!(c.len(), 300);
         assert!(c[4 * 3 + 2] > 0 || c[5 * 3 + 2] > 0, "le centre reste au centre");
         assert_eq!(&c[..3], &[255, 0, 0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writes_mp4_with_the_helper() {
+        if std::env::var_os("CONFIGMAM_TEST_VIDEO").is_none() {
+            return;
+        }
+        let (w, h, fps) = (160u32, 120u32, 10u32);
+        let f = Film::new("essai", "", (w, h), 20, 1, None);
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let mut raw = Vec::with_capacity((w * h * 3 * 20) as usize);
+        for n in 0..20u32 {
+            for y in 0..h {
+                for x in 0..w {
+                    raw.extend([(x * 255 / w) as u8, (y * 255 / h) as u8, ((n * 9 + x + y) % 255) as u8]);
+                }
+            }
+        }
+        std::fs::write(d.join("film.rgb"), &raw).unwrap();
+        let out = d.join("essai.mp4");
+        mp4(&f, fps, &out).unwrap();
+        assert!(out.metadata().map(|m| m.len() > 1000).unwrap_or(false));
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(d.join("film.rgb"));
     }
 }

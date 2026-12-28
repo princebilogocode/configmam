@@ -1,6 +1,6 @@
 //! Pilote de démonstration, absent de la version livrée. Il sert aux essais et aux captures du README.
 //! CONFIGMAM_ESSAI désigne un fichier : chaque ligne ajoutée est jouée dans l'ordre.
-//! `click x y`, `right x y`, `move x y`, `scroll x y points`, `type texte`, `wait secondes`.
+//! `click x y`, `right x y`, `move x y`, `scroll x y points`, `type texte`, `enter`, `wait secondes`.
 //! Les positions sont en points, depuis le coin de la fenêtre. Seuls les logiciels de VISIBLE sont montrés.
 
 use std::sync::Mutex;
@@ -85,6 +85,14 @@ pub fn inject(ctx: &Context, raw: &mut RawInput) {
         Some("file") => {
             raw.dropped_files.push(std::sync::Arc::new(Given(line[5..].into())));
             end(&mut g);
+        }
+        Some("enter") => {
+            if t >= 0.1 {
+                for pressed in [true, false] {
+                    raw.events.push(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+                }
+                end(&mut g);
+            }
         }
         Some("type") => {
             let text = line[5..].to_owned();

@@ -39,7 +39,7 @@ pub fn install(t: &Ticket, folder: &str, to: &Path, sha: &str) -> Result<(), Str
     let from = sources(folder);
     t.note("Lecture du plan du modèle");
     let p = prepare(&from)?;
-    let mut h = win::Sha::new().ok_or("Windows ne peut pas calculer d'empreinte.")?;
+    let mut h = win::Sha::new().ok_or("Le calcul d'empreinte a échoué.")?;
     h.add(&p.header);
     if !h.end().eq_ignore_ascii_case(sha) {
         return Err("Ce modèle a changé sur Hugging Face : il a été refusé par sécurité.".into());
@@ -78,20 +78,20 @@ pub fn pour(from: &[Source], p: &Plan, to: &Path, step: &mut dyn FnMut(u64, u64)
         h.add(b);
         Some(h.end())
     };
-    let mine = id(&p.header).ok_or("Windows ne peut pas calculer d'empreinte.")?;
+    let mine = id(&p.header).ok_or("Le calcul d'empreinte a échoué.")?;
     let mut done: Vec<String> = std::fs::read_to_string(&log).unwrap_or_default().lines().map(Into::into).collect();
     if done.first() != Some(&mine) || part.metadata().map_or(0, |m| m.len()) != p.total {
         done = vec![mine];
     }
     let f = File::options().read(true).write(true).create(true).truncate(false).open(&part).map_err(err)?;
     f.set_len(p.total).map_err(err)?;
-    std::os::windows::fs::FileExt::seek_write(&f, &p.header, 0).map_err(err)?;
+    cstudio::os::write_at(&f, &p.header, 0).map_err(err)?;
     let total: u64 = from.iter().map(|s| s.size).sum();
     let mut before = 0;
     for (k, s) in from.iter().enumerate() {
         if !done.contains(&s.sha) {
             let mut w = Pour::new(p, k, &f);
-            let mut h = win::Sha::new().ok_or("Windows ne peut pas calculer d'empreinte.")?;
+            let mut h = win::Sha::new().ok_or("Le calcul d'empreinte a échoué.")?;
             let mut n = 0;
             win::stream(&s.url, 0, s.size, &mut |b| {
                 h.add(b);
