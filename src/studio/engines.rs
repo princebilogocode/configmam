@@ -170,8 +170,10 @@ fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Premier lancement : mesure les disques, choisit le plus rapide, puis prend le moteur de la carte.
-pub fn first_run(t: &Ticket, h: &Hw) -> Result<String, String> {
+/// Mesure les disques et choisit le plus rapide pour les modèles, si ce n'est pas déjà fait.
+pub fn choose_home(t: &Ticket, h: &Hw) -> Result<(), String> {
+    static ONE: Mutex<()> = Mutex::new(()); // deux installations lancées ensemble mesureraient mal
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if t.studio.settings().models.as_os_str().is_empty() {
         t.note("Mesure de tes disques");
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -195,6 +197,12 @@ pub fn first_run(t: &Ticket, h: &Hw) -> Result<String, String> {
         std::fs::create_dir_all(&best).map_err(|e| e.to_string())?;
         t.studio.change(|s| (s.models, s.disks) = (best, disks));
     }
+    Ok(())
+}
+
+/// Premier lancement : choisit le disque, puis prend le moteur de la carte.
+pub fn first_run(t: &Ticket, h: &Hw) -> Result<String, String> {
+    choose_home(t, h)?;
     install(t, "llama", h)?;
     Ok("Prêt".into())
 }

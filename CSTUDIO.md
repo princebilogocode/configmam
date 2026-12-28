@@ -10,12 +10,12 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 
 | Moteur | Rôle | Origine |
 |---|---|---|
-| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, et modèles à trois valeurs (Bonsai 2) sur processeur | Notre code |
+| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2) et transcription (Whisper) sur processeur | Notre code |
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
 | **stable-diffusion.cpp** | Création d'images, calcul des vidéos | Binaire officiel, MIT |
 | **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
 | **sa3.cpp** 0.2.9 | Musique et bruitages (Stable Audio 3) | Binaire du projet, MIT |
-| **whisper.cpp** | Transcription | Binaire officiel, MIT |
+| **whisper.cpp** | Transcription, seulement pour les processeurs sans AVX2 | Binaire officiel, MIT |
 
 Les binaires sont téléchargés à la demande, selon la carte (CUDA, Vulkan ou processeur). Versions et empreintes SHA-256 sont figées dans `src/studio/engines.rs`. sherpa-onnx reste en 1.13 : la 2.0 a retiré la conversion du texte en phonèmes, sans laquelle les voix françaises sont muettes.
 
@@ -115,7 +115,19 @@ Bonsai 2 4B (Apache-2.0), quatre fils, processeur seul, PC au calme, cinq demand
 
 gpt-oss-20b (12,1 Go) : 4,3 tokens/s en Équilibré, 5,1 en Rapide.
 
-Conversation à voix haute (Whisper base, Bonsai 2 4B, voix Siwis) : premier son 4,4 s après la fin de la phrase, 11,6 s la première fois. Essai fait avec une question enregistrée, pas avec un vrai micro. Voix clonée (Pocket TTS, français, processeur) : 0,81 à 0,93 fois le temps réel.
+Transcription (`cstudio/src/ear.rs`), quatre fils, processeur seul, ouverture du modèle comprise. Textes français lus par la voix Siwis, avec ou sans souffle ajouté, comparés mot à mot au texte d'origine :
+
+| Modèle | Enregistrements | whisper.cpp | CStudio | Mots faux, whisper.cpp | Mots faux, CStudio |
+|---|---|---|---|---|---|
+| Whisper base, langue à deviner | 6, soit 136 s | 48,0 s | 15,6 s | 56 sur 460 | 53 sur 460 |
+| Whisper small, en français | 3, soit 59 s | 48,4 s | 22,9 s | 12 sur 196 | 12 sur 196 |
+| Whisper large v3 turbo, en français | 2, soit 37 s | 88,3 s | 36,2 s | 1 sur 118 | 1 sur 118 |
+
+- Une question de 3 s, comme dans une conversation : 0,4 s au lieu de 0,95 s avec Whisper base.
+- Pic de mémoire : 139 Mo avec base, 788 Mo avec large v3 turbo.
+- Aucun essai avec de vraies voix ni avec une autre langue que le français.
+
+Conversation à voix haute (Whisper base, Bonsai 2 4B, voix Siwis), mesurée quand whisper.cpp faisait encore l'écoute : premier son 4,4 s après la fin de la phrase, 11,6 s la première fois. Essai fait avec une question enregistrée, pas avec un vrai micro. Voix clonée (Pocket TTS, français, processeur) : 0,81 à 0,93 fois le temps réel.
 
 - La vitesse suit la RAM disponible. Quand d'autres logiciels n'ont laissé que 0,4 à 3 Go au cache, l'ancien Équilibré (0,2) a donné 0,9 à 1,7 token/s. CStudio l'indique alors au-dessus de la discussion.
 - Strata n'a pas été mesuré : cette carte est sous son minimum.

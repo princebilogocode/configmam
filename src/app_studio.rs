@@ -39,6 +39,7 @@ pub struct Desk {
     pub studio: Studio,
     pub view: View,
     started: bool,
+    listed: bool,
     hist: Hist,
     talk: Talk,
     input: String,
@@ -92,6 +93,7 @@ impl Desk {
             studio: Studio::new(ctx),
             view: View::Chat,
             started: false,
+            listed: false,
             talk: Talk::new(),
             input: String::new(),
             joined: vec![],
@@ -310,9 +312,9 @@ impl App {
             let first = s.settings().models.as_os_str().is_empty() || engines::find("llama").is_none();
             if first {
                 self.first_run(h);
-            } else {
-                std::thread::spawn(move || s.refresh());
             }
+            // Même au premier lancement : des modèles peuvent déjà être là.
+            std::thread::spawn(move || s.refresh());
         }
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for f in dropped.into_iter().map(|f| f.path().to_owned()).chain(self.desk.chosen()).filter(|f| f.is_file()) {
@@ -350,6 +352,14 @@ impl App {
             }
         }
         self.history_dialogs(ui.ctx());
+    }
+
+    /// Relève une fois ce que CStudio a déjà installé, pour les pages qui l'affichent sans l'ouvrir.
+    pub fn list_studio(&mut self) {
+        if !std::mem::replace(&mut self.desk.listed, true) {
+            let s = self.desk.studio.clone();
+            std::thread::spawn(move || s.refresh());
+        }
     }
 
     fn first_run(&self, h: &Hw) {
@@ -1244,10 +1254,7 @@ impl App {
         self.asset_card(ui, h, Kind::Voice, "Voix");
         self.asset_card(ui, h, Kind::Clone, "Voix imitée");
         self.asset_card(ui, h, Kind::Music, "Musique et bruitages");
-        ui.horizontal(|ui| {
-            small(ui, "Powered by Stability AI. Gratuit pour un usage personnel ; un usage commercial demande une inscription.", p.dim);
-            ui.hyperlink_to(RichText::new("Lire la licence").size(12.5), media::MUSIC_LICENSE);
-        });
+        super::models_page::music_terms(ui);
         ui.add_space(4.0);
         self.asset_card(ui, h, Kind::Listen, "Transcription");
         self.asset_card(ui, h, Kind::Clean, "Nettoyage");

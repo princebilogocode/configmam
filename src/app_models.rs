@@ -5,6 +5,9 @@ use crate::ai::{Spec, Suits};
 use crate::hf::{self, Quant, Query, Repo};
 use crate::setup::{self, Step};
 use crate::studio::install::{self, Item};
+use crate::studio::media::{self, ASSETS, Asset, Kind};
+use crate::studio::State;
+use super::studio_page::View;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +43,8 @@ struct Line<'a> {
     sub: &'a str,
     fit: Option<&'a Fit>,
     min_vram: f32,
+    /// Remplace la répartition en mémoire, pour les images et les sons.
+    note: &'a str,
     /// Taille inconnue tant que les fichiers ne sont pas lus.
     unknown: bool,
 }
@@ -77,6 +82,7 @@ fn line(ui: &mut Ui, l: &Line, sense: Sense) -> (Response, Option<Rect>) {
         let (l1, l2) = match f.level {
             Level::No if f.min_vram => (format!("Demande {:.0} Go de VRAM", l.min_vram), String::new()),
             Level::No => (format!("Demande {} de mémoire", gb(f.need)), String::new()),
+            _ if !l.note.is_empty() => (l.note.to_owned(), format!("{} de mémoire", gb(f.need))),
             _ if f.free_up > 0.1 => (place(f), format!("Libère {} de RAM avant", gb(f.free_up))),
             _ => (place(f), format!("{} de mémoire", gb(f.need))),
         };
@@ -85,6 +91,28 @@ fn line(ui: &mut Ui, l: &Line, sense: Sense) -> (Response, Option<Rect>) {
     }
     let br = Rect::from_min_size(pos2(r.right() - BTN, r.center().y - 14.0), vec2(BTN, 28.0));
     (resp, Some(br))
+}
+
+/// Le catalogue d'images, de vidéos et de sons de CStudio, du plus à l'aise au plus lourd.
+fn find_assets(q: &str, b: &Budget, hide: bool) -> Vec<(&'static Asset, Level)> {
+    let mut v: Vec<_> = ASSETS
+        .iter()
+        .filter(|a| {
+            let n = format!("{} {} {}", a.name, a.what, a.kind.noun()).to_lowercase();
+            q.split_whitespace().all(|w| n.contains(w))
+        })
+        .map(|a| (a, a.level(b)))
+        .filter(|x| !hide || x.1 > Level::No)
+        .collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v
+}
+
+pub fn music_terms(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Powered by Stability AI. Gratuit pour un usage personnel ; un usage commercial demande une inscription.").size(12.5).color(pal(ui).dim));
+        ui.hyperlink_to(RichText::new("Lire la licence").size(12.5), media::MUSIC_LICENSE);
+    });
 }
 
 fn count(n: u64) -> String {
@@ -328,10 +356,13 @@ impl App {
     fn context_choice(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.set_min_height(31.0);
-            ui.label(RichText::new("Longueur de conversation").color(pal(ui).dim)).on_hover_text(
-                "Nombre de tokens gardés en mémoire. Plus c'est long, plus il faut de mémoire. 8 000 tokens font environ 12 pages.",
-            );
-            segmented(ui, &mut self.ctx_k, &[(4.0, "4K"), (8.0, "8K"), (16.0, "16K"), (32.0, "32K"), (64.0, "64K")]);
+            // Une image ou un son n'a pas de conversation.
+            if self.source == Source::Hugging || self.usage != ai::MEDIA {
+                ui.label(RichText::new("Longueur de conversation").color(pal(ui).dim)).on_hover_text(
+                    "Nombre de tokens gardés en mémoire. Plus c'est long, plus il faut de mémoire. 8 000 tokens font environ 12 pages.",
+                );
+                segmented(ui, &mut self.ctx_k, &[(4.0, "4K"), (8.0, "8K"), (16.0, "16K"), (32.0, "32K"), (64.0, "64K")]);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.checkbox(&mut self.hide, "Seulement ceux qui passent ici");
             });
@@ -368,23 +399,77 @@ impl App {
             self.cache = Cache { key: Some(key), rows: v };
         }
         let rows = std::mem::take(&mut self.cache.rows);
-        ui.label(RichText::new(format!("{} modèle{}", rows.len(), if rows.len() > 1 { "s" } else { "" })).color(p.dim).size(13.0));
+        let assets = if self.usage == 0 || self.usage == ai::MEDIA { find_assets(&q, b, self.hide) } else { Vec::new() };
+        let n = rows.len() + assets.len();
+        ui.label(RichText::new(format!("{n} modèle{}", if n > 1 { "s" } else { "" })).color(p.dim).size(13.0));
         ui.spacing_mut().item_spacing.y = 0.0;
         for (m, f) in &rows {
             let tool = match m.tool {
                 Tool::Ollama => "Ollama",
                 Tool::Strata => "Strata",
-                Tool::Pinokio => "Pinokio",
             };
             let free = if m.uses & ai::FREE != 0 { ", sans refus" } else { "" };
-            let sub = if m.tool == Tool::Pinokio { tool.to_owned() } else { format!("{tool}, {} à télécharger{free}", gb(m.size)) };
-            let (_, br) = line(ui, &Line { name: m.name, sub: &sub, fit: Some(f), min_vram: m.min_vram, unknown: false }, Sense::hover());
+            let sub = format!("{tool}, {} à télécharger{free}", gb(m.size));
+            let (_, br) = line(ui, &Line { name: m.name, sub: &sub, fit: Some(f), min_vram: m.min_vram, note: "", unknown: false }, Sense::hover());
             if let Some(br) = br.filter(|_| f.level > Level::No) {
                 let mut u = ui.new_child(UiBuilder::new().id_salt(m.name).max_rect(br));
                 self.launch(&mut u, m, "liste");
             }
         }
         self.cache.rows = rows;
+        for (a, l) in &assets {
+            self.asset_line(ui, a, *l);
+        }
+        if assets.iter().any(|(a, _)| a.kind == Kind::Music) {
+            ui.add_space(6.0);
+            music_terms(ui);
+        }
+    }
+
+    /// Un modèle d'image, de vidéo ou de son, installé et ouvert par CStudio.
+    fn asset_line(&mut self, ui: &mut Ui, a: &'static Asset, l: Level) {
+        let s = self.desk.studio.clone();
+        let here = s.has(a.id).is_some();
+        let job = s.job(&a.key()).filter(|j| j.state != State::Done);
+        let sub = match &job {
+            Some(j) => match &j.state {
+                State::Failed(e) => e.clone(),
+                _ if j.total > 1 << 20 => format!("{}, {} sur {}", j.note, mem(j.done), mem(j.total)),
+                _ => j.note.clone(),
+            },
+            None if here => format!("CStudio, {}, installé", a.kind.noun()),
+            None => format!("CStudio, {}, {} à télécharger", a.kind.noun(), mem(a.size())),
+        };
+        let fit = Fit { level: l, need: a.need, gpu: 0.0, speed: None, free_up: 0.0, min_vram: false, disk: false };
+        let (_, br) = line(ui, &Line { name: a.name, sub: &sub, fit: Some(&fit), min_vram: 0.0, note: a.what, unknown: false }, Sense::hover());
+        let Some(br) = br else { return };
+        let mut u = ui.new_child(UiBuilder::new().id_salt(a.id).max_rect(br));
+        let run = job.as_ref().is_some_and(|j| j.state == State::Run);
+        let word = match () {
+            _ if run => "Arrêter",
+            _ if here => "Ouvrir",
+            _ if l == Level::No => return,
+            _ if job.is_some() => "Réessayer",
+            _ => "Installer",
+        };
+        if run {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        if !u.add_sized([BTN, 28.0], Button::new(RichText::new(word).size(12.5))).on_hover_text(a.what).clicked() {
+            return;
+        }
+        if run {
+            s.stop_job(&a.key());
+        } else if here {
+            self.desk.view = match a.kind {
+                Kind::Image => View::Image,
+                Kind::Video => View::Video,
+                _ => View::Voice,
+            };
+            self.page = Page::Studio;
+        } else if let Some(h) = self.hw.get() {
+            media::install(&s, a, h.clone());
+        }
     }
 
     fn hub_list(&mut self, ui: &mut Ui, b: &Budget) {
@@ -464,7 +549,7 @@ impl App {
             };
             let fit = fit.filter(|_| r.gguf);
             let open = self.hub_open.as_deref() == Some(&r.id);
-            let (resp, br) = line(ui, &Line { name: &r.id, sub: &sub, fit: fit.as_ref(), min_vram: 0.0, unknown: r.gguf }, Sense::click());
+            let (resp, br) = line(ui, &Line { name: &r.id, sub: &sub, fit: fit.as_ref(), min_vram: 0.0, note: "", unknown: r.gguf }, Sense::click());
             let mut toggle = resp.clicked();
             if let Some(br) = br {
                 let mut u = ui.new_child(UiBuilder::new().id_salt(&r.id).max_rect(br));
@@ -584,7 +669,7 @@ impl App {
                 let parts = if q.parts > 1 { format!(", en {} fichiers", q.parts) } else { String::new() };
                 let star = if best == Some(i) { ", conseillée ici" } else { "" };
                 let sub = format!("{} à télécharger{parts}{star}", gb(q.size));
-                let (_, br) = line(ui, &Line { name: &q.name, sub: &sub, fit: Some(f), min_vram: 0.0, unknown: false }, Sense::hover());
+                let (_, br) = line(ui, &Line { name: &q.name, sub: &sub, fit: Some(f), min_vram: 0.0, note: "", unknown: false }, Sense::hover());
                 let Some(br) = br.filter(|_| f.level > Level::No) else { continue };
                 let mut u = ui.new_child(UiBuilder::new().id_salt((&r.id, i)).max_rect(br));
                 let hw = self.hw.clone();
@@ -607,5 +692,19 @@ impl App {
             }
         });
         ui.add_space(8.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_come_from_cstudio() {
+        let b = Budget { vram: 1.6, ram: 11.0, ram_free: 7.0, ram_bw: 30.0, gpu_bw: 80.0 };
+        let names = |q: &str| find_assets(q, &b, true).iter().map(|x| x.0.id).collect::<Vec<_>>();
+        assert_eq!(names("").len(), ASSETS.len());
+        assert_eq!(names("whisper").len(), 3);
+        assert!(names("image").contains(&"dreamshaper") && names("vidéo").contains(&"wan-5b") && names("rien de tel").is_empty());
     }
 }

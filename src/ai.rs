@@ -13,6 +13,7 @@ pub const CODE: u8 = 2;
 pub const VISION: u8 = 4;
 pub const THINK: u8 = 8;
 pub const EMBED: u8 = 16;
+/// Images, vidéos et sons : la liste est celle de CStudio, dans studio/media.rs.
 pub const MEDIA: u8 = 32;
 /// Refus retirés : « abliterated », « uncensored », Dolphin.
 pub const FREE: u8 = 64;
@@ -22,7 +23,6 @@ pub const OTHER: u8 = 128;
 pub enum Tool {
     Ollama,
     Strata,
-    Pinokio,
 }
 
 pub struct Model {
@@ -47,10 +47,6 @@ pub const fn m(name: &'static str, id: &'static str, params: f32, active: f32, s
 }
 const fn s(name: &'static str, id: &'static str, params: f32, active: f32, size: f32, uses: u8, min_vram: f32) -> Model {
     Model { name, id, tool: Tool::Strata, params, active, size, uses, generation: 3, min_vram }
-}
-/// Image, voix, vidéo : `size` est la mémoire de travail, donnée indicative.
-const fn p(name: &'static str, id: &'static str, params: f32, size: f32, min_vram: f32) -> Model {
-    Model { name, id, tool: Tool::Pinokio, params, active: params, size, uses: MEDIA, generation: 2, min_vram }
 }
 
 pub static MODELS: &[Model] = &[
@@ -135,13 +131,6 @@ pub static MODELS: &[Model] = &[
     s("Qwen 4 35B, pack Balanced", "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata", 35.0, 3.0, 22.64, CHAT | CODE | THINK, 6.0),
     s("Qwen 4 35B, pack Ultra", "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata", 35.0, 3.0, 28.08, CHAT | CODE | THINK, 6.0),
     s("Mistral 5 Nano 95B, pack Compact", "https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata", 95.0, 7.0, 38.15, CHAT | THINK, 8.0),
-    p("Kokoro (voix de synthèse)", "https://pinokio.co", 0.08, 1.0, 0.0),
-    p("Whisper large v3 turbo (transcription)", "https://pinokio.co", 0.8, 2.5, 0.0),
-    p("Stable Diffusion 1.5 (image)", "https://pinokio.co", 0.9, 4.0, 2.0),
-    p("Stable Diffusion XL (image)", "https://pinokio.co", 3.5, 8.0, 6.0),
-    p("Z-Image Turbo (image)", "https://pinokio.co", 6.0, 11.0, 6.0),
-    p("FLUX.1 schnell (image)", "https://pinokio.co", 12.0, 16.0, 8.0),
-    p("Wan 2.2 5B (vidéo)", "https://pinokio.co", 5.0, 16.0, 8.0),
 ];
 
 /// Sélection commentée, puis toute la bibliothèque Ollama et les versions sans refus.
@@ -224,14 +213,13 @@ pub struct Spec {
 }
 
 pub fn fit(m: &Model, b: &Budget, ctx_k: f32) -> Fit {
-    let overhead = if m.tool == Tool::Pinokio { 0.0 } else { 0.4 };
-    estimate(&Spec { params: m.params, active: m.active, size: m.size, uses: m.uses, min_vram: m.min_vram, overhead }, b, ctx_k)
+    estimate(&Spec { params: m.params, active: m.active, size: m.size, uses: m.uses, min_vram: m.min_vram, overhead: 0.4 }, b, ctx_k)
 }
 
 pub fn estimate(m: &Spec, b: &Budget, ctx_k: f32) -> Fit {
     let moe = m.active < m.params * 0.7;
     // Mémoire de conversation : ≈ 0,13 Go par millier de tokens pour un 8B, croît comme √taille.
-    let kv = if m.uses & (EMBED | MEDIA) != 0 {
+    let kv = if m.uses & EMBED != 0 {
         0.0
     } else {
         0.045 * m.params.sqrt() * if moe { 0.5 } else { 1.0 } * ctx_k
@@ -250,14 +238,8 @@ pub fn estimate(m: &Spec, b: &Budget, ctx_k: f32) -> Fit {
         return f;
     }
     f.free_up = (in_ram - b.ram_free).max(0.0);
-    if m.uses & (EMBED | MEDIA) != 0 {
-        f.level = match gpu {
-            1.0 => Level::Great,
-            _ if m.min_vram == 0.0 && m.params < 1.0 => Level::Great,
-            // Les images et la vidéo ralentissent énormément dès qu'elles débordent en RAM.
-            g if m.min_vram > 0.0 && g < 0.7 => Level::Slow,
-            _ => Level::Ok,
-        };
+    if m.uses & EMBED != 0 {
+        f.level = if gpu == 1.0 || m.params < 1.0 { Level::Great } else { Level::Ok };
         return f;
     }
     // Chaque token oblige à relire les poids actifs : le débit mémoire fixe la vitesse.
@@ -281,7 +263,7 @@ pub fn recommend(usage: u8, b: &Budget, ctx_k: f32) -> Option<(&'static Model, F
     let best = |min: f32| {
         MODELS
             .iter()
-            .filter(|m| m.uses & usage != 0 && m.tool != Tool::Pinokio)
+            .filter(|m| m.uses & usage != 0)
             .map(|m| (m, fit(m, b, ctx_k)))
             .filter(|(_, f)| f.level > Level::No && f.speed.is_none_or(|v| v >= min))
             .max_by(|(a, fa), (c, fc)| {
@@ -552,6 +534,8 @@ mod tests {
         assert_eq!(ids.len(), c.iter().filter(|m| m.tool == Tool::Ollama).count());
         assert!(c.len() > 500 && c.iter().filter(|m| m.uses & FREE != 0).count() > 100);
         assert!(c.iter().all(|m| m.active <= m.params && m.size > 0.0 && m.uses != 0));
+        // Images et sons viennent du catalogue de CStudio : aucun modèle ne renvoie vers un autre logiciel.
+        assert!(c.iter().all(|m| m.uses & MEDIA == 0 && !m.id.contains("pinokio")));
         assert!(c.iter().filter(|m| m.tool == Tool::Ollama).all(|m| crate::hf::id_ok(m.id)));
     }
 

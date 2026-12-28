@@ -163,6 +163,11 @@ unsafe impl<T> Send for Out<T> {}
 unsafe impl<T> Sync for Out<T> {}
 impl<T> Out<T> {
     /// # Safety
+    /// `i` reste dans le tampon.
+    pub unsafe fn at(&self, i: usize) -> *mut T {
+        unsafe { self.0.add(i) }
+    }
+    /// # Safety
     /// Les zones demandées par des fils différents ne se recouvrent pas et restent dans le tampon.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn slice(&self, at: usize, n: usize) -> &mut [T] {

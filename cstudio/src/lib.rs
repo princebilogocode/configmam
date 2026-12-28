@@ -2,6 +2,8 @@
 
 pub mod compact;
 pub mod delta;
+pub mod ear;
+pub mod gemm;
 pub mod gguf;
 pub mod os;
 pub mod pool;

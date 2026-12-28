@@ -11,6 +11,8 @@ pub enum Ty {
     BF16,
     Q4_0,
     Q5_0,
+    /// Whisper. Seulement déplié : `dot` ne le calcule pas, et un modèle GGUF dans ce format reste refusé.
+    Q5_1,
     Q8_0,
     Q2_K,
     Q3_K,
@@ -49,6 +51,7 @@ impl Ty {
             Ty::F16 | Ty::BF16 => (1, 2),
             Ty::Q4_0 => (32, 18),
             Ty::Q5_0 => (32, 22),
+            Ty::Q5_1 => (32, 24),
             Ty::Q8_0 => (32, 34),
             Ty::Q2_K => (256, 84),
             Ty::Q3_K => (256, 110),
@@ -249,6 +252,7 @@ pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
             Ty::Q3_K => dot_q3k(w, x, n / 256),
             Ty::Q4_K | Ty::Q5_K | Ty::Q6_K => dot_n(ty, w, [x], n)[0],
             Ty::T2 | Ty::T3 => unreachable!("passe par tern::mul"),
+            Ty::Q5_1 => unreachable!("converti au chargement"),
         }
     }
 }
@@ -913,6 +917,13 @@ pub fn decode(ty: Ty, w: &[u8], out: &mut [f32]) {
                     o[i] = d * n as f32;
                 }
             }
+            Ty::Q5_1 => {
+                let (d, m, bits) = (h(b, 0), h(b, 2), u32::from_le_bytes(b[4..8].try_into().unwrap()));
+                for i in 0..32 {
+                    let n = if i < 16 { b[8 + i] & 15 } else { b[i - 8] >> 4 } as u32 | (bits >> i & 1) << 4;
+                    o[i] = d * n as f32 + m;
+                }
+            }
             Ty::Q4_K | Ty::Q5_K => {
                 let (sc, mn) = scales6(&b[4..16]);
                 let (d, dm) = (h(b, 0), h(b, 2));
@@ -948,9 +959,78 @@ pub fn decode(ty: Ty, w: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Comme [`decode`], en vectoriel pour les formats du son et de l'image.
+pub fn decode_fast(ty: Ty, w: &[u8], out: &mut [f32]) {
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn go(ty: Ty, w: &[u8], out: &mut [f32]) {
+        let size = ty.block().1;
+        for (b, o) in w.chunks_exact(size).zip(out.chunks_exact_mut(32)) {
+            // SAFETY: un bloc entier de part et d'autre.
+            unsafe {
+                let b = b.as_ptr();
+                let (v, m) = match ty {
+                    Ty::Q8_0 => (load(b.add(2)), 0.0),
+                    _ => {
+                        let q = _mm_loadu_si128(b.add(size - 16).cast());
+                        let q = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q, 4), q), _mm256_set1_epi8(15));
+                        let high = _mm256_and_si256(spread(b.add(size - 20).cast::<u32>().read_unaligned()), _mm256_set1_epi8(16));
+                        let v = _mm256_or_si256(q, high);
+                        if ty == Ty::Q5_1 { (v, half(b.add(2))) } else { (_mm256_sub_epi8(v, _mm256_set1_epi8(16)), 0.0) }
+                    }
+                };
+                let (d, m) = (_mm256_set1_ps(half(b)), _mm256_set1_ps(m));
+                for (i, q) in [_mm256_castsi256_si128(v), _mm256_extractf128_si256(v, 1)].into_iter().enumerate() {
+                    let f = |q| _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), d, m);
+                    _mm256_storeu_ps(o.as_mut_ptr().add(i * 16), f(q));
+                    _mm256_storeu_ps(o.as_mut_ptr().add(i * 16 + 8), f(_mm_srli_si128(q, 8)));
+                }
+            }
+        }
+    }
+    match ty {
+        // SAFETY: AVX2 vérifié au chargement du modèle.
+        Ty::Q5_0 | Ty::Q5_1 | Ty::Q8_0 => unsafe { go(ty, w, out) },
+        _ => decode(ty, w, out),
+    }
+}
+
+/// Range une ligne en Q8_0.
+pub fn encode_q8(x: &[f32], out: &mut [u8]) {
+    let mut q = [0i8; 32];
+    for (x, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+        // SAFETY: AVX2 et F16C vérifiés au chargement ; 32 valeurs, 2 octets d'échelle.
+        unsafe {
+            let mut d = [0u16];
+            to_f16(&[quantize(x, &mut q)], d.as_mut_ptr());
+            o[..2].copy_from_slice(&d[0].to_le_bytes());
+        }
+        o[2..].iter_mut().zip(q).for_each(|(o, q)| *o = q as u8);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_decoding_is_exact() {
+        for ty in [Ty::Q5_0, Ty::Q5_1, Ty::Q8_0] {
+            let size = ty.block().1;
+            let mut w: Vec<u8> = (0..size * 8).map(|i| (i * 167 + i / 7 * 31) as u8).collect();
+            for b in w.chunks_exact_mut(size) {
+                (b[1], b[3]) = (0x2c, if ty == Ty::Q5_1 { 0xb1 } else { b[3] }); // échelles raisonnables
+            }
+            let (mut a, mut b) = (vec![0.0; 256], vec![0.0; 256]);
+            decode(ty, &w, &mut a);
+            decode_fast(ty, &w, &mut b);
+            assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 1e-6), "{ty:?}");
+            let mut q = vec![0; 34 * 8];
+            encode_q8(&a, &mut q);
+            decode_fast(Ty::Q8_0, &q, &mut b);
+            let top = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= top / 200.0), "{ty:?}");
+        }
+    }
 
     /// Des blocs au hasard : le produit rapide doit égaler le décodage exact, à l'arrondi de l'entrée près.
     #[test]

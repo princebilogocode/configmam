@@ -537,6 +537,7 @@ impl App {
             ui.add_space(4.0);
         }
 
+        self.list_studio();
         self.tools_card(ui, h, s);
         self.models_card(ui, &b);
         ui.add_space(8.0);

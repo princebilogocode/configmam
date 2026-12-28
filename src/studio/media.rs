@@ -19,6 +19,17 @@ pub enum Kind {
     Clean,
 }
 impl Kind {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Kind::Image => "image",
+            Kind::Voice => "voix de synthèse",
+            Kind::Music => "musique et bruitages",
+            Kind::Video => "vidéo",
+            Kind::Listen => "transcription",
+            Kind::Clone => "imitation d'une voix",
+            Kind::Clean => "nettoyage du son",
+        }
+    }
     pub fn engine(self) -> &'static str {
         match self {
             Kind::Image | Kind::Video => "sd",
@@ -229,7 +240,15 @@ pub fn installed(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
 
 pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
     s.start(&a.key(), a.name, move |t| {
-        engines::install(t, a.kind.engine(), &h)?;
+        // Sans disque assez libre pour de gros modèles, le dossier par défaut suffit ; `room` vérifie la place.
+        let _ = engines::choose_home(t, &h);
+        if t.stopped() {
+            return Err(win::STOPPED.into());
+        }
+        // La transcription est calculée par notre moteur ; whisper.cpp ne sert qu'aux processeurs sans AVX2.
+        if a.kind != Kind::Listen || !cstudio::ear::cpu_ok() {
+            engines::install(t, a.kind.engine(), &h)?;
+        }
         let dir = t.studio.dirs()[0].join("studio");
         room(&dir, a.files.iter().filter(|f| !dir.join(f.0).exists()).map(|f| f.2).sum())?;
         for (k, (name, url, size, sha)) in a.files.iter().enumerate() {
@@ -615,9 +634,31 @@ fn say(&self, text: &str, speed: f32) -> Result<(Vec<f32>, u32), String> {
 
 pub fn listen(s: &Studio, model: String, file: PathBuf) {
     s.start("ecoute", "Transcription", move |t| {
-        let exe = engines::ready(t, "ecoute", "whisper-cli.exe")?.ok_or("Installe d'abord un modèle Whisper.")?;
         let at = t.studio.has(&model).ok_or("Ce modèle n'est plus là.")?;
         let a = asset(&model).ok_or("Modèle inconnu.")?;
+        if cstudio::ear::cpu_ok() {
+            t.note("Lecture du fichier");
+            match voice::decode(&file, 16_000, 4.0 * 3600.0) {
+                Ok(x) => {
+                    t.note("Écoute");
+                    let mut ear = cstudio::ear::Ear::open(&at.join(a.files[0].0), cstudio::os::physical_cores())?;
+                    let r = ear.hear(&x, &Default::default(), &mut |p| {
+                        t.edit(|j| (j.done, j.total) = ((p * 100.0) as u64, 100));
+                        t.studio.0.ctx.request_repaint();
+                        !t.stopped()
+                    });
+                    if t.stopped() {
+                        return Err(win::STOPPED.into());
+                    }
+                    let r = r?.text();
+                    return if r.is_empty() { Err("Aucune parole reconnue.".into()) } else { Ok(r) };
+                }
+                // Un format que Windows ne lit pas : l'ancien moteur, s'il est là, en connaît d'autres.
+                Err(e) if engines::exe("ecoute", "whisper-cli.exe").is_none() => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let exe = engines::ready(t, "ecoute", "whisper-cli.exe")?.ok_or("Installe d'abord un modèle Whisper.")?;
         let out = base().join("transcription");
         // Whisper ne lit que quelques formats : Windows décode les autres, vidéos comprises.
         let direct = file.extension().is_some_and(|e| ["wav", "mp3", "flac", "ogg"].iter().any(|x| e.eq_ignore_ascii_case(x)));

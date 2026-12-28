@@ -364,6 +364,12 @@ pub fn start(s: &Studio, item: &Item, to: [bool; 3], b: Budget, h: Hw, after: im
 }
 
 fn run(t: &Ticket, i: &Item, to: [bool; 3], b: &Budget, h: &Hw) -> Result<String, String> {
+    if to[CSTUDIO] {
+        let _ = engines::choose_home(t, h);
+        if t.stopped() {
+            return Err(win::STOPPED.into());
+        }
+    }
     let s = t.studio.settings();
     let id = i.id();
     let work = if s.models.as_os_str().is_empty() { base().join("modeles") } else { s.models.clone() };

@@ -235,31 +235,47 @@ fn phrase(stop: &AtomicBool, level: &AtomicU32) -> Result<Option<Vec<f32>>, Stri
 }
 
 struct Ear {
-    exe: PathBuf,
-    args: Vec<String>,
+    core: Core,
     lang: String,
-    file: PathBuf,
+}
+enum Core {
+    /// Notre moteur, chargé une fois pour toute la conversation.
+    Own(Box<cstudio::ear::Ear>),
+    /// whisper.cpp, pour les processeurs sans AVX2.
+    Old { exe: PathBuf, args: Vec<String>, file: PathBuf },
 }
 impl Ear {
     fn open(s: &Studio, model: &str, tongue: &str) -> Result<Ear, String> {
         let missing = "Installe d'abord un modèle Whisper, dans l'onglet Sons.";
         let at = s.has(model).ok_or(missing)?;
-        let exe = engines::exe("ecoute", "whisper-cli.exe").ok_or(missing)?;
-        Ok(Ear { exe, args: media::asset(model).ok_or(missing)?.args(&at), lang: language(tongue).into(), file: base().join("parole.wav") })
+        let a = media::asset(model).ok_or(missing)?;
+        let core = if cstudio::ear::cpu_ok() {
+            Core::Own(Box::new(cstudio::ear::Ear::open(&at.join(a.files[0].0), cstudio::os::physical_cores())?))
+        } else {
+            Core::Old { exe: engines::exe("ecoute", "whisper-cli.exe").ok_or(missing)?, args: a.args(&at), file: base().join("parole.wav") }
+        };
+        Ok(Ear { core, lang: language(tongue).into() })
     }
     fn write(&mut self, sound: &[f32]) -> Result<String, String> {
         let x = voice::resample(sound, voice::RATE, 16_000);
-        std::fs::write(&self.file, voice::wav(&voice::pcm(&x), 16_000, None)).map_err(|e| e.to_string())?;
         // Whisper calcule toujours 30 secondes : lui dire que la phrase est courte divise son travail.
-        let room = (x.len() as f32 / 16_000.0 * 50.0) as usize + 128;
-        let r = win::hidden(&self.exe)
-            .args(&self.args)
-            .args(["-l", &self.lang, "-np", "-nt", "-ac", &room.next_multiple_of(64).clamp(384, 1500).to_string(), "-t", &cstudio::os::physical_cores().to_string(), "-f"])
-            .arg(&self.file)
+        let room = ((x.len() as f32 / 16_000.0 * 50.0) as usize + 128).next_multiple_of(64).clamp(384, 1500);
+        let (exe, args, file) = match &mut self.core {
+            Core::Own(ear) => {
+                let o = cstudio::ear::Options { lang: self.lang.clone(), room, ..Default::default() };
+                return Ok(said(&ear.hear(&x, &o, &mut |_| true)?.text()));
+            }
+            Core::Old { exe, args, file } => (exe, args, file),
+        };
+        std::fs::write(&*file, voice::wav(&voice::pcm(&x), 16_000, None)).map_err(|e| e.to_string())?;
+        let r = win::hidden(&*exe)
+            .args(&*args)
+            .args(["-l", &self.lang, "-np", "-nt", "-ac", &room.to_string(), "-t", &cstudio::os::physical_cores().to_string(), "-f"])
+            .arg(&*file)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output();
-        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_file(&*file);
         let r = r.map_err(|e| format!("La transcription ne démarre pas : {e}"))?;
         if !r.status.success() {
             return Err("La transcription a échoué.".into());

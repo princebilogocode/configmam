@@ -43,6 +43,97 @@ unsafe fn exp_shifted(x: &mut [f32], max: f32) {
     it.into_remainder().iter_mut().for_each(|v| *v = (*v - max).exp());
 }
 
+/// `x = softmax(k x)`, sommes comprises en vectoriel : pour les longues lignes du son et de l'image.
+pub fn soften(x: &mut [f32], k: f32) {
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    let sum = unsafe { exp_sum::<true>(x, k) }.1;
+    let k = 1.0 / sum;
+    x.iter_mut().for_each(|v| *v *= k);
+}
+
+/// `x = ln(softmax(x))` ; les valeurs interdites (-inf) le restent.
+pub fn log_softmax(x: &mut [f32]) {
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    let (top, sum) = unsafe { exp_sum::<false>(x, 1.0) };
+    if top.is_finite() {
+        let k = top + sum.ln();
+        x.iter_mut().for_each(|v| *v -= k);
+    }
+}
+
+/// Le maximum de `k x`, et la somme de `exp(k x - max)`, écrite dans `x` si `KEEP`.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_sum<const KEEP: bool>(x: &mut [f32], k: f32) -> (f32, f32) {
+    let kv = _mm256_set1_ps(k);
+    let n = x.len() / 8 * 8;
+    let add = |v: __m256, f: fn(f32, f32) -> f32| {
+        let mut t = [0f32; 8];
+        // SAFETY: huit valeurs.
+        unsafe { _mm256_storeu_ps(t.as_mut_ptr(), v) };
+        t.into_iter().reduce(f).unwrap()
+    };
+    unsafe {
+        let mut m = _mm256_set1_ps(f32::NEG_INFINITY);
+        for i in (0..n).step_by(8) {
+            m = _mm256_max_ps(m, _mm256_mul_ps(kv, _mm256_loadu_ps(x.as_ptr().add(i))));
+        }
+        let top = x[n..].iter().fold(add(m, f32::max), |a, v| a.max(k * v));
+        let (t, mut s) = (_mm256_set1_ps(top), _mm256_setzero_ps());
+        for i in (0..n).step_by(8) {
+            let e = exp8(_mm256_fmsub_ps(kv, _mm256_loadu_ps(x.as_ptr().add(i)), t));
+            s = _mm256_add_ps(s, e);
+            if KEEP {
+                _mm256_storeu_ps(x.as_mut_ptr().add(i), e);
+            }
+        }
+        let mut sum = add(s, |a, b| a + b);
+        for v in &mut x[n..] {
+            let e = (k * *v - top).exp();
+            sum += e;
+            if KEEP {
+                *v = e;
+            }
+        }
+        (top, sum)
+    }
+}
+
+/// `x = gelu(x)`, la forme exacte : x fois la probabilité qu'une loi normale soit sous x.
+pub fn gelu(x: &mut [f32]) {
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn go(x: &mut [f32]) {
+        let (one, half, sign) = (_mm256_set1_ps(1.0), _mm256_set1_ps(0.5), _mm256_set1_ps(-0.0));
+        let mut last = [0f32; 8];
+        let one8 = |p: *mut f32| unsafe {
+            let x = _mm256_loadu_ps(p);
+            let z = _mm256_mul_ps(_mm256_andnot_ps(sign, x), _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2));
+            // Abramowitz et Stegun 7.1.26 : erreur sous 1,5e-7.
+            let t = _mm256_div_ps(one, _mm256_fmadd_ps(z, _mm256_set1_ps(0.327_591_1), one));
+            let mut s = _mm256_set1_ps(1.061_405_4);
+            for c in [-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
+                s = _mm256_fmadd_ps(s, t, _mm256_set1_ps(c));
+            }
+            let e = exp8(_mm256_xor_ps(sign, _mm256_mul_ps(z, z)));
+            // moitié de erfc(z) : la part de la loi au-delà de |x|
+            let tail = _mm256_mul_ps(half, _mm256_mul_ps(_mm256_mul_ps(s, t), e));
+            // Nul au-delà de 8 : la vraie valeur (1e-17) ne compte pas, et un nombre dénormalisé freinerait les produits suivants.
+            let tail = _mm256_and_ps(tail, _mm256_cmp_ps(z, _mm256_set1_ps(6.0), _CMP_LT_OQ));
+            let below = _mm256_blendv_ps(_mm256_sub_ps(one, tail), tail, x);
+            _mm256_storeu_ps(p, _mm256_mul_ps(x, below));
+        };
+        let mut it = x.chunks_exact_mut(8);
+        for c in &mut it {
+            one8(c.as_mut_ptr());
+        }
+        let r = it.into_remainder();
+        last[..r.len()].copy_from_slice(r);
+        one8(last.as_mut_ptr());
+        r.copy_from_slice(&last[..r.len()]);
+    }
+    // SAFETY: AVX2 vérifié au chargement du modèle.
+    unsafe { go(x) }
+}
+
 /// `a = silu(a) * b`
 pub fn silu_mul(a: &mut [f32], b: &[f32]) {
     #[target_feature(enable = "avx2,fma")]
@@ -98,6 +189,16 @@ pub fn rms_norm(x: &[f32], g: &[f32], eps: f32, out: &mut [f32]) {
     for ((o, v), g) in out.iter_mut().zip(x).zip(g) {
         *o = v * k * g;
     }
+}
+
+/// `a += k b`
+pub fn add_scaled(a: &mut [f32], k: f32, b: &[f32]) {
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn go(a: &mut [f32], k: f32, b: &[f32]) {
+        a.iter_mut().zip(b).for_each(|(a, b)| *a = b.mul_add(k, *a));
+    }
+    // SAFETY: AVX2 et FMA vérifiés au chargement du modèle.
+    unsafe { go(a, k, b) }
 }
 
 pub fn add(a: &mut [f32], b: &[f32]) {
@@ -204,6 +305,22 @@ mod tests {
             let w = g / (1.0 + (-1.702 * g).exp()) * (y.clamp(-7.0, 7.0) + 1.0);
             assert!((a - w).abs() <= 1e-5 + w.abs() * 1e-5, "{x} {y} : {a}, attendu {w}");
         }
+        let mut g = vec![-3.0, -1.0, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, -8.0];
+        gelu(&mut g);
+        let mut far: Vec<f32> = (0..64).map(|i| -7.0 - i as f32 * 0.2).collect();
+        gelu(&mut far);
+        assert!(far.iter().all(|v| *v == 0.0 || v.is_normal()));
+        for (a, w) in g.iter().zip([-0.004_049_7, -0.158_655_25, -0.046_017_2, 0.0, 0.053_982_8, 0.345_731_2, 0.841_344_7, 1.954_499_7, 4.999_998_6, 0.0]) {
+            assert!((a - w).abs() < 1e-6, "gelu : {a}, attendu {w}");
+        }
+        let (mut a, mut b) = (x.clone(), x.iter().map(|v| v * 4.0).collect::<Vec<_>>());
+        softmax(&mut a);
+        soften(&mut b, 0.25);
+        assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-6));
+        let mut l = x.clone();
+        l[3] = f32::NEG_INFINITY;
+        log_softmax(&mut l);
+        assert!(l[3] == f32::NEG_INFINITY && l.iter().zip(&a).skip(4).all(|(l, a)| (l.exp() - a).abs() < 1e-5));
         let mut s = x.clone();
         softmax(&mut s);
         let max = 99.0f32 * 0.37 - 20.0;
