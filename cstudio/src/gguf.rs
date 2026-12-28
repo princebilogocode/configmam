@@ -3,7 +3,7 @@
 use crate::quant::Ty;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -50,11 +50,13 @@ fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
 }
 
-struct Rd<R>(R);
+/// Lecteur qui compte ce qu'il a lu.
+struct Rd<R>(R, u64);
 impl<R: Read> Rd<R> {
     fn n<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         let mut b = [0; N];
         self.0.read_exact(&mut b)?;
+        self.1 += N as u64;
         Ok(b)
     }
     fn u32(&mut self) -> io::Result<u32> {
@@ -71,6 +73,7 @@ impl<R: Read> Rd<R> {
     fn str(&mut self) -> io::Result<String> {
         let mut b = vec![0; self.len(1 << 26)?];
         self.0.read_exact(&mut b)?;
+        self.1 += b.len() as u64;
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
     fn val(&mut self, t: u32) -> io::Result<Val> {
@@ -129,13 +132,31 @@ impl Gguf {
                 g.add(&path.with_file_name(format!("{stem}-{i:05}-of-{n:05}.gguf")))?;
             }
         }
+        // Tête de prédiction téléchargée à part, à côté du modèle.
+        let side = path.with_extension("mtp.gguf");
+        if side != path && side.is_file() {
+            g.add(&side)?;
+        }
+        Ok(g)
+    }
+
+    /// Lit les en-têtes seuls, avant que les poids soient là : (nom, début du fichier, taille complète) de chaque partie.
+    pub fn from_heads(heads: &[(PathBuf, Vec<u8>, u64)]) -> io::Result<Gguf> {
+        let mut g = Gguf { files: vec![], meta: HashMap::new(), tensors: HashMap::new(), meta_end: 0 };
+        for (p, b, size) in heads {
+            g.read(p, &b[..], *size)?;
+        }
         Ok(g)
     }
 
     fn add(&mut self, path: &Path) -> io::Result<()> {
         let f = File::open(path)?;
         let size = f.metadata()?.len();
-        let mut r = Rd(BufReader::with_capacity(1 << 20, f));
+        self.read(path, BufReader::with_capacity(1 << 20, f), size)
+    }
+
+    fn read(&mut self, path: &Path, r: impl Read, size: u64) -> io::Result<()> {
+        let mut r = Rd(r, 0);
         if &r.n::<4>()? != b"GGUF" {
             return Err(bad("ce fichier n'est pas un modèle GGUF"));
         }
@@ -156,7 +177,7 @@ impl Gguf {
         }
         let file = self.files.len();
         if file == 0 {
-            self.meta_end = r.0.stream_position()?;
+            self.meta_end = r.1;
         }
         let mut list = Vec::with_capacity(nt);
         for _ in 0..nt {
@@ -173,7 +194,7 @@ impl Gguf {
             let raw = r.u32()?;
             list.push((name, Tensor { dims, raw, file, offset: r.u64()? }));
         }
-        let base = r.0.stream_position()?.next_multiple_of(align);
+        let base = r.1.next_multiple_of(align);
         for (n, mut t) in list {
             let len = t.ty().map_or(0, |ty| ty.row_bytes(t.len()) as u64);
             t.offset = t.offset.saturating_add(base);

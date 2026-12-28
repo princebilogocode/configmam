@@ -5,9 +5,12 @@ pub mod connect;
 pub mod docs;
 pub mod engines;
 pub mod flux;
+pub mod history;
 pub mod install;
 pub mod media;
+pub mod speech;
 pub mod video;
+pub mod voice;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,6 +48,8 @@ pub struct Settings {
     pub models: PathBuf,
     pub disks: Vec<Disk>,
     /// Part d'erreur admise sur les très gros modèles pour lire moins sur le disque ; 0 : exact.
+    /// Le nom a changé avec les valeurs : 0,2 voulait dire Équilibré, et c'est maintenant Rapide.
+    #[serde(rename = "precision")]
     pub tolerance: f32,
     /// Go de RAM laissés aux autres logiciels.
     pub keep: f32,
@@ -54,10 +59,127 @@ pub struct Settings {
     pub voice: String,
     /// Laisser le modèle réfléchir avant de répondre.
     pub think: bool,
+    /// Où calculer : « auto », « cpu », « gpu » ou « hybride ».
+    pub compute: String,
+    /// Cœurs employés ; 0 : tous les cœurs physiques.
+    pub threads: usize,
+    /// Placer une partie des très gros modèles sur la carte graphique.
+    pub vram: bool,
+    /// Minutes sans question avant de rendre la mémoire ; 0 : jamais.
+    pub idle_minutes: u64,
+    /// Port du serveur local ; 0 : le premier libre à partir de 11500.
+    pub port: u16,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repeat: f32,
+    pub max_tokens: usize,
+    /// Tirage des mots ; 0 : différent à chaque réponse.
+    pub seed: u64,
+    /// Consigne personnelle ajoutée à toutes les discussions.
+    pub system: String,
+    /// Dossier sur un second disque pour les très gros modèles, afin de lire les deux à la fois ; vide : choisi selon les débits.
+    pub second: PathBuf,
+    /// Garder le fichier téléchargé une fois le modèle préparé.
+    pub keep_original: bool,
+    /// Dossiers des créations, vides pour ceux de Windows.
+    pub out_images: PathBuf,
+    pub out_videos: PathBuf,
+    pub out_sounds: PathBuf,
+    /// Enregistrer les discussions.
+    pub history: bool,
+}
+pub const COMPUTE: [&str; 4] = ["auto", "cpu", "gpu", "hybride"];
+impl Settings {
+    /// Une valeur illisible n'emporte pas tous les autres réglages.
+    fn read(b: &[u8]) -> Self {
+        let old: Value = serde_json::from_slice(b).unwrap_or_default();
+        let mut s = Self::parse(b);
+        // « Fidèle » se choisissait sous l'ancien nom : il reste fidèle.
+        if old["precision"].is_null() && old["tolerance"].as_f64() == Some(0.0) {
+            s.tolerance = 0.0;
+        }
+        s
+    }
+    fn parse(b: &[u8]) -> Self {
+        if let Ok(s) = serde_json::from_slice::<Settings>(b) {
+            return s.bounded();
+        }
+        let mut all = json!(Settings::default());
+        if let Ok(Value::Object(o)) = serde_json::from_slice(b) {
+            for (k, v) in o {
+                let old = std::mem::replace(&mut all[&k], v);
+                if serde_json::from_value::<Settings>(all.clone()).is_err() {
+                    all[&k] = old;
+                }
+            }
+        }
+        serde_json::from_value::<Settings>(all).unwrap_or_default().bounded()
+    }
+    /// Ramène dans leurs bornes des valeurs écrites à la main ou par une autre version.
+    pub fn bounded(mut self) -> Self {
+        if !COMPUTE.contains(&self.compute.as_str()) {
+            self.compute = "auto".into();
+        }
+        self.tolerance = self.tolerance.clamp(0.0, 0.2);
+        self.keep = self.keep.clamp(0.5, 64.0);
+        self.context = self.context.clamp(2048, 1 << 18);
+        self.threads = self.threads.min(cstudio::os::physical_cores().max(std::thread::available_parallelism().map_or(1, |n| n.get())));
+        self.idle_minutes = self.idle_minutes.min(240);
+        if self.port < 1024 {
+            self.port = 0;
+        }
+        self.temperature = self.temperature.clamp(0.0, 2.0);
+        self.top_p = self.top_p.clamp(0.05, 1.0);
+        self.top_k = self.top_k.min(200);
+        self.repeat = self.repeat.clamp(1.0, 1.5);
+        self.max_tokens = self.max_tokens.clamp(64, 32_768);
+        self.seed = self.seed.min(u32::MAX as u64);
+        if self.system.chars().count() > 4000 {
+            self.system = self.system.chars().take(4000).collect();
+        }
+        self
+    }
+}
+/// Go de RAM laissés aux autres logiciels sur un PC qui en a `total` octets.
+fn margin(total: u64) -> f32 {
+    match total >> 30 {
+        0..6 => 0.5,
+        6..12 => 1.0,
+        _ => 2.0,
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { models: PathBuf::new(), disks: vec![], tolerance: 0.2, keep: 1.0, context: 16384, model: String::new(), image: String::new(), voice: String::new(), think: false }
+        Settings {
+            models: PathBuf::new(),
+            disks: vec![],
+            tolerance: 0.1,
+            keep: margin(cstudio::os::memory().1),
+            context: 16384,
+            model: String::new(),
+            image: String::new(),
+            voice: String::new(),
+            think: false,
+            compute: "auto".into(),
+            threads: 0,
+            vram: true,
+            idle_minutes: 10,
+            port: 0,
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            repeat: 1.05,
+            max_tokens: 4096,
+            seed: 0,
+            system: String::new(),
+            second: PathBuf::new(),
+            keep_original: false,
+            out_images: PathBuf::new(),
+            out_videos: PathBuf::new(),
+            out_sounds: PathBuf::new(),
+            history: true,
+        }
     }
 }
 
@@ -193,9 +315,19 @@ pub fn base() -> PathBuf {
     }
 }
 
+/// Écrit à côté puis remplace : une coupure ne laisse jamais un fichier à moitié écrit.
+pub fn write(to: &Path, b: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = to.with_extension("tmp");
+    std::fs::write(&tmp, b)?;
+    std::fs::rename(&tmp, to)
+}
+
 impl Studio {
     pub fn new(ctx: Context) -> Studio {
-        let settings = std::fs::read(base().join("reglages.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let settings = std::fs::read(base().join("reglages.json")).map(|b| Settings::read(&b)).unwrap_or_default();
         let s = Studio(Arc::new(Inner {
             settings: Mutex::new(settings),
             jobs: Mutex::default(),
@@ -239,9 +371,9 @@ impl Studio {
     pub fn change(&self, f: impl FnOnce(&mut Settings)) {
         let mut s = lock(&self.0.settings);
         f(&mut s);
-        let _ = std::fs::create_dir_all(base());
+        *s = std::mem::take(&mut *s).bounded();
         if let Ok(b) = serde_json::to_vec_pretty(&*s) {
-            let _ = std::fs::write(base().join("reglages.json"), b);
+            let _ = write(&base().join("reglages.json"), &b);
         }
     }
     pub fn dirs(&self) -> Vec<PathBuf> {
@@ -251,6 +383,10 @@ impl Studio {
         if !s.models.as_os_str().is_empty() {
             v.retain(|d| *d != s.models);
             v.insert(0, s.models.clone());
+        }
+        // Le moteur cherche dans ces dossiers la copie d'un très gros modèle.
+        if !s.second.as_os_str().is_empty() && !v.contains(&s.second) {
+            v.push(s.second.clone());
         }
         v
     }
@@ -311,14 +447,18 @@ impl Studio {
     }
     pub fn delete(&self, m: &Found) -> Result<(), String> {
         self.stop_server(); // un modèle ouvert ne se supprime pas
+        self.drop_copy(m)?;
         let r = if m.prepared {
-            // On ne retire que nos trois fichiers et leur carnet.
-            for f in ["experts.bin", "base.gguf", "carte.json", "experts.chaleur"] {
-                let p = m.path.join(f);
-                if p.exists() {
-                    std::fs::remove_file(&p).map_err(|e| format!("{} : {e}", p.display()))?;
-                }
+            // On ne retire que nos fichiers, la carte en dernier : elle dit où est la moitié d'un autre disque.
+            let mut list = cstudio::prepare::files(&m.path);
+            list.sort_by_key(|p| p.ends_with("carte.json"));
+            for p in &list {
+                std::fs::remove_file(p).map_err(|e| format!("{} : {e}", p.display()))?;
             }
+            // Un dossier qui contient autre chose reste.
+            list.iter().filter_map(|p| p.parent()).filter(|p| *p != m.path).for_each(|p| {
+                let _ = std::fs::remove_dir(p);
+            });
             std::fs::remove_dir(&m.path)
         } else {
             for p in parts(&m.path).iter().chain(&m.mmproj) {
@@ -328,6 +468,68 @@ impl Studio {
         };
         self.refresh();
         r.map_err(|e| e.to_string())
+    }
+
+    /// Où ranger une création : le dossier choisi dans les réglages, sinon celui de Windows.
+    pub fn out(&self, kind: media::Kind) -> PathBuf {
+        use media::Kind::*;
+        let s = self.settings();
+        let own = match kind {
+            Image => s.out_images,
+            Video => s.out_videos,
+            _ => s.out_sounds,
+        };
+        if own.as_os_str().is_empty() { media::out_dir(kind) } else { own }
+    }
+
+    /// La copie d'un très gros modèle sur un second disque.
+    pub fn copy_of(&self, m: &Found) -> Option<PathBuf> {
+        let name = m.path.file_name().filter(|_| m.prepared)?;
+        self.dirs().into_iter().map(|d| d.join(name)).find(|d| *d != m.path && d.join("experts.bin").is_file() && !d.join("carte.json").is_file())
+    }
+    pub fn drop_copy(&self, m: &Found) -> Result<(), String> {
+        let Some(d) = self.copy_of(m) else { return Ok(()) };
+        std::fs::remove_file(d.join("experts.bin")).map_err(|e| format!("Copie impossible à retirer : {e}"))?;
+        let _ = std::fs::remove_dir(d);
+        Ok(())
+    }
+    /// Recopie un très gros modèle sur le second disque.
+    pub fn copy_model(&self, m: &Found) {
+        let (from, id) = (m.path.join("experts.bin"), m.id.clone());
+        let to = self.settings().second.join(m.path.file_name().unwrap_or_default()).join("experts.bin");
+        self.start(&format!("copie {id}"), &format!("Copie de {id}"), move |t| {
+            let fail = |e: std::io::Error| format!("Copie impossible : {e}");
+            let total = std::fs::metadata(&from).map_err(fail)?.len();
+            let dir = to.parent().ok_or("Dossier invalide.")?;
+            room(dir, total)?;
+            std::fs::create_dir_all(dir).map_err(fail)?;
+            t.note("Copie sur le second disque");
+            let part = to.with_extension("partiel");
+            let copy = || -> std::io::Result<bool> {
+                let (mut a, mut b) = (std::fs::File::open(&from)?, std::fs::File::create(&part)?);
+                let (mut buf, mut done) = (vec![0; 4 << 20], 0);
+                loop {
+                    let n = a.read(&mut buf)?;
+                    if n == 0 {
+                        b.sync_all()?;
+                        return Ok(true);
+                    }
+                    b.write_all(&buf[..n])?;
+                    done += n as u64;
+                    if !t.progress(done, total) {
+                        return Ok(false);
+                    }
+                }
+            };
+            match copy() {
+                Ok(true) => std::fs::rename(&part, &to).map_err(fail).map(|()| "Copie prête".into()),
+                r => {
+                    let _ = std::fs::remove_file(&part);
+                    let _ = std::fs::remove_dir(dir);
+                    Err(r.map_or_else(fail, |_| win::STOPPED.into()))
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------ serveur
@@ -343,13 +545,15 @@ impl Studio {
         let s = self.settings();
         json!({
             "dirs": self.dirs(), "llama": engines::exe("llama", "llama-server.exe"), "keep": s.keep, "tolerance": s.tolerance,
-            "context": s.context, "parent": std::process::id(),
+            "context": s.context, "parent": std::process::id(), "threads": s.threads, "idle": s.idle_minutes, "port": s.port,
+            "compute": s.compute, "vram": s.vram,
         })
     }
 
     /// Démarre le serveur local, ou le redémarre si un réglage a changé. Bloquant : à appeler hors de l'interface.
     pub fn ensure(&self) -> Result<u16, String> {
-        let config = self.config().to_string();
+        let set = self.config();
+        let config = set.to_string();
         let mut g = lock(&self.0.server);
         if let Some(s) = g.as_mut()
             && s.config == config
@@ -367,14 +571,23 @@ impl Studio {
         std::fs::write(&file, &config).map_err(|e| e.to_string())?;
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
         // Port fixe, pour que les outils de code gardent la même adresse. Le suivant s'il est pris.
-        for port in 11500..11510u16 {
+        let ports = match set["port"].as_u64() {
+            Some(p @ 1..) => p as u16..=p as u16,
+            _ => 11500..=11509,
+        };
+        for port in ports {
             if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
+                if set["port"] != 0 {
+                    return Err(format!("Le port {port} est déjà pris par un autre logiciel. Choisis-en un autre dans les réglages."));
+                }
                 continue;
             }
             let mut child = win::hidden(&me)
                 .arg("--cstudio")
                 .arg(&file)
                 .arg(port.to_string())
+                .env("CSTUDIO_CALCUL", set["compute"].as_str().unwrap_or("auto"))
+                .env("CSTUDIO_CARTE", if set["vram"] == false { "0" } else { "1" })
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -435,10 +648,13 @@ pub fn serve(file: &str, port: &str) -> i32 {
         port: port.parse().unwrap_or(11500),
         dirs: v["dirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(PathBuf::from)).collect(),
         llama: v["llama"].as_str().map(PathBuf::from),
-        threads: cstudio::os::physical_cores(),
+        threads: match v["threads"].as_u64() {
+            Some(n @ 1..) => n as usize,
+            _ => cstudio::os::physical_cores(),
+        },
         keep_free: (v["keep"].as_f64().unwrap_or(1.0) * 1e9) as u64,
-        tolerance: v["tolerance"].as_f64().unwrap_or(0.2) as f32,
-        idle_minutes: 10,
+        tolerance: v["tolerance"].as_f64().unwrap_or(0.1) as f32,
+        idle_minutes: v["idle"].as_u64().unwrap_or(10),
         context: v["context"].as_u64().unwrap_or(16384) as usize,
     };
     cstudio::server::run(cfg).map_or(3, |()| 0)
@@ -478,11 +694,15 @@ impl Read for Body {
 
 /// Envoie une demande à un serveur de cette machine ; rend le code et le corps à lire.
 pub fn send(port: u16, method: &str, path: &str, body: Option<&Value>, wait: Duration) -> Result<(u16, impl BufRead + use<>), String> {
+    send_with(port, "", method, path, body, wait)
+}
+/// `key` : le mot de passe d'un moteur lancé par nous, vide s'il n'en a pas.
+fn send_with(port: u16, key: &str, method: &str, path: &str, body: Option<&Value>, wait: Duration) -> Result<(u16, impl BufRead + use<>), String> {
     let fail = |e: std::io::Error| format!("Le moteur local ne répond pas : {e}");
     let mut c = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).map_err(fail)?;
     c.set_read_timeout(Some(wait)).map_err(fail)?;
     let b = body.map(|b| b.to_string()).unwrap_or_default();
-    write!(c, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).map_err(fail)?;
+    write!(c, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Api-Key: {key}\r\nConnection: close\r\n\r\n{b}", b.len()).map_err(fail)?;
     let mut r = BufReader::new(c);
     let mut l = String::new();
     r.read_line(&mut l).map_err(fail)?;
@@ -536,6 +756,25 @@ mod tests {
             c.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"a\":[\r\n5\r\n1,2]}\r\n0\r\n\r\n").unwrap();
         });
         assert_eq!(call(port, "GET", "/", None, Duration::from_secs(2)).unwrap()["a"][1], 2);
+    }
+
+    #[test]
+    fn bounds_settings() {
+        let read = |s: &str| Settings::read(s.as_bytes());
+        // Un fichier d'avant ces réglages prend les valeurs conseillées et garde les siennes.
+        let s = read(r#"{"keep":2.0,"model":"qwen3-4b"}"#);
+        assert!(s.keep == 2.0 && s.model == "qwen3-4b" && s.compute == "auto" && s.vram && s.history && s.idle_minutes == 10 && s.max_tokens == 4096);
+        let s = read(r#"{"compute":"turbo","threads":100000,"idle_minutes":99999,"port":80,"temperature":-3,"top_p":9,"top_k":100000,"repeat":0,"max_tokens":0,"seed":99999999999,"context":1,"keep":-1,"precision":7}"#);
+        assert!(s.compute == "auto" && s.threads < 1000 && s.idle_minutes == 240 && s.port == 0 && s.temperature == 0.0 && s.top_p == 1.0 && s.top_k == 200);
+        assert!(s.repeat == 1.0 && s.max_tokens == 64 && s.seed == u32::MAX as u64 && s.context == 2048 && s.keep == 0.5 && s.tolerance == 0.2);
+        // Les anciennes valeurs : Équilibré valait 0,2, Fidèle 0.
+        assert!(read(r#"{"tolerance":0.2}"#).tolerance == 0.1 && read(r#"{"tolerance":0.0}"#).tolerance == 0.0 && read(r#"{"precision":0.2}"#).tolerance == 0.2);
+        assert!(margin(4 << 30) == 0.5 && margin(8 << 30) == 1.0 && margin(17_000_000_000) == 2.0);
+        assert_eq!(read(&format!(r#"{{"system":"{}"}}"#, "é".repeat(5000))).system.chars().count(), 4000);
+        let s = read(r#"{"threads":-2,"keep":4.0,"model":"x"}"#);
+        assert!(s.threads == 0 && s.keep == 4.0 && s.model == "x");
+        let d = serde_json::to_string(&Settings::default()).unwrap();
+        assert_eq!(serde_json::to_string(&read(&d)).unwrap(), d);
     }
 
     #[test]

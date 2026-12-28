@@ -264,28 +264,28 @@ pub fn memory() -> MEMORYSTATUSEX {
 
 // ---------------------------------------------------------------- PDH
 
-struct Pdh {
+pub struct Pdh {
     query: PDH_HQUERY,
     buf: Vec<u64>,
 }
 
 impl Pdh {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut query = PDH_HQUERY::default();
         // SAFETY: création d'une requête temps réel.
         unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
         Self { query, buf: Vec::new() }
     }
-    fn add(&self, path: PCWSTR) -> Option<PDH_HCOUNTER> {
+    pub fn add(&self, path: PCWSTR) -> Option<PDH_HCOUNTER> {
         let mut c = PDH_HCOUNTER::default();
         // SAFETY: chemin constant terminé par zéro.
         (unsafe { PdhAddEnglishCounterW(self.query, path, 0, &mut c) } == 0).then_some(c)
     }
-    fn collect(&self) {
+    pub fn collect(&self) {
         // SAFETY: requête ouverte dans new().
         unsafe { PdhCollectQueryData(self.query) };
     }
-    fn each(&mut self, c: Option<PDH_HCOUNTER>, mut f: impl FnMut(&str, f64)) {
+    pub fn each(&mut self, c: Option<PDH_HCOUNTER>, mut f: impl FnMut(&str, f64)) {
         let Some(c) = c else { return };
         let (mut size, mut count) = ((self.buf.len() * 8) as u32, 0u32);
         for _ in 0..3 {
@@ -319,7 +319,7 @@ impl Pdh {
             return;
         }
     }
-    fn one(&mut self, c: Option<PDH_HCOUNTER>) -> f64 {
+    pub fn one(&mut self, c: Option<PDH_HCOUNTER>) -> f64 {
         let mut v = 0.0;
         self.each(c, |_, x| v = x);
         v
@@ -346,7 +346,7 @@ pub fn process_path(pid: u32) -> Option<PathBuf> {
 }
 
 /// « Google Chrome » plutôt que « chrome.exe », lu dans la fiche de version du fichier.
-fn description(path: &std::path::Path) -> Option<String> {
+pub fn description(path: &std::path::Path) -> Option<String> {
     let p = HSTRING::from(path);
     // SAFETY: les pointeurs rendus par VerQueryValueW restent dans `data`, vivant jusqu'au retour.
     unsafe {

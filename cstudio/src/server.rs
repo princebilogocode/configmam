@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,10 +39,30 @@ pub struct Found {
     pub path: PathBuf,
     pub prepared: bool,
     pub mmproj: Option<PathBuf>,
+    /// Tourne sur notre moteur, sinon sur llama.cpp.
+    pub ours: bool,
+    /// llama.cpp sait aussi le faire tourner, avec ses images ou sur une grosse carte.
+    pub both: bool,
     pub size: u64,
 }
 
 /// Les modèles de texte installés dans `dirs`.
+/// Le format d'un modèle à trois valeurs, `None` pour tous les autres. Lire un en-tête prend une fraction de seconde :
+/// la réponse est gardée tant que le fichier ne change pas.
+fn ternary(p: &Path) -> Option<u32> {
+    type Seen = std::collections::HashMap<PathBuf, (Option<SystemTime>, Option<u32>)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let date = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let Some(x) = SEEN.lock().unwrap().get_or_insert_default().get(p)
+        && x.0 == date
+    {
+        return x.1;
+    }
+    let raw = crate::gguf::Gguf::open(p).ok().and_then(|g| crate::model::ternary(&g));
+    SEEN.lock().unwrap().get_or_insert_default().insert(p.to_owned(), (date, raw));
+    raw
+}
+
 pub fn models(dirs: &[PathBuf]) -> Vec<Found> {
     let mut v: Vec<Found> = vec![];
     for d in dirs {
@@ -52,17 +72,21 @@ pub fn models(dirs: &[PathBuf]) -> Vec<Found> {
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
             if p.join("carte.json").is_file() {
-                v.push(Found { id: name, path: p.clone(), prepared: true, mmproj: None, size: len(&p.join("experts.bin")) + len(&p.join("base.gguf")) });
+                v.push(Found { id: name, path: p.clone(), prepared: true, ours: true, both: false, mmproj: None, size: crate::prepare::files(p).iter().map(|f| len(f)).sum() });
                 continue;
             }
             let Some(stem) = name.strip_suffix(".gguf") else { continue };
             // les parties 2 et suivantes, et les modules de vision, accompagnent un autre fichier
             let part = stem.rsplit_once("-of-").and_then(|x| x.0.rsplit_once('-')).map(|x| x.1);
-            if stem.starts_with("mmproj") || stem.ends_with(".mmproj") || part.is_some_and(|n| n != "00001") {
+            if stem.starts_with("mmproj") || stem.ends_with(".mmproj") || stem.ends_with(".mtp") || part.is_some_and(|n| n != "00001") {
                 continue;
             }
             let mm = p.with_file_name(format!("{stem}.mmproj.gguf"));
-            v.push(Found { id: stem.to_owned(), path: p.clone(), prepared: false, size: len(p), mmproj: mm.is_file().then_some(mm) });
+            let mmproj = mm.is_file().then_some(mm);
+            let (size, raw) = (len(p), ternary(p));
+            // Seul llama.cpp voit les images, et il ne lit que le format 42.
+            let (ours, both) = (raw.is_some(), raw == Some(42));
+            v.push(Found { id: stem.to_owned(), path: p.clone(), prepared: false, ours, both, size, mmproj: mmproj.filter(|_| !ours || both) });
         }
     }
     v.sort_by(|a, b| a.id.cmp(&b.id).then(b.prepared.cmp(&a.prepared)));
@@ -106,6 +130,8 @@ pub struct Server {
     last: Mutex<Instant>,
     active: AtomicU64,
     cancel: AtomicBool,
+    /// Demandes arrivées qui attendent le modèle.
+    waiting: AtomicUsize,
 }
 
 /// Cartes vues par llama.cpp : « Vulkan0: Quadro M1000M (2213 MiB, 1910 MiB free) ».
@@ -116,12 +142,24 @@ fn devices(exe: &Path) -> String {
     c.output().map(|o| [o.stdout, o.stderr].concat()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
-/// Répartit le travail entre une vraie carte et la puce graphique du processeur.
-///
-/// Laissé seul, llama.cpp partage le modèle avec la puce, plus lente, et réserve 1 Go de marge, la moitié d'une
-/// petite carte. Mesuré sur une Quadro de 2 Go et une Intel HD 530 : 10,7 tokens/s au lieu de 4,3.
-fn placement(list: &str, vision: bool) -> Vec<String> {
-    let all: Vec<(&str, &str, u64)> = list
+/// Une carte d'au moins 5 Go : elle bat largement le processeur.
+fn strong(list: &str) -> bool {
+    cards(list).1.iter().any(|d| d.2 >= 5000)
+}
+
+/// Une demande contient-elle une image, dans l'un des trois langages ?
+fn pictures(b: &Value) -> bool {
+    match b {
+        Value::Object(o) => o.get("type").and_then(Value::as_str).is_some_and(|t| ["image", "image_url", "input_image"].contains(&t)) || o.iter().any(|(k, v)| ["messages", "input", "content"].contains(&k.as_str()) && pictures(v)),
+        Value::Array(a) => a.iter().any(pictures),
+        _ => false,
+    }
+}
+
+type Card<'a> = (&'a str, &'a str, u64);
+/// Les puces intégrées, puis les vraies cartes : identifiant, nom, mémoire en Mio.
+fn cards(list: &str) -> (Vec<Card<'_>>, Vec<Card<'_>>) {
+    let all: Vec<Card> = list
         .lines()
         .filter_map(|l| {
             let (id, rest) = l.trim().split_once(": ")?;
@@ -141,7 +179,17 @@ fn placement(list: &str, vision: bool) -> Vec<String> {
             has(&["adreno"]) || has(&["radeon"]) && has(&["graphics"]) && !has(&["rx ", "pro "])
         }
     };
-    let (chips, cards): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| chip(d.1));
+    all.into_iter().partition(|d| chip(d.1))
+}
+
+/// Répartit le travail entre une vraie carte et la puce graphique du processeur.
+///
+/// Laissé seul, llama.cpp partage le modèle avec la puce, plus lente, et réserve 1 Go de marge, la moitié d'une
+/// petite carte. Mesuré sur une Quadro de 2 Go et une Intel HD 530 : 10,7 tokens/s au lieu de 4,3.
+///
+/// `all_in` : tout sur la carte, sans partage avec le processeur. Le chargement échoue si elle est trop petite.
+fn placement(list: &str, vision: bool, all_in: bool) -> Vec<String> {
+    let (chips, cards) = cards(list);
     // Un lot de 512 occupe une petite carte si longtemps que Windows la croit figée et la réinitialise
     // (« device lost »). Par 128, la vitesse mesurée est la même.
     let gentle = || ["--ubatch-size".to_owned(), "128".to_owned()];
@@ -156,7 +204,16 @@ fn placement(list: &str, vision: bool) -> Vec<String> {
     if small < 6000 {
         a.extend(gentle());
     }
+    if all_in {
+        a.extend(["-ngl".into(), "all".into()]);
+    }
     a
+}
+
+/// Réglages de l'utilisateur : « auto », « cpu », « gpu » ou « hybride », et l'usage de la mémoire de la carte.
+fn compute() -> (String, bool) {
+    let v = |k| std::env::var(k).unwrap_or_default();
+    (v("CSTUDIO_CALCUL"), v("CSTUDIO_CARTE") != "0")
 }
 
 fn now() -> u64 {
@@ -193,6 +250,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         last: Mutex::new(Instant::now()),
         active: AtomicU64::new(0),
         cancel: AtomicBool::new(false),
+        waiting: AtomicUsize::new(0),
     });
     let w = s.clone();
     std::thread::spawn(move || w.background());
@@ -241,19 +299,21 @@ impl Server {
         *self.status.lock().unwrap() = Status::default();
     }
 
-    fn load(&self, l: &mut Loaded, id: &str) -> Result<(), String> {
+    /// `sees` : la discussion contient une image.
+    fn load(&self, l: &mut Loaded, id: &str, sees: bool) -> Result<(), String> {
         let list = models(&self.cfg.dirs);
         // Les outils de code envoient parfois leur propre nom de modèle : on garde alors celui qui est chargé.
         let m = list.iter().find(|m| m.id == id).or_else(|| list.iter().find(|m| m.id == l.id)).or(list.first()).ok_or("aucun modèle installé dans CStudio")?;
         if l.id == m.id {
             let alive = if let Runner::Llama { child, .. } = &mut l.run { matches!(child.try_wait(), Ok(None)) } else { true };
-            if alive {
+            // Un modèle chargé pour ses images les garde : la question suivante en parlera sans doute encore.
+            if alive && !(sees && m.mmproj.is_some() && matches!(l.run, Runner::Ours(_))) {
                 return Ok(());
             }
         }
         self.unload(l);
         *self.status.lock().unwrap() = Status { model: m.id.clone(), phase: "chargement", ..Default::default() };
-        let r = self.start(m);
+        let r = self.start(m, sees);
         let mut st = self.status.lock().unwrap();
         st.phase = "";
         match r {
@@ -273,18 +333,24 @@ impl Server {
         }
     }
 
-    fn start(&self, m: &Found) -> Result<Runner, String> {
-        if let (false, Some(exe)) = (m.prepared, &self.cfg.llama) {
-            let place = placement(&devices(exe), m.mmproj.is_some());
+    fn start(&self, m: &Found, sees: bool) -> Result<Runner, String> {
+        let (how, card) = compute();
+        // Notre moteur calcule ces modèles sur le processeur, plus vite que llama.cpp sur une petite carte.
+        let theirs = |exe: &Path| !m.ours || m.both && (sees && m.mmproj.is_some() || card && (how == "gpu" || how != "cpu" && strong(&devices(exe))));
+        if let Some(exe) = self.cfg.llama.as_ref().filter(|e| theirs(e)) {
+            let place = if how == "cpu" || !card { vec!["--device".into(), "none".into()] } else { placement(&devices(exe), m.mmproj.is_some(), how == "gpu") };
             let r = self.start_llama(exe, m, &place);
             // Un pilote peut refuser cette répartition : llama.cpp choisit alors seul.
             return if r.is_err() && !place.is_empty() { self.start_llama(exe, m, &[]) } else { r };
         }
-        let limits = Limits { keep_free: self.cfg.keep_free, max: 0, vram: true };
+        let limits = Limits { keep_free: self.cfg.keep_free, max: 0, vram: card && how != "cpu" };
         // Une copie des experts sur un second disque double le débit.
         let name = m.path.file_name().unwrap_or_default();
         let mirror = self.cfg.dirs.iter().map(|d| d.join(name).join("experts.bin")).find(|p| m.prepared && p.is_file() && !p.starts_with(&m.path));
-        Engine::open(&m.path, Setup { threads: self.cfg.threads, limits, mirror }).map(|e| Runner::Ours(Box::new(e)))
+        Engine::open(&m.path, Setup { threads: self.cfg.threads, limits, mirror }).map(|mut e| {
+            e.memo = self.cfg.dirs.first().map(|d| d.join("lectures"));
+            Runner::Ours(Box::new(e))
+        })
     }
 
     fn start_llama(&self, exe: &Path, m: &Found, place: &[String]) -> Result<Runner, String> {
@@ -351,7 +417,10 @@ impl Server {
                 http::json(c, 200, &json!({"ok": true}));
             }
             ("POST", "/cstudio/charger") => {
-                let r = self.load(&mut self.loaded.lock().unwrap(), body()["model"].as_str().unwrap_or(""));
+                let r = {
+                    let b = body();
+                    self.load(&mut self.loaded.lock().unwrap(), b["model"].as_str().unwrap_or(""), b["images"] == true)
+                };
                 *self.last.lock().unwrap() = Instant::now();
                 match r {
                     Ok(()) => http::json(c, 200, &json!({"ok": true})),
@@ -398,9 +467,11 @@ impl Server {
         if a.messages.is_empty() {
             return http::json(c, 400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": "aucun message"}}));
         }
+        self.waiting.fetch_add(1, Relaxed);
         let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiting.fetch_sub(1, Relaxed);
         self.cancel.store(false, Relaxed);
-        if let Err(e) = self.load(&mut l, &a.model) {
+        if let Err(e) = self.load(&mut l, &a.model, pictures(b)) {
             return fail(&e);
         }
         a.model = l.id.clone();
@@ -424,32 +495,86 @@ impl Server {
                     Api::Messages => Box::new(MessagesOut::new(c, &a)),
                     Api::Responses => Box::new(ResponsesOut::new(c, &a)),
                 };
-                self.answer(e, &a, &mut *w);
+                let said = self.answer(e, &a, &mut *w);
+                drop(w);
+                let _ = c.shutdown(std::net::Shutdown::Write); // la réponse est complète, le client n'attend pas la suite
+                self.status.lock().unwrap().phase = "";
+                if let Some(said) = said {
+                    self.look_ahead(e, a, said);
+                }
             }
         }
         self.status.lock().unwrap().phase = "";
         *self.last.lock().unwrap() = Instant::now();
     }
 
-    fn answer(&self, e: &mut Engine, a: &Ask, w: &mut dyn Writer) {
+    /// Au tour suivant, le gabarit réécrit souvent la réponse sans sa réflexion : un modèle à état doit alors la relire.
+    /// Autant le faire pendant que la personne lit, et s'arrêter dès qu'une demande arrive.
+    fn look_ahead(&self, e: &mut Engine, a: Ask, said: String) {
+        if !e.model.recurrent() {
+            return;
+        }
+        const MARK: &str = "\u{1}suite\u{1}";
+        let mut m = a.messages;
+        m.push(json!({"role": "assistant", "content": said}));
+        m.push(json!({"role": "user", "content": MARK}));
+        let Ok(text) = chat::render(e.template.as_deref(), &m, &a.tools, a.think) else { return };
+        let Some(i) = text.find(MARK) else { return };
+        let mut ids = e.tok.encode(&text[..i], true);
+        ids.pop(); // le dernier token peut fusionner avec le début de la question
+        if let Err(e) = e.read_ahead(&ids, &|| self.waiting.load(Relaxed) == 0 && !self.cancel.load(Relaxed)) {
+            eprintln!("lecture d'avance : {e}");
+        }
+    }
+
+    /// Combien de tokens du début ne dépendent pas de la discussion : les consignes et les outils.
+    fn constant(&self, e: &Engine, a: &Ask, ids: &[u32]) -> usize {
+        const MARK: &str = "\u{1}question\u{1}";
+        let Some(i) = a.messages.iter().position(|m| m["role"] == "user") else { return 0 };
+        let mut m = a.messages[..i].to_vec();
+        m.push(json!({"role": "user", "content": MARK}));
+        let Ok(t) = chat::render(e.template.as_deref(), &m, &a.tools, a.think) else { return 0 };
+        let Some(i) = t.find(MARK) else { return 0 };
+        e.tok.encode(&t[..i], true).iter().zip(ids).take_while(|(a, b)| a == b).count().saturating_sub(1)
+    }
+
+    /// Rend le texte de la réponse si elle est allée au bout sans appeler d'outil.
+    fn answer(&self, e: &mut Engine, a: &Ask, w: &mut dyn Writer) -> Option<String> {
+        let mut said = Some(String::new());
         let text = match chat::render(e.template.as_deref(), &a.messages, &a.tools, a.think) {
             Ok(t) => t,
-            Err(m) => return w.fail(&m),
+            Err(m) => {
+                w.fail(&m);
+                return None;
+            }
         };
         let ids = e.tok.encode(&text, true);
+        let mut o = a.options.clone();
+        o.keep = self.constant(e, a, &ids);
         {
             let mut s = self.status.lock().unwrap();
             (s.phase, s.prompt, s.done, s.error) = ("lecture", ids.len(), 0, String::new());
         }
         if !w.begin() {
-            return;
+            return None;
         }
+        let mut send = |w: &mut dyn Writer, e: Event| {
+            match (&e, &mut said) {
+                (Event::Text(t), Some(s)) => s.push_str(t),
+                (Event::Call(..), _) => said = None,
+                _ => {}
+            }
+            w.event(e)
+        };
         let mut p = Parser::new(&a.tools, a.stops.clone(), text.trim_end().ends_with("<think>"));
+        if e.tok.harmony {
+            p = p.harmony(&text);
+        }
         let start = Instant::now();
         let mut first: Option<Instant> = None;
         let mut n = 0;
         let mut pinged = Instant::now();
-        let r = e.generate(&ids, &a.options, &mut |t, rep| {
+        let r = e.generate(&ids, &o, &mut |t, rep| {
             if self.cancel.load(Relaxed) {
                 return false;
             }
@@ -479,11 +604,11 @@ impl Server {
                     s.speed = (n - 1) as f32 / f.elapsed().as_secs_f32().max(1e-3);
                 }
             }
-            p.push(t, false).into_iter().all(|e| w.event(e)) && !p.stopped
+            p.push(t, false).into_iter().all(|e| send(w, e)) && !p.stopped
         });
         match r {
             Ok(r) => {
-                p.push("", true).into_iter().all(|e| w.event(e));
+                p.push("", true).into_iter().all(|e| send(w, e));
                 let mut s = self.status.lock().unwrap();
                 s.stats = r.experts;
                 (s.accepted, s.drafted) = (r.accepted, r.drafted);
@@ -491,10 +616,12 @@ impl Server {
                 s.speed = r.tokens as f32 / r.time.as_secs_f32().max(1e-3);
                 drop(s);
                 w.end(&r, r.tokens >= a.options.max);
+                said.filter(|_| !self.cancel.load(Relaxed))
             }
             Err(m) => {
                 self.status.lock().unwrap().error = m.clone();
                 w.fail(&m);
+                None
             }
         }
     }
@@ -999,6 +1126,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picture_is_seen_in_the_three_languages() {
+        let has = |v: Value| pictures(&v);
+        assert!(has(json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "?"}, {"type": "image_url", "image_url": {"url": "data:"}}]}]})));
+        assert!(has(json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]})));
+        assert!(has(json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:"}]}]})));
+        // En parler ne suffit pas, et un outil nommé « image » non plus.
+        assert!(!has(json!({"messages": [{"role": "user", "content": "image_url"}], "tools": [{"type": "image"}]})));
+    }
+
+    #[test]
+    fn a_big_card_is_not_a_small_one() {
+        assert!(!strong("  Vulkan0: Quadro M1000M (2213 MiB, 1910 MiB free)\n  Vulkan1: Intel(R) HD Graphics 530 (8100 MiB, 8000 MiB free)"));
+        assert!(strong("  Vulkan0: NVIDIA GeForce RTX 3060 (12288 MiB, 11800 MiB free)"));
+    }
+
+    #[test]
     fn gathers_system_messages() {
         let go = |p: &str, v: Value| serde_json::from_slice::<Value>(&tidy(p, v.to_string().as_bytes()).unwrap()).unwrap();
         let r = go("/v1/responses", json!({"input": [{"role": "developer", "content": [{"type": "input_text", "text": "A"}]}, {"role": "user", "content": "q"}, {"role": "developer", "content": "B"}], "tools": [{"type": "namespace"}, {"type": "function", "name": "f"}]}));
@@ -1012,12 +1155,12 @@ mod tests {
     #[test]
     fn spreads_work_between_card_and_chip() {
         let l = "load_backend: loaded Vulkan backend from C:\\x\\ggml-vulkan.dll\nAvailable devices:\n  Vulkan0: Quadro M1000M (2213 MiB, 1910 MiB free)\n  Vulkan1: Intel(R) HD Graphics 530 (8131 MiB, 7469 MiB free)\n";
-        assert_eq!(placement(l, true).join(" "), "--device Vulkan0 --fit-target 138 --mmproj-device Vulkan1 --ubatch-size 128");
-        assert_eq!(placement(l, false).join(" "), "--device Vulkan0 --fit-target 138 --ubatch-size 128");
-        assert_eq!(placement("  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11200 MiB free)", true).join(" "), "--device CUDA0 --fit-target 768");
-        assert_eq!(placement("  Vulkan0: Intel(R) UHD Graphics (8000 MiB, 7000 MiB free)", true).join(" "), "--ubatch-size 128");
-        assert!(placement("", true).is_empty());
-        let one = |n: &str| placement(&format!("  Vulkan0: {n} (16368 MiB, 15000 MiB free)"), false).join(" ");
+        assert_eq!(placement(l, true, false).join(" "), "--device Vulkan0 --fit-target 138 --mmproj-device Vulkan1 --ubatch-size 128");
+        assert_eq!(placement(l, false, false).join(" "), "--device Vulkan0 --fit-target 138 --ubatch-size 128");
+        assert_eq!(placement("  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11200 MiB free)", true, false).join(" "), "--device CUDA0 --fit-target 768");
+        assert_eq!(placement("  Vulkan0: Intel(R) UHD Graphics (8000 MiB, 7000 MiB free)", true, false).join(" "), "--ubatch-size 128");
+        assert!(placement("", true, false).is_empty());
+        let one = |n: &str| placement(&format!("  Vulkan0: {n} (16368 MiB, 15000 MiB free)"), false, false).join(" ");
         for card in ["AMD Radeon RX 7800 XT", "Radeon RX Vega", "AMD Radeon RX 580 Series", "AMD Radeon PRO W7700", "Intel(R) Arc(TM) A770 Graphics", "Intel(R) Arc(TM) B580 Graphics", "NVIDIA GeForce RTX 4080"] {
             assert_eq!(one(card), "--device Vulkan0 --fit-target 1023", "{card}");
         }
@@ -1025,6 +1168,7 @@ mod tests {
             assert_eq!(one(chip), "--ubatch-size 128", "{chip}");
         }
         let both = "  Vulkan0: AMD Radeon RX 6500 XT (4096 MiB, 3900 MiB free)\n  Vulkan1: AMD Radeon(TM) Graphics (8000 MiB, 7000 MiB free)";
-        assert_eq!(placement(both, true).join(" "), "--device Vulkan0 --fit-target 256 --mmproj-device Vulkan1 --ubatch-size 128");
+        assert_eq!(placement(both, true, false).join(" "), "--device Vulkan0 --fit-target 256 --mmproj-device Vulkan1 --ubatch-size 128");
+        assert!(placement(both, false, true).join(" ").ends_with("-ngl all"));
     }
 }

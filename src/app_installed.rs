@@ -58,11 +58,11 @@ pub enum Act {
     Remove(String),
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn background(ctx: &Context, f: impl FnOnce() + Send + 'static) {
+pub fn background(ctx: &Context, f: impl FnOnce() + Send + 'static) {
     let c = ctx.clone();
     let _ = std::thread::Builder::new().name("tache".into()).spawn(move || {
         f();
@@ -350,6 +350,7 @@ impl App {
     pub fn dialogs(&mut self, ctx: &Context) {
         self.stop_dialog(ctx);
         self.removal_dialog(ctx);
+        self.memory_dialog(ctx);
         let mut g = lock(&self.toast);
         if let Some((t, at)) = g.as_ref() {
             if at.elapsed() > Duration::from_secs(4) {
@@ -623,7 +624,7 @@ fn process_list(ui: &mut Ui, t: &[Target]) {
 }
 
 /// Rend vrai si l'utilisateur a cliqué dehors ou appuyé sur Échap.
-fn modal(id: &str, ctx: &Context, add: impl FnOnce(&mut Ui)) -> bool {
+pub fn modal(id: &str, ctx: &Context, add: impl FnOnce(&mut Ui)) -> bool {
     let dark = ctx.global_style().visuals.dark_mode;
     let p = if dark { DARK } else { LIGHT };
     let f = Frame::new().fill(p.card).corner_radius(12).inner_margin(22).stroke(Stroke::new(1.0, p.line));
@@ -637,12 +638,12 @@ fn modal(id: &str, ctx: &Context, add: impl FnOnce(&mut Ui)) -> bool {
         .should_close()
 }
 
-fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(8.0);
     ui.horizontal(add);
 }
 
-fn danger(ui: &mut Ui, t: &str) -> bool {
+pub fn danger(ui: &mut Ui, t: &str) -> bool {
     let p = pal(ui);
     ui.add(Button::new(RichText::new(t).color(p.bg)).fill(p.bad)).clicked()
 }

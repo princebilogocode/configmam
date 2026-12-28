@@ -13,12 +13,17 @@ pub enum Kind {
     Music,
     Video,
     Listen,
+    /// Imitation d'une voix enregistrée.
+    Clone,
+    /// Nettoyage d'un enregistrement.
+    Clean,
 }
 impl Kind {
     pub fn engine(self) -> &'static str {
         match self {
             Kind::Image | Kind::Video => "sd",
-            Kind::Voice => "voix",
+            Kind::Voice | Kind::Clean => "voix",
+            Kind::Clone => "llama",
             Kind::Music => "musique",
             Kind::Listen => "ecoute",
         }
@@ -120,6 +125,19 @@ pub static ASSETS: &[Asset] = &[
         id: "amy", name: "Amy, anglais", what: "Voix féminine américaine.", kind: Kind::Voice, steps: 0, need: 0.4,
         files: &[("vits-piper-en_US-amy-medium", tts!("vits-piper-en_US-amy-medium.tar.bz2"), 67223746, "9a5d1fc497f85e8022b785bff5f8105203b1e33099ee6265203efc70b0cb0264")],
         args: &["{0}", "en_US-amy-medium.onnx"],
+    },
+    Asset {
+        id: voice::MODEL, name: "Imiter une voix, français", what: "Lit un texte avec ta voix, à partir de dix secondes d'enregistrement. Pocket TTS, de Kyutai.", kind: Kind::Clone, steps: 0, need: 1.0,
+        files: &[
+            ("pocket-tts-fr.gguf", hf!("EryriLabs/pocket-tts-GGUF", "french/pocket-tts-french.gguf"), 612681760, "73db75f9ead052c3b488ff1e3aea4a1558ce9d22ebcb7bd6489687fb89c62a1c"),
+            ("pocket-tts-fr.mmproj.gguf", hf!("EryriLabs/pocket-tts-GGUF", "french/mmproj-pocket-tts-french.gguf"), 59858080, "ef157baf2b7c422caa2f66bee1f0b14829348ede347e1c756cb306925c23b8b7"),
+        ],
+        args: &["-m", "{0}", "--mmproj", "{1}", "--device", "none"],
+    },
+    Asset {
+        id: voice::CLEANER, name: "Nettoyage du son", what: "Retire le souffle et les bruits de fond d'un enregistrement.", kind: Kind::Clean, steps: 0, need: 0.3,
+        files: &[("dpdfnet2-48k.onnx", "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet2_48khz_hr.onnx", 10596848, "0b399f8a58dc4d70d8cd97541f5c39869406145193b957d00a03b66070944928")],
+        args: &["--speech-denoiser-dpdfnet-model={0}"],
     },
     Asset {
         id: "stable-audio-musique", name: "Stable Audio 3, musique", what: "Morceaux instrumentaux en stéréo, jusqu'à deux minutes.", kind: Kind::Music, steps: 8, need: 1.6,
@@ -240,7 +258,7 @@ pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
         t.studio.change(|s| match a.kind {
             Kind::Image => s.image = a.id.into(),
             Kind::Voice => s.voice = a.id.into(),
-            Kind::Music | Kind::Video | Kind::Listen => {}
+            _ => {}
         });
         Ok("Installé".into())
     });
@@ -387,7 +405,7 @@ pub fn paint(s: &Studio, p: Paint) {
         let at = t.studio.has(&p.model).ok_or("Ce modèle n'est plus là.")?;
         t.note("Chargement du modèle");
         t.studio.free_memory(); // le modèle de texte et l'image se gêneraient
-        let dir = out_dir(Kind::Image);
+        let dir = t.studio.out(Kind::Image);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(preview());
         let out = dir.join(format!("image-{}.png", stamp()));
@@ -418,7 +436,7 @@ pub fn speak(s: &Studio, voice: String, text: String, speed: f32) {
         let at = t.studio.has(&voice).ok_or("Cette voix n'est plus là.")?;
         let a = asset(&voice).ok_or("Voix inconnue.")?.args(&at);
         t.note("Lecture du texte");
-        let dir = out_dir(Kind::Voice);
+        let dir = t.studio.out(Kind::Voice);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let out = dir.join(format!("voix-{}.wav", stamp()));
         let ask = base().join("voix.json");
@@ -445,7 +463,7 @@ pub fn compose(s: &Studio, model: String, prompt: String, secs: u32, seed: u64) 
         let a = asset(&model).ok_or("Modèle inconnu.")?;
         t.note("Chargement du modèle");
         t.studio.free_memory();
-        let dir = out_dir(Kind::Music);
+        let dir = t.studio.out(Kind::Music);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         // Ce moteur lit mal les dossiers accentués : il travaille en chemins relatifs, puis le son est déplacé.
         let name = format!("{}-{}.wav", if model.ends_with("bruitages") { "bruitage" } else { "musique" }, stamp());
@@ -488,8 +506,25 @@ pub fn speak_process(file: &str) -> i32 {
         let f = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
         // Chemins relatifs : la bibliothèque lit mal les dossiers accentués.
         std::env::set_current_dir(f("dir")).map_err(|e| e.to_string())?;
-        let (sound, rate) = synth(Path::new(&f("dll")), &f("model"), &f("text"), v["speed"].as_f64().unwrap_or(1.0) as f32)?;
-        std::fs::write(f("out"), wav(&sound, rate)).map_err(|e| e.to_string())
+        let speed = v["speed"].as_f64().unwrap_or(1.0) as f32;
+        let tts = Tts::open(Path::new(&f("dll")), &f("model"))?;
+        // Conversation : une phrase JSON par ligne en entrée, puis fréquence, nombre d'échantillons et son en sortie.
+        if v["flow"] == true {
+            let mut out = std::io::stdout().lock();
+            for l in std::io::stdin().lines() {
+                let text: String = serde_json::from_str(&l.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                let (sound, rate) = tts.say(&text, speed).unwrap_or_default();
+                let pcm = voice::pcm(&sound);
+                let mut b = Vec::with_capacity(8 + pcm.len() * 2);
+                b.extend(rate.to_le_bytes());
+                b.extend((pcm.len() as u32).to_le_bytes());
+                pcm.iter().for_each(|x| b.extend(x.to_le_bytes()));
+                out.write_all(&b).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        let (sound, rate) = tts.say(&f("text"), speed)?;
+        std::fs::write(f("out"), voice::wav(&voice::pcm(&sound), rate, None)).map_err(|e| e.to_string())
     };
     run().map_or_else(
         |e| {
@@ -530,12 +565,19 @@ struct Sound {
     rate: i32,
 }
 
-fn synth(dll: &Path, model: &str, text: &str, speed: f32) -> Result<(Vec<f32>, u32), String> {
+/// La bibliothèque de voix et une voix chargée. Vit jusqu'à la fin du processus.
+struct Tts {
+    voice: *const std::ffi::c_void,
+    generate: unsafe extern "C" fn(*const std::ffi::c_void, *const i8, i32, f32) -> *const Sound,
+    free: unsafe extern "C" fn(*const Sound),
+}
+impl Tts {
+fn open(dll: &Path, model: &str) -> Result<Tts, String> {
     use std::ffi::{CString, c_void};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     use windows::core::{HSTRING, s};
     let c = |t: &str| CString::new(t.replace('\0', " ")).map_err(|e| e.to_string());
-    let (model, tokens, data, cpu, text, none) = (c(model)?, c("tokens.txt")?, c("espeak-ng-data")?, c("cpu")?, c(text)?, c("")?);
+    let (model, tokens, data, cpu, none) = (c(model)?, c("tokens.txt")?, c("espeak-ng-data")?, c("cpu")?, c("")?);
     let e = none.as_ptr();
     let cfg = VoiceConfig {
         model: model.as_ptr(), lexicon: e, tokens: tokens.as_ptr(), data_dir: data.as_ptr(), noise_scale: 0.667, noise_scale_w: 0.8, length_scale: 1.0, dict_dir: e,
@@ -546,37 +588,29 @@ fn synth(dll: &Path, model: &str, text: &str, speed: f32) -> Result<(Vec<f32>, u
         let h = LoadLibraryExW(&HSTRING::from(dll), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("bibliothèque de voix : {}", e.message()))?;
         let create = GetProcAddress(h, s!("SherpaOnnxCreateOfflineTts")).ok_or("bibliothèque de voix inattendue")?;
         let generate = GetProcAddress(h, s!("SherpaOnnxOfflineTtsGenerate")).ok_or("bibliothèque de voix inattendue")?;
+        let free = GetProcAddress(h, s!("SherpaOnnxDestroyOfflineTtsGeneratedAudio")).ok_or("bibliothèque de voix inattendue")?;
         let create: unsafe extern "C" fn(*const VoiceConfig) -> *const c_void = std::mem::transmute(create);
-        let generate: unsafe extern "C" fn(*const c_void, *const i8, i32, f32) -> *const Sound = std::mem::transmute(generate);
-        let t = create(&cfg);
-        if t.is_null() {
+        let voice = create(&cfg);
+        if voice.is_null() {
             return Err("cette voix n'a pas pu être chargée".into());
         }
-        let r = generate(t, text.as_ptr(), 0, speed.clamp(0.5, 2.0));
-        if r.is_null() || (*r).n <= 0 || (*r).samples.is_null() {
-            return Err("rien à lire dans ce texte".into());
-        }
-        // Le processus s'arrête juste après : Windows reprend tout.
-        Ok((std::slice::from_raw_parts((*r).samples, (*r).n as usize).to_vec(), (*r).rate.max(1) as u32))
+        Ok(Tts { voice, generate: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*const c_void, *const i8, i32, f32) -> *const Sound>(generate), free: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*const Sound)>(free) })
     }
 }
 
-/// Son mono en 16 bits.
-fn wav(s: &[f32], rate: u32) -> Vec<u8> {
-    let n = (s.len() * 2) as u32;
-    let mut o = Vec::with_capacity(44 + s.len() * 2);
-    o.extend(b"RIFF");
-    o.extend((36 + n).to_le_bytes());
-    o.extend(b"WAVEfmt ");
-    o.extend(16u32.to_le_bytes());
-    o.extend([1, 0, 1, 0]);
-    o.extend(rate.to_le_bytes());
-    o.extend((rate * 2).to_le_bytes());
-    o.extend([2, 0, 16, 0]);
-    o.extend(b"data");
-    o.extend(n.to_le_bytes());
-    s.iter().for_each(|x| o.extend(((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
-    o
+fn say(&self, text: &str, speed: f32) -> Result<(Vec<f32>, u32), String> {
+    let text = std::ffi::CString::new(text.replace('\0', " ")).map_err(|e| e.to_string())?;
+    // SAFETY: voix ouverte par `open` ; le son est copié avant d'être rendu à la bibliothèque.
+    unsafe {
+        let r = (self.generate)(self.voice, text.as_ptr(), 0, speed.clamp(0.5, 2.0));
+        if r.is_null() || (*r).n <= 0 || (*r).samples.is_null() {
+            return Err("rien à lire dans ce texte".into());
+        }
+        let sound = (std::slice::from_raw_parts((*r).samples, (*r).n as usize).to_vec(), (*r).rate.max(1) as u32);
+        (self.free)(r);
+        Ok(sound)
+    }
+}
 }
 
 pub fn listen(s: &Studio, model: String, file: PathBuf) {
@@ -584,20 +618,33 @@ pub fn listen(s: &Studio, model: String, file: PathBuf) {
         let exe = engines::ready(t, "ecoute", "whisper-cli.exe")?.ok_or("Installe d'abord un modèle Whisper.")?;
         let at = t.studio.has(&model).ok_or("Ce modèle n'est plus là.")?;
         let a = asset(&model).ok_or("Modèle inconnu.")?;
-        t.note("Écoute");
         let out = base().join("transcription");
+        // Whisper ne lit que quelques formats : Windows décode les autres, vidéos comprises.
+        let direct = file.extension().is_some_and(|e| ["wav", "mp3", "flac", "ogg"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let sound = out.with_extension("wav");
+        let file = if direct {
+            file
+        } else {
+            t.note("Lecture du fichier");
+            let x = voice::decode(&file, 16_000, 4.0 * 3600.0)?;
+            std::fs::write(&sound, voice::wav(&voice::pcm(&x), 16_000, None)).map_err(|e| e.to_string())?;
+            sound.clone()
+        };
+        t.note("Écoute");
         let txt = out.with_extension("txt");
         let _ = std::fs::remove_file(&txt);
         let mut c = win::hidden(&exe);
         c.args(a.args(&at)).args(["-l", "auto", "-np", "-pp", "-otxt", "-of"]).arg(&out).args(["-t", &cstudio::os::physical_cores().to_string()]).arg("-f").arg(&file);
-        follow(c, &mut |l| {
+        let r = follow(c, &mut |l| {
             if let Some(x) = l.split("progress =").nth(1).and_then(|x| x.trim().trim_end_matches('%').parse().ok()) {
                 t.edit(|j| (j.done, j.total) = (x, 100));
                 t.studio.0.ctx.request_repaint();
             }
             !t.stopped()
-        })?;
-        let r = std::fs::read(&txt).map(|b| String::from_utf8_lossy(&b).trim().to_owned()).map_err(|_| "Ce fichier n'a pas pu être lu. Formats acceptés : wav, mp3, flac et ogg.")?;
+        });
+        let _ = std::fs::remove_file(&sound);
+        r?;
+        let r = std::fs::read(&txt).map(|b| String::from_utf8_lossy(&b).trim().to_owned()).map_err(|_| "Ce fichier n'a pas pu être lu. Formats acceptés : wav, mp3, flac, ogg, m4a et mp4.")?;
         let _ = std::fs::remove_file(&txt);
         if r.is_empty() { Err("Aucune parole reconnue.".into()) } else { Ok(r) }
     });
@@ -664,12 +711,6 @@ mod tests {
         }
         let p = Paint { model: "flux2-klein".into(), prompt: "un chat".into(), size: (512, 512), steps: 4, seed: 1, from: Some("C:\\x.png".into()), strength: 0.5 };
         assert!(paint_args(&p, Path::new("C:\\m"), Path::new("o.png")).contains(&"-r".to_owned()));
-    }
-
-    #[test]
-    fn writes_sound_files() {
-        let w = wav(&[0.0, 1.0, -2.0], 22050);
-        assert_eq!((w.len(), &w[..4], &w[46..50]), (50, &b"RIFF"[..], &[0xFF, 0x7F, 0x01, 0x80][..]));
     }
 
     #[test]

@@ -99,6 +99,7 @@ section > h2 + p { margin-top: 1.2rem; }
 .temps { margin: 1.4rem 0 1rem; }
 .temps div { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .65rem 0; border-bottom: 1px solid var(--trait); }
 .temps dd { margin: 0; font-weight: 640; font-size: 1.25rem; white-space: nowrap; }
+.trois { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 2rem clamp(2rem, 4vw, 3.5rem); margin-top: clamp(3.5rem, 7vw, 6rem); }
 .choisir { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(17rem, 1fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; margin-top: clamp(3.5rem, 7vw, 6rem); }
 .choisir p + h3 { margin-top: 2rem; }
 .choisir img { width: 100%; max-width: 414px; border-radius: 12px; }

@@ -4,7 +4,10 @@ use crate::experts::{Experts, Limits, Need, Stats};
 use crate::gguf::Gguf;
 use crate::math::softmax;
 use crate::model::Model;
+use crate::sha::Sha;
 use crate::tokenizer::Tokenizer;
+use std::fs::File;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -27,12 +30,14 @@ pub struct Options {
     pub mode: Mode,
     /// Mots proposés d'avance, 0 : aucun.
     pub draft: usize,
+    /// Tokens du début qui reviendront à chaque fois : les consignes. Leur lecture est gardée sur le disque.
+    pub keep: usize,
     /// Part d'erreur du mode fluide.
     pub tolerance: f32,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { max: 1024, temperature: 0.7, top_p: 0.8, top_k: 20, repeat: 1.05, seed: 0, mode: Mode::Faithful, draft: 4, tolerance: 0.3 }
+        Options { max: 1024, temperature: 0.7, top_p: 0.8, top_k: 20, repeat: 1.05, seed: 0, mode: Mode::Faithful, draft: 4, keep: 0, tolerance: 0.1 }
     }
 }
 
@@ -56,7 +61,16 @@ pub struct Engine {
     pub tok: Tokenizer,
     pub template: Option<String>,
     past: Vec<u32>,
+    /// Dossier où garder la lecture des consignes.
+    pub memo: Option<PathBuf>,
+    /// Ce qui distingue ce modèle d'un autre.
+    mark: String,
 }
+
+/// En dessous, relire va plus vite que chercher.
+const WORTH: usize = 32;
+/// Place totale des lectures gardées, et d'une seule.
+const MEMO: u64 = 1_500_000_000;
 
 /// Lecture d'une longue question par paquets : chaque expert n'est chargé qu'une fois par paquet.
 const CHUNK: usize = 256;
@@ -79,9 +93,10 @@ impl Engine {
                 return Err("modèle préparé illisible : relance sa préparation".into());
             }
             let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
-            let mut files = vec![p.experts.clone()];
-            files.extend(s.mirror.filter(|m| size(m) == size(&p.experts)));
-            let e = Experts::open(&files, p.maps, c.experts, c.active, c.dim, c.ff, s.limits)?;
+            let mut files = p.experts.clone();
+            // Déjà sur deux disques : une copie n'apporterait rien.
+            files.extend(s.mirror.filter(|m| p.experts.len() == 1 && size(m) == size(&p.experts[0])));
+            let e = Experts::open(&files, p.maps, c.experts, c.active, c.dim, c.ff, c.act, s.limits)?;
             (g, Some(e))
         } else {
             (Gguf::open(path).map_err(|e| e.to_string())?, None)
@@ -92,7 +107,11 @@ impl Engine {
         if tok.vocab() < model.cfg.vocab {
             return Err("vocabulaire incohérent".into());
         }
+        let info = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        let mark = format!("{:?} {:?}", g.files, g.files.iter().map(|f| info(f)).collect::<Vec<_>>());
         Ok(Engine {
+            memo: None,
+            mark,
             tok,
             template: g.str("tokenizer.chat_template").map(str::to_owned),
             model,
@@ -109,30 +128,130 @@ impl Engine {
         r
     }
 
+    /// Lit d'avance le début de la prochaine demande, tant que `free` le permet.
+    pub fn read_ahead(&mut self, ids: &[u32], free: &dyn Fn() -> bool) -> Result<(), String> {
+        if ids.len() + CHUNK >= self.model.cfg.ctx {
+            return Ok(());
+        }
+        let same = self.past.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let same = self.model.trim(same);
+        self.past.truncate(same);
+        // Petits morceaux : une vraie question ne doit pas attendre.
+        for part in ids[same..].chunks(16) {
+            if !free() {
+                break;
+            }
+            if let Err(e) = self.model.forward(part, self.past.len(), Need::Exact, 0) {
+                self.past.clear();
+                return Err(e);
+            }
+            self.past.extend_from_slice(part);
+        }
+        Ok(())
+    }
+
+    /// Fichier d'une lecture : il dépend du modèle, des tokens et de la part d'erreur admise.
+    fn memo_file(&self, ids: &[u32], o: &Options) -> Option<PathBuf> {
+        let mut h = Sha::default();
+        h.add(format!("1 {} {:?} {}", self.mark, o.mode, if o.mode == Mode::Fluid { o.tolerance } else { 0.0 }).as_bytes());
+        h.add(&ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        Some(self.memo.as_ref()?.join(format!("{}.lecture", &h.end()[..32])))
+    }
+
+    /// Reprend une lecture gardée. Faux s'il n'y en a pas, ou si elle est abîmée.
+    fn recall(&mut self, f: &Path, ids: &[u32]) -> bool {
+        let Ok(file) = File::open(f) else { return false };
+        let r = self.model.restore(ids.len(), &mut std::io::BufReader::with_capacity(1 << 20, &file));
+        // Écrit entier puis renommé, un fichier trop court ou trop long n'est pas à nous.
+        let end = r.is_ok() && (&file).stream_position().ok() == file.metadata().ok().map(|m| m.len());
+        self.past.clear();
+        if end {
+            self.past.extend_from_slice(ids);
+            let _ = File::options().write(true).open(f).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        } else {
+            self.model.trim(0);
+            drop(file);
+            let _ = std::fs::remove_file(f);
+        }
+        end
+    }
+
+    /// Garde la lecture des `n` premiers tokens, et efface les plus anciennes s'il y en a trop.
+    fn memorize(&mut self, f: &Path, n: usize) -> Result<(), String> {
+        let size = self.model.dump_size(n);
+        let dir = f.parent().ok_or("dossier absent")?;
+        if size > MEMO / 2 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut old: Vec<_> = std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "lecture")).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.metadata().ok()?.len(), e.path()))).collect();
+        old.sort();
+        let mut total = size + old.iter().map(|x| x.1).sum::<u64>();
+        for (_, n, p) in old {
+            if total > MEMO && std::fs::remove_file(p).is_ok() {
+                total -= n;
+            }
+        }
+        let tmp = f.with_extension("tmp");
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp).map_err(|e| e.to_string())?);
+        let r = self.model.dump(n, &mut w).and_then(|ok| w.flush().map(|()| ok).map_err(|e| e.to_string()));
+        drop(w);
+        match r {
+            Ok(true) => std::fs::rename(&tmp, f).map_err(|e| e.to_string()),
+            r => {
+                let _ = std::fs::remove_file(&tmp);
+                r.map(|_| ())
+            }
+        }
+    }
+
     fn go(&mut self, prompt: &[u32], o: &Options, emit: &mut dyn FnMut(&str, &Report) -> bool) -> Result<Report, String> {
         let ctx = self.model.cfg.ctx;
         if prompt.is_empty() || prompt.len() >= ctx {
             return Err(format!("texte trop long : {} tokens, ce modèle en accepte {ctx}", prompt.len()));
         }
         let need = if o.mode == Mode::Faithful { Need::Exact } else { Need::Within(o.tolerance) };
+        // Une question courte ne profite pas des experts chargés pour ses voisins, et la réponse entière en dépend :
+        // mesurée mémoire vide, elle faisait l'essentiel de l'écart avec le modèle complet.
+        let fine = if o.mode == Mode::Faithful { Need::Exact } else { Need::Within(o.tolerance / 2.0) };
         // Le dernier token est toujours recalculé : ses scores servent.
         let same = self.past.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(prompt.len() - 1);
+        let keep = if (WORTH..prompt.len()).contains(&o.keep) { o.keep } else { 0 };
+        let memo = self.memo_file(&prompt[..keep], o).filter(|_| keep > same);
+        let known = memo.as_ref().is_some_and(|f| self.recall(f, &prompt[..keep]));
+        let same = if known { keep } else { self.model.trim(same.min(self.past.len())) };
         self.past.truncate(same);
-        self.model.trim(same);
+        let memo = memo.filter(|_| !known);
         let mut rep = Report { prompt: prompt.len(), reused: same, ..Default::default() };
         if let Some(e) = &mut self.model.experts {
             let s = &mut e.stats;
             *s = Stats { used: s.used, budget: s.budget, total: s.total, ..Default::default() };
         }
+        // Un tirage parmi les premiers n'a pas besoin des autres.
+        self.model.quick = o.temperature <= 0.0 || (1..=200).contains(&o.top_k);
         let start = Instant::now();
         let mut logits = vec![];
         while self.past.len() < prompt.len() {
             let at = self.past.len();
-            let part = &prompt[at..prompt.len().min(at + CHUNK)];
+            // Un état récurrent ne se rembobine pas : on en garde un juste avant la réponse, là où la question
+            // suivante reprendra. Le modèle de conversation réécrit parfois les tout derniers tokens.
+            let stop = prompt.len().saturating_sub(8);
+            let to = if self.model.recurrent() && at < stop { stop } else { prompt.len() };
+            let to = if memo.is_some() && at < keep { to.min(keep) } else { to };
+            if at == stop {
+                self.model.mark();
+            }
+            let part = &prompt[at..to.min(at + CHUNK)];
             let end = at + part.len() == prompt.len();
-            logits = self.model.forward(part, at, need, end as usize)?;
+            logits = self.model.forward(part, at, if end && part.len() <= 64 { fine } else { need }, end as usize)?;
             self.past.extend_from_slice(part);
             rep.read = self.past.len();
+            // Seulement si cette lecture a coûté du temps.
+            if let Some(f) = memo.as_ref().filter(|_| rep.read == keep && start.elapsed() > Duration::from_secs(2))
+                && let Err(e) = self.memorize(f, keep)
+            {
+                eprintln!("lecture non gardée : {e}");
+            }
             rep.experts = self.model.experts.as_ref().map(|e| e.stats);
             if !emit("", &rep) {
                 rep.prompt_time = start.elapsed();
@@ -157,7 +276,7 @@ impl Engine {
                 break;
             }
             let room = (o.max - rep.tokens).min(ctx - self.past.len() - 2);
-            // En mode fluide, un passage de vérification coûte presque autant que la proposition : on se contente de recopier.
+            // En mode approché, un passage de vérification coûte presque autant que la proposition : on se contente de recopier.
             let draft = self.draft(next, (width.round() as usize).min(o.draft).min(room), o.mode == Mode::Faithful)?;
             rep.drafted += draft.len();
             let mut batch = vec![next];
@@ -200,7 +319,17 @@ impl Engine {
         }
         let mut seq = self.past.clone();
         seq.push(next);
-        if let Some(d) = lookup(&seq, n) {
+        let seen = lookup(&seq, n);
+        if self.model.foresees() {
+            // La tête de prédiction juge aussi le passage retrouvé : s'il commence comme elle le pense, il est repris
+            // plus loin qu'elle n'oserait aller.
+            let g = self.model.guess(next, n.min(1))?;
+            return Ok(match seen {
+                Some(d) if !g.is_empty() && d.len() > g.len() && d.starts_with(&g) => d,
+                _ => g,
+            });
+        }
+        if let Some(d) = seen {
             return Ok(d);
         }
         if !guess || self.model.experts.is_none() {
@@ -257,7 +386,8 @@ fn pick(l: &mut [f32], past: &[u32], o: &Options, rng: &mut u64) -> u32 {
         return top(l);
     }
     let k = if o.top_k == 0 { l.len() } else { o.top_k.min(l.len()) };
-    let mut ids: Vec<u32> = (0..l.len() as u32).collect();
+    // Les tokens écartés par le tri rapide valent moins l'infini.
+    let mut ids: Vec<u32> = (0..l.len() as u32).filter(|i| l[*i as usize] > f32::NEG_INFINITY).collect();
     if k < ids.len() {
         ids.select_nth_unstable_by(k - 1, |a, b| l[*b as usize].total_cmp(&l[*a as usize]));
         ids.truncate(k);

@@ -1,6 +1,7 @@
 //! Installer un modèle de texte vers Ollama, LM Studio et CStudio : un seul téléchargement, partagé entre eux.
 
 use super::*;
+use super::flux::Source;
 use crate::ai::{self, Budget, Fit, Level};
 use crate::hf::{File, Quant, id_ok};
 
@@ -59,8 +60,11 @@ pub fn clean(s: &str) -> String {
 
 /// Familles dont notre moteur sait laisser les experts sur le SSD, reconnues à leur nom.
 pub fn from_disk(name: &str) -> bool {
-    let n = name.to_lowercase();
-    let q3 = (n.contains("qwen3-") || n.contains("qwen3:") || n.contains("qwen 3 ") || n.contains("qwen3 ")) && !["next", "vl", "omni", "embed", "rerank"].iter().any(|x| n.contains(x));
+    let n = name.to_lowercase().replace([' ', '_'], "-");
+    if n.contains("gpt-oss") {
+        return true;
+    }
+    let q3 = (n.contains("qwen3-") || n.contains("qwen3:") || n.contains("qwen-3-")) && !["next", "vl", "omni", "embed", "rerank"].iter().any(|x| n.contains(x));
     q3 && ["30b", "235b", "480b", "a3b", "a22b", "a35b"].iter().any(|x| n.contains(x))
 }
 
@@ -254,23 +258,92 @@ fn ollama_pull(t: &Ticket, id: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err(format!("Ollama n'a pas terminé ({code}).")) }
 }
 
+fn too_big(size: u64, b: &Budget) -> bool {
+    size as f32 / 1e9 + 1.5 > b.ram + b.vram
+}
+
 /// Trop gros pour la mémoire, et préparable pour notre moteur ?
 fn wants_disk(gguf: &Path, b: &Budget) -> bool {
     let size: u64 = parts(gguf).iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum();
-    size as f32 / 1e9 + 1.5 > b.ram + b.vram && parts(gguf).len() == 1 && cstudio::gguf::Gguf::open(gguf).is_ok_and(|g| cstudio::prepare::needed(&g).is_ok())
+    too_big(size, b) && cstudio::gguf::Gguf::open(gguf).is_ok_and(|g| cstudio::prepare::needed(&g, 0).is_ok())
 }
 
-/// Range les experts sur le disque dans l'ordre où le moteur les lit.
-fn prepare(t: &Ticket, gguf: &Path, dir: &Path) -> Result<(), String> {
+/// Dossier d'un autre disque où mettre une partie d'un très gros modèle, et cette part en pour cent.
+///
+/// Chaque disque reçoit de quoi travailler aussi longtemps que l'autre : à moitié-moitié, un disque trois fois plus
+/// lent ferait perdre plus qu'il n'apporte. `need(part)` : octets nécessaires sur chacun.
+fn second_home(s: &Settings, work: &Path, need: &dyn Fn(u8) -> [u64; 2]) -> Option<(PathBuf, u8)> {
+    let letter = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    let speed = |p: &Path| s.disks.iter().find(|d| letter(&d.path) == letter(p)).map_or(0.0, |d| d.speed);
+    let main = speed(work);
+    let try_on = |p: &Path| {
+        if letter(p) == letter(work) {
+            return None;
+        }
+        let v = speed(p);
+        let ideal = if main > 0.0 && v > 0.0 { (100.0 * v / (main + v)).round().clamp(10.0, 80.0) as u8 } else { 50 };
+        // Faute de place, la part la plus proche qui tient.
+        let mut list: Vec<u8> = (10..=80).collect();
+        list.sort_by_key(|x| x.abs_diff(ideal));
+        list.into_iter().find(|x| {
+            let [a, b] = need(*x);
+            room(work, a).is_ok() && room(p, b).is_ok()
+        }).map(|x| (p.to_owned(), x))
+    };
+    if !s.second.as_os_str().is_empty() {
+        return try_on(&s.second);
+    }
+    let mut list: Vec<&Disk> = s.disks.iter().filter(|d| d.speed > 0.0 && d.speed >= main * 0.1).collect();
+    list.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+    list.iter().find_map(|d| try_on(&d.path))
+}
+
+/// Les fichiers d'origine d'un modèle à experts que notre moteur sait répartir, s'il dépasse la mémoire.
+fn spreadable(i: &Item, b: &Budget) -> Option<Vec<Source>> {
+    // La version d'Ollama utilise un format qui lui est propre : on prend le GGUF publié par llama.cpp.
+    let known: &[(&str, &str, u64, &str)] = &[
+        ("gpt-oss:20b", "gpt-oss-20b", 12_109_566_624, "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"),
+        ("gpt-oss:120b", "gpt-oss-120b", 63_387_346_208, "582bd40f6886200101f4c4ed9f25f3fe80cc14c86e9e2b37746cd8904a0c622d"),
+    ];
+    let list: Vec<Source> = match &i.from {
+        From::Library => {
+            let (_, n, size, sha) = known.iter().find(|k| Some(k.0) == i.ollama.as_deref())?;
+            vec![Source { url: format!("https://huggingface.co/ggml-org/{n}-GGUF/resolve/main/{n}-MXFP4.gguf"), size: *size, sha: (*sha).into() }]
+        }
+        From::Hub { repo, quant } => quant
+            .files
+            .iter()
+            .map(|f| {
+                let path: String = f.path.split('/').map(crate::hf::encode).collect::<Vec<_>>().join("/");
+                Some(Source { url: format!("https://huggingface.co/{repo}/resolve/main/{path}"), size: f.size, sha: f.sha.clone()? })
+            })
+            .collect::<Option<_>>()?,
+    };
+    (!list.is_empty() && from_disk(&format!("{} {}", i.name, i.id())) && too_big(list.iter().map(|s| s.size).sum(), b)).then_some(list)
+}
+
+/// Range les experts sur le disque dans l'ordre où le moteur les lit. `check` : relit tout ensuite, car le fichier
+/// d'origine va être supprimé.
+fn prepare(t: &Ticket, gguf: &Path, dir: &Path, check: bool) -> Result<(), String> {
     let g = cstudio::gguf::Gguf::open(gguf).map_err(|e| e.to_string())?;
-    let need = cstudio::prepare::needed(&g)?;
+    let need = cstudio::prepare::needed(&g, 0)?[0];
     room(dir, need)?;
     t.note("Préparation pour ta machine : le modèle est réparti entre mémoire et SSD");
-    let r = cstudio::prepare::prepare(gguf, dir, cstudio::os::physical_cores(), t.flag(), &|x| {
+    let r = cstudio::prepare::prepare(gguf, dir, None, cstudio::os::physical_cores(), t.flag(), &|x| {
         t.progress((x as f64 * need as f64) as u64, need);
     });
+    let r = r.and_then(|_| {
+        if !check || t.stopped() {
+            return Ok(());
+        }
+        t.note("Vérification, avant de supprimer le fichier d'origine");
+        let same = cstudio::prepare::same(gguf, dir, cstudio::os::physical_cores(), t.flag(), &|x| {
+            t.progress((x as f64 * need as f64) as u64, need);
+        })?;
+        if same || t.stopped() { Ok(()) } else { Err("La version préparée diffère de l'original : elle est effacée, et l'original est gardé.".into()) }
+    });
     match r {
-        Ok(_) if !t.stopped() => Ok(()),
+        Ok(()) if !t.stopped() => Ok(()),
         r => {
             for f in ["experts.bin", "base.gguf", "carte.json"] {
                 let _ = std::fs::remove_file(dir.join(f));
@@ -293,11 +366,38 @@ pub fn start(s: &Studio, item: &Item, to: [bool; 3], b: Budget, h: Hw, after: im
 fn run(t: &Ticket, i: &Item, to: [bool; 3], b: &Budget, h: &Hw) -> Result<String, String> {
     let s = t.studio.settings();
     let id = i.id();
-    let work = if s.models.as_os_str().is_empty() { base().join("modeles") } else { s.models };
+    let work = if s.models.as_os_str().is_empty() { base().join("modeles") } else { s.models.clone() };
     if to[CSTUDIO] {
         engines::install(t, "llama", h)?;
     }
     let ollama = i.ollama.as_deref();
+    if to == [false, false, true]
+        && !s.keep_original
+        && ollama.and_then(ollama_blobs).is_none()
+        && let Some(from) = spreadable(i, b)
+    {
+        t.note("Lecture du plan du modèle");
+        let heads = flux::gguf_heads(&from)?;
+        // Une variante que notre moteur ne connaît pas suit le chemin ordinaire.
+        if let Ok(p) = cstudio::prepare::Plan::new(&heads, 0) {
+            let dir = work.join(&id);
+            // Une reprise garde la répartition choisie au départ.
+            let started = |d: &Path| d.join(&id).join("experts-2.partiel").is_file();
+            let second = if dir.join("experts.partiel").is_file() {
+                let part = cstudio::prepare::started(&dir).unwrap_or(50);
+                s.disks.iter().map(|d| &d.path).chain([&s.second]).find(|d| started(d)).map(|d| (d.clone(), part))
+            } else {
+                // Tout sur un disque, moins la part de l'autre, à un expert près par couche.
+                let [all, _] = p.needed();
+                second_home(&s, &work, &|x| [all - p.experts() / 100 * x as u64, p.experts() / 100 * x as u64 + (64 << 20)])
+            };
+            let two = second.is_some();
+            t.note(if two { "Téléchargement, réparti sur tes deux disques" } else { "Téléchargement, rangé pour ta machine" });
+            flux::spread(&from, &heads, &dir, second.as_ref().map(|(d, _)| d.join(&id)).as_deref().zip(second.as_ref().map(|x| x.1)), &mut |d, n| t.progress(d, n))?;
+            t.studio.change(|s| s.model = id.clone());
+            return Ok(if two { "Installé dans CStudio, réparti entre la mémoire et tes deux disques" } else { "Installé dans CStudio, réparti entre mémoire et SSD" }.into());
+        }
+    }
     if to[OLLAMA] {
         ollama_pull(t, ollama.ok_or("Ollama ne prend pas les modèles en plusieurs fichiers.")?)?;
         if !to[LMSTUDIO] && !to[CSTUDIO] {
@@ -363,7 +463,7 @@ fn run(t: &Ticket, i: &Item, to: [bool; 3], b: &Budget, h: &Hw) -> Result<String
     let mut disk = false;
     if to[CSTUDIO] {
         if wants_disk(&model, b) {
-            prepare(t, &model, &work.join(&id))?;
+            prepare(t, &model, &work.join(&id), ours && !s.keep_original)?;
             disk = true;
         } else {
             for p in &all {
@@ -376,7 +476,8 @@ fn run(t: &Ticket, i: &Item, to: [bool; 3], b: &Budget, h: &Hw) -> Result<String
         done.push("CStudio");
         t.studio.change(|s| s.model = id.clone());
     }
-    if ours {
+    // Un modèle préparé n'a plus besoin de son fichier d'origine, sauf demande contraire.
+    if ours && !(disk && s.keep_original) {
         for p in all.iter().chain(&vision) {
             let _ = std::fs::remove_file(p);
         }
@@ -405,7 +506,7 @@ mod tests {
 
     #[test]
     fn finds_models_that_can_live_on_the_ssd() {
-        for y in ["Qwen3-Coder-30B-A3B-Instruct-GGUF", "qwen3:30b", "Qwen3-235B-A22B", "qwen3-coder:30b"] {
+        for y in ["Qwen3-Coder-30B-A3B-Instruct-GGUF", "qwen3:30b", "Qwen3-235B-A22B", "qwen3-coder:30b", "gpt-oss:120b", "Gpt oss 20B"] {
             assert!(from_disk(y), "{y}");
         }
         for n in ["qwen3:4b", "Qwen3-Next-80B-A3B", "Qwen3-VL-30B-A3B", "llama3:70b", "Qwen3.5-35B-A3B"] {

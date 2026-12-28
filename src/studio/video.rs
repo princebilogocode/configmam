@@ -366,7 +366,7 @@ pub fn film(s: &Studio, new: Option<Film>, h: Hw) {
             f.save()?;
         }
         t.note("Création du fichier vidéo");
-        let to = media::out_dir(Kind::Video);
+        let to = t.studio.out(Kind::Video);
         std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
         let out = to.join(format!("video-{}.mp4", media::stamp()));
         if let Err(e) = mp4(&f, r.fps, &out) {

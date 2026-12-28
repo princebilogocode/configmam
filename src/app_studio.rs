@@ -3,10 +3,16 @@
 use super::*;
 use crate::studio::install::{self, CSTUDIO, Item, NAMES};
 use crate::studio::media::{self, ASSETS, Asset, Kind, Paint};
-use crate::studio::{self, State, Studio, chat, connect, docs, engines, video};
+use crate::studio::{self, State, Studio, chat, connect, docs, engines, speech, video};
 use chat::{Join, Live, Msg, Talk};
 use std::path::{Path, PathBuf};
 use studio::lock;
+
+#[path = "app_history.rs"]
+mod history_page;
+#[path = "app_reglages.rs"]
+mod settings_page;
+use history_page::Hist;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum View {
@@ -16,13 +22,24 @@ pub enum View {
     Voice,
     Models,
     Connect,
+    Settings,
+}
+
+/// Ce qu'on fera du dossier demandé à Windows.
+pub enum Pick {
+    Models,
+    Second,
+    Images,
+    Videos,
+    Sounds,
+    Export(Vec<u64>),
 }
 
 pub struct Desk {
     pub studio: Studio,
     pub view: View,
     started: bool,
-    talks: Vec<Talk>,
+    hist: Hist,
     talk: Talk,
     input: String,
     joined: Vec<Join>,
@@ -47,9 +64,8 @@ pub struct Desk {
     shown: (Option<std::time::SystemTime>, u32),
     playing: Option<Instant>,
     film: (Instant, Option<video::Film>),
-    // voix
-    say: String,
-    pace: f32,
+    // sons
+    pub own: super::voice_page::VoiceDesk,
     tune: String,
     band: String,
     length: u32,
@@ -61,16 +77,21 @@ pub struct Desk {
     folder: Option<PathBuf>,
     /// Boîte de choix ouverte : vrai pour un dossier.
     picking: Option<(bool, std::sync::mpsc::Receiver<PathBuf>)>,
+    asking: Option<(Pick, std::sync::mpsc::Receiver<PathBuf>)>,
     free: (Instant, u64),
+    /// Réglages en cours de modification, pas encore enregistrés.
+    draft: Option<studio::Settings>,
+    /// Conversation vocale ouverte.
+    speech: Option<speech::Speech>,
 }
 
 impl Desk {
     pub fn new(ctx: Context) -> Self {
         Desk {
+            hist: Hist::new(&ctx),
             studio: Studio::new(ctx),
             view: View::Chat,
             started: false,
-            talks: vec![],
             talk: Talk::new(),
             input: String::new(),
             joined: vec![],
@@ -92,8 +113,7 @@ impl Desk {
             shown: (None, u32::MAX),
             playing: None,
             film: (Instant::now(), video::current()),
-            say: String::new(),
-            pace: 1.0,
+            own: Default::default(),
             tune: String::new(),
             band: String::new(),
             length: 30,
@@ -103,10 +123,35 @@ impl Desk {
             erase: None,
             folder: None,
             picking: None,
+            asking: None,
             free: (Instant::now(), 0),
+            draft: None,
+            speech: None,
         }
     }
-    fn choose(&mut self, folder: bool) {
+    /// Le modèle de la discussion : le sien, celui du projet, puis celui des réglages.
+    fn model(&self, list: &[studio::Found]) -> String {
+        let own = self.hist.book.shelf.project(self.talk.project).map(|x| x.model.clone()).unwrap_or_default();
+        let set = self.studio.settings().model;
+        [&self.talk.model, &own, &set].into_iter().find(|id| list.iter().any(|m| m.id == **id)).cloned().or(list.first().map(|m| m.id.clone())).unwrap_or_default()
+    }
+    /// Un choix fait dans un projet qui a son modèle ne vaut que pour cette discussion.
+    fn use_model(&mut self, id: &str) {
+        if self.hist.book.shelf.project(self.talk.project).is_some_and(|x| !x.model.is_empty()) {
+            self.talk.model = id.into();
+        } else {
+            self.talk.model.clear();
+            self.studio.change(|s| s.model = id.into());
+        }
+    }
+    /// Enregistre la discussion ouverte, si l'historique est actif.
+    fn keep(&mut self) {
+        self.talk.active = studio::history::now();
+        if self.studio.settings().history {
+            self.hist.book.put(&self.talk);
+        }
+    }
+    pub fn choose(&mut self, folder: bool) {
         if self.picking.is_none() {
             self.picking = Some((folder, docs::pick(folder, self.studio.0.ctx.clone())));
         }
@@ -149,12 +194,12 @@ fn show_in_folder(p: &Path) {
     let _ = crate::win::open("explorer.exe", &format!("/select,\"{}\"", p.display()), false);
 }
 
-fn small(ui: &mut Ui, t: impl Into<String>, c: Color32) -> Response {
+pub fn small(ui: &mut Ui, t: impl Into<String>, c: Color32) -> Response {
     ui.label(RichText::new(t).size(12.5).color(c))
 }
 
 /// Une ligne avec un nom, une explication et des boutons à droite.
-fn row(ui: &mut Ui, name: &str, sub: &str, color: Color32, right: f32, add: impl FnOnce(&mut Ui)) {
+pub fn row(ui: &mut Ui, name: &str, sub: &str, color: Color32, right: f32, add: impl FnOnce(&mut Ui)) {
     let p = pal(ui);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
     if !ui.is_rect_visible(r) {
@@ -256,9 +301,11 @@ impl App {
             return;
         };
         self.desk.studio.seen();
+        self.desk.hist.book.tick();
+        self.told(self.desk.hist.book.trouble().map_or(Ok(()), Err));
+        self.answered();
         if !self.desk.started {
             self.desk.started = true;
-            self.desk.talks = chat::load_all();
             let s = self.desk.studio.clone();
             let first = s.settings().models.as_os_str().is_empty() || engines::find("llama").is_none();
             if first {
@@ -270,7 +317,7 @@ impl App {
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for f in dropped.into_iter().map(|f| f.path().to_owned()).chain(self.desk.chosen()).filter(|f| f.is_file()) {
             match self.desk.view {
-                View::Voice => media::listen(&self.desk.studio, self.listener(), f),
+                View::Voice => self.take_sound(f),
                 View::Image if docs::is_image(&f) => self.desk.from = Some(f),
                 View::Video if docs::is_image(&f) => self.desk.opening = Some(f),
                 _ => {
@@ -281,7 +328,7 @@ impl App {
         }
         title(ui, "CStudio", "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet.");
         ui.horizontal(|ui| {
-            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Voice, "Sons"), (View::Models, "Modèles"), (View::Connect, "Connexions")]);
+            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Voice, "Sons"), (View::Models, "Modèles"), (View::Connect, "Connexions"), (View::Settings, "Réglages")]);
         });
         ui.add_space(8.0);
         self.setup_card(ui, h);
@@ -295,12 +342,14 @@ impl App {
                         View::Video => self.video_view(ui, h),
                         View::Voice => self.voice_view(ui, h),
                         View::Models => self.studio_models(ui, h),
+                        View::Settings => self.settings_view(ui),
                         _ => self.connect_view(ui),
                     }
                     ui.add_space(12.0);
                 });
             }
         }
+        self.history_dialogs(ui.ctx());
     }
 
     fn first_run(&self, h: &Hw) {
@@ -328,7 +377,7 @@ impl App {
     }
 
     /// L'avancement d'une tâche, avec de quoi l'arrêter. Rend vrai si elle tourne.
-    fn job_line(&self, ui: &mut Ui, key: &str) -> bool {
+    pub fn job_line(&self, ui: &mut Ui, key: &str) -> bool {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             self.job_lines(ui, key)
@@ -392,33 +441,53 @@ impl App {
         let p = pal(ui);
         let s = self.desk.studio.clone();
         let list = lock(&s.0.models).clone();
-        let mut model = s.settings().model;
-        if !list.iter().any(|m| m.id == model) {
-            model = list.first().map(|m| m.id.clone()).unwrap_or_default();
-        }
+        let model = self.desk.model(&list);
         let live = self.desk.live.clone();
         // La réponse finie rejoint la discussion.
         {
             let mut l = lock(&live);
             if !l.busy && l.since.take().is_some() {
                 let m = std::mem::take(&mut l.msg);
+                if let Some(x) = &self.desk.speech {
+                    x.answered(&m.text);
+                }
                 if !m.text.is_empty() || !m.think.is_empty() || !m.error.is_empty() {
                     self.desk.talk.msgs.push(m);
-                    self.desk.talk.save();
+                    self.desk.keep();
                 }
             }
         }
         let busy = lock(&live).busy;
+        self.follow_speech(&model, busy);
 
+        if self.desk.hist.open {
+            let all = ui.available_rect_before_wrap();
+            let side = Rect::from_min_size(all.min, vec2(history_page::WIDTH, all.height() - 18.0));
+            ui.painter().rect_filled(side, 10, p.card);
+            let mut u = ui.new_child(UiBuilder::new().id_salt("historique").max_rect(side.shrink(10.0)));
+            u.set_clip_rect(side.intersect(ui.clip_rect()));
+            self.history_panel(&mut u, busy);
+            let rest = Rect::from_min_max(all.min + vec2(history_page::WIDTH + 14.0, 0.0), all.max);
+            self.thread(&mut ui.new_child(UiBuilder::new().id_salt("fil").max_rect(rest)), &list, model, busy);
+        } else {
+            self.thread(ui, &list, model, busy);
+        }
+    }
+
+    /// La discussion ouverte, ses commandes et le champ de saisie.
+    fn thread(&mut self, ui: &mut Ui, list: &[studio::Found], model: String, busy: bool) {
+        let p = pal(ui);
+        let s = self.desk.studio.clone();
+        let live = self.desk.live.clone();
         ui.horizontal(|ui| {
             ui.set_min_height(31.0);
             if list.is_empty() {
                 ui.label(RichText::new("Aucun modèle installé").color(p.dim));
             } else {
-                ComboBox::from_id_salt("modele").selected_text(&model).width(300.0).show_ui(ui, |ui| {
-                    for m in &list {
+                ComboBox::from_id_salt("modele").selected_text(&model).width((ui.available_width() - if self.desk.hist.open { 270.0 } else { 460.0 }).clamp(110.0, 300.0)).truncate().show_ui(ui, |ui| {
+                    for m in list {
                         if ui.selectable_label(m.id == model, format!("{}, {}", m.id, mem(m.size))).clicked() {
-                            s.change(|s| s.model = m.id.clone());
+                            self.desk.use_model(&m.id);
                         }
                     }
                 });
@@ -431,45 +500,21 @@ impl App {
                 s.change(|s| s.think = think);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(!busy, Button::new("Nouvelle")).clicked() {
-                    self.desk.talk = Talk { code, ..Talk::new() };
-                    self.desk.talks = chat::load_all();
-                }
-                let mut open = None;
-                let mut drop_ = false;
-                ui.add_enabled_ui(!busy && (!self.desk.talks.is_empty() || !self.desk.talk.msgs.is_empty()), |ui| {
-                    ui.menu_button("Historique", |ui| {
-                        ui.set_min_width(260.0);
-                        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                            for t in &self.desk.talks {
-                                if ui.selectable_label(t.id == self.desk.talk.id, &t.title).clicked() {
-                                    open = Some(t.clone());
-                                    ui.close();
-                                }
-                            }
-                        });
-                        ui.separator();
-                        if ui.button("Supprimer cette discussion").clicked() {
-                            drop_ = true;
-                            ui.close();
-                        }
-                    });
-                });
-                if let Some(t) = open {
-                    self.desk.talk = t;
-                }
-                if drop_ {
-                    self.desk.talk.delete();
-                    self.desk.talk = Talk::new();
-                    self.desk.talks = chat::load_all();
+                if !self.desk.hist.open {
+                    if ui.add_enabled(!busy, Button::new("Nouvelle")).clicked() {
+                        self.desk.talk = Talk { code, ..Talk::new() };
+                    }
+                    if ui.button("Historique").clicked() {
+                        self.desk.hist.open = true;
+                    }
                 }
             });
         });
         ui.add_space(4.0);
-        self.split_bar(ui, &list, &model);
+        self.split_bar(ui, list, &model);
         ui.add_space(4.0);
 
-        let bottom = 118.0 + if self.desk.joined.is_empty() { 0.0 } else { 30.0 } + self.desk.errors.len() as f32 * 20.0;
+        let bottom = 118.0 + if self.desk.speech.is_some() { 30.0 } else { 0.0 } + if self.desk.joined.is_empty() { 0.0 } else { 30.0 } + self.desk.errors.len() as f32 * 20.0;
         let height = (ui.available_height() - bottom).max(80.0);
         let mut copied = None;
         let mut goto = false;
@@ -482,6 +527,10 @@ impl App {
                     ui.label(RichText::new("CStudio te propose ceux que ta machine peut faire tourner, même plus gros que ta mémoire.").color(p.dim));
                     goto = ui.button("Voir les modèles").clicked();
                 } else {
+                    if let Some(x) = self.desk.hist.book.shelf.project(self.desk.talk.project) {
+                        let more = if x.system.trim().is_empty() { "" } else { ". Ses consignes s'appliquent." };
+                        ui.label(RichText::new(format!("Dans le projet {}{more}", x.name)).color(p.dim));
+                    }
                     ui.label(RichText::new("Pose ta première question").font(semi(18.0)));
                     ui.label(RichText::new("Glisse ici un document, du code ou une image pour travailler dessus. Tout reste sur ton PC.").color(p.dim));
                 }
@@ -541,6 +590,9 @@ impl App {
         }
         Frame::new().fill(p.card).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if self.desk.speech.is_some() {
+                return self.speech_bar(ui);
+            }
             // Entrée envoie, Maj+Entrée va à la ligne : à lire avant que le champ ne prenne la touche.
             let id = Id::unique("question");
             let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -549,6 +601,9 @@ impl App {
                 if ui.button("Joindre un fichier").clicked() {
                     self.desk.errors.clear();
                     self.desk.choose(false);
+                }
+                if ui.add_enabled(!busy && !model.is_empty(), Button::new("Parler")).on_hover_text("Pose ta question à voix haute et écoute la réponse. Rien ne sort de ton PC.").clicked() {
+                    self.talk_aloud(&model);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = !model.is_empty() && !self.desk.input.trim().is_empty();
@@ -567,6 +622,72 @@ impl App {
         });
     }
 
+    /// La conversation vocale : envoie ce qui a été dit, et s'arrête avec la vue ou sur une erreur.
+    fn follow_speech(&mut self, model: &str, busy: bool) {
+        let Some(x) = &self.desk.speech else { return };
+        if let Some(e) = x.error() {
+            self.desk.errors = vec![e];
+        }
+        if x.over() {
+            self.desk.speech = None;
+        } else if !busy && let Some(t) = x.heard() {
+            self.desk.input = t;
+            self.send(model.to_owned());
+            if let Some(x) = &self.desk.speech {
+                x.sent();
+            }
+        }
+    }
+
+    /// Ce qui se passe pendant qu'on parle, à la place du champ de saisie.
+    fn speech_bar(&mut self, ui: &mut Ui) {
+        use speech::Step::*;
+        let p = pal(ui);
+        let Some(x) = &self.desk.speech else { return };
+        let step = x.step();
+        let (title, what) = match step {
+            Opening => ("Ouverture du micro", "La voix et la transcription se préparent."),
+            Listening => ("Je t'écoute", "Parle normalement. Un court silence suffit pour envoyer."),
+            Hearing => ("Je transcris", "Ta phrase devient du texte, sur ton PC."),
+            Thinking => ("Je réfléchis", "La réponse sera lue dès sa première phrase."),
+            Speaking => ("Je réponds", "Le micro est fermé pendant la lecture."),
+        };
+        let l = x.level();
+        ui.ctx().request_repaint_after(Duration::from_millis(if step == Listening { 40 } else { 150 }));
+        ui.label(RichText::new(title).font(semi(15.0)));
+        small(ui, x.delay().map_or(what.to_owned(), |d| format!("{what} Dernière réponse commencée après {} s.", format!("{d:.1}").replace('.', ","))), p.dim);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+        bar(ui.painter(), r, if step == Listening { l.sqrt() } else { 0.0 }, p.track, if l > 0.98 { p.bad } else { p.brand });
+        ui.add_space(4.0);
+        let (mut skip, mut end) = (false, false);
+        ui.horizontal(|ui| {
+            skip = ui.add_enabled(matches!(step, Thinking | Speaking), Button::new("Couper la réponse")).clicked();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| end = ui.button("Fermer le micro").clicked());
+        });
+        if skip || end {
+            x.skip();
+            chat::halt(&self.desk.studio, &self.desk.stop);
+        }
+        if end {
+            self.desk.speech = None;
+        }
+    }
+
+    /// Ouvre la conversation vocale, ou dit ce qui manque.
+    fn talk_aloud(&mut self, model: &str) {
+        let s = self.desk.studio.clone();
+        let ears = [self.desk.listen.clone(), "whisper-small".into(), "whisper-base".into(), self.listener()];
+        let ear = ears.into_iter().find(|x| s.has(x).is_some());
+        let set = s.settings().voice;
+        let tongue = media::asset(&set).filter(|a| a.kind == Kind::Voice && s.has(a.id).is_some()).or_else(|| ASSETS.iter().find(|a| a.kind == Kind::Voice && a.files[0].0.starts_with("vits-piper") && s.has(a.id).is_some()));
+        self.desk.errors.clear();
+        match (ear, tongue) {
+            (Some(e), Some(t)) => self.desk.speech = Some(speech::Speech::start(&s, model.to_owned(), e, t.id.into(), self.desk.live.clone())),
+            (None, _) => self.desk.errors.push("Pour parler, installe d'abord un modèle Whisper dans l'onglet Sons.".into()),
+            _ => self.desk.errors.push("Pour entendre la réponse, installe d'abord une voix dans l'onglet Sons.".into()),
+        }
+    }
+
     fn send(&mut self, model: String) {
         let fast = self.hw.get().is_some_and(|h| h.gpus.iter().any(|g| g.discrete && g.vram > 5 << 30));
         let d = &mut self.desk;
@@ -576,9 +697,13 @@ impl App {
             d.talk.title = text.lines().next().unwrap_or("").chars().take(48).collect();
         }
         d.talk.msgs.push(Msg { user: true, text, joined: std::mem::take(&mut d.joined), ..Default::default() });
-        d.talk.save();
+        d.keep();
         d.stop = Arc::new(AtomicBool::new(false));
-        chat::ask(&d.studio, &d.talk, model, fast, d.live.clone(), d.stop.clone());
+        let mine = d.studio.settings().system;
+        let project = d.hist.book.shelf.project(d.talk.project).map_or("", |x| x.system.trim());
+        let aloud = if d.speech.is_some() { speech::GUIDE } else { "" };
+        let guide = [mine.trim(), project, aloud].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n");
+        chat::ask(&d.studio, &d.talk, model, &guide, fast, d.live.clone(), d.stop.clone());
     }
 
     fn bubble(&mut self, ui: &mut Ui, m: &Msg, i: usize, copied: &mut Option<String>) {
@@ -668,9 +793,14 @@ impl App {
             resp.on_hover_text("CStudio déplace en temps réel les parties utiles du modèle entre ta carte, ta RAM et ton SSD. Si un autre logiciel a besoin de mémoire, il lui en rend.");
         } else {
             let m = list.iter().find(|m| m.id == model);
+            let idle = match self.desk.studio.settings().idle_minutes {
+                0 => "Il la garde jusqu'à la fermeture de configmam.".into(),
+                1 => "Il la rend après une minute sans question.".into(),
+                n => format!("Il la rend après {n} minutes sans question."),
+            };
             let t = match (st["phase"].as_str().unwrap_or(""), engine, m) {
                 ("chargement", ..) => format!("Chargement de {}", st["model"].as_str().unwrap_or("")),
-                (_, "llama.cpp", _) => format!("{} est en mémoire, moteur llama.cpp {}. Il la rend après 10 minutes sans question.", st["model"].as_str().unwrap_or(""), engines::find("llama").map_or("", |x| engines::label(x.1))),
+                (_, "llama.cpp", _) => format!("{} est en mémoire, moteur llama.cpp {}. {}", st["model"].as_str().unwrap_or(""), engines::find("llama").map_or("", |x| engines::label(x.1)), idle),
                 (_, "CStudio", _) => format!("{} est en mémoire, moteur CStudio.", st["model"].as_str().unwrap_or("")),
                 (_, _, Some(m)) if m.prepared => "Modèle réparti entre carte graphique, RAM et SSD. Il se charge à la première question.".into(),
                 (_, _, Some(_)) => "Le modèle se charge à la première question.".into(),
@@ -1005,7 +1135,7 @@ impl App {
     }
 
     /// Bouton en deux temps : le second clic, dans les quatre secondes, supprime.
-    fn erase_button(&mut self, ui: &mut Ui, id: &str, act: impl FnOnce(&mut App)) {
+    pub fn erase_button(&mut self, ui: &mut Ui, id: &str, act: impl FnOnce(&mut App)) {
         let p = pal(ui);
         let sure = self.desk.erase.as_ref().is_some_and(|(k, t)| k == id && t.elapsed() < Duration::from_secs(4));
         let b = Button::new(RichText::new(if sure { "Confirmer" } else { "Supprimer" }).size(12.5).color(if sure { p.bad } else { p.text }));
@@ -1023,7 +1153,7 @@ impl App {
     // ------------------------------------------------------------ voix
 
     /// Le modèle de transcription le plus précis parmi ceux installés.
-    fn listener(&self) -> String {
+    pub fn listener(&self) -> String {
         let s = &self.desk.studio;
         if s.has(&self.desk.listen).is_some() {
             return self.desk.listen.clone();
@@ -1035,42 +1165,8 @@ impl App {
         let p = pal(ui);
         let s = self.desk.studio.clone();
         let of = |k: Kind| ASSETS.iter().filter(|a| a.kind == k && s.has(a.id).is_some()).collect::<Vec<_>>();
-        let voices = of(Kind::Voice);
-        if !voices.is_empty() {
-            let mut voice = s.settings().voice;
-            if !voices.iter().any(|v| v.id == voice) {
-                voice = voices[0].id.into();
-            }
-            card(ui, |ui| {
-                ui.label(RichText::new("Faire lire un texte").font(semi(15.0)));
-                ui.add(TextEdit::multiline(&mut self.desk.say).desired_rows(3).desired_width(f32::INFINITY).hint_text(RichText::new("Écris ou colle le texte à lire").color(p.dim)));
-                ui.horizontal(|ui| {
-                    ComboBox::from_id_salt("voix").selected_text(media::asset(&voice).map_or("", |a| a.name)).show_ui(ui, |ui| {
-                        for v in &voices {
-                            if ui.selectable_label(v.id == voice, v.name).clicked() {
-                                s.change(|s| s.voice = v.id.into());
-                            }
-                        }
-                    });
-                    segmented(ui, &mut self.desk.pace, &[(0.8, "Lent"), (1.0, "Normal"), (1.25, "Rapide")]);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Une ligne de commande Windows s'arrête à 32 000 caractères.
-                        let ok = !self.desk.say.trim().is_empty() && !s.running("voix") && self.desk.say.len() < 25_000;
-                        let b = Button::new(RichText::new("Lire à voix haute").color(p.bg)).fill(if ok { p.brand } else { p.dim });
-                        if ui.add_enabled(ok, b).on_disabled_hover_text("25 000 caractères au plus à la fois.").clicked() {
-                            media::speak(&s, voice.clone(), self.desk.say.clone(), self.desk.pace);
-                        }
-                    });
-                });
-                self.job_line(ui, "voix");
-                if let Some(j) = s.job("voix").filter(|j| j.state == State::Done)
-                    && let Some((path, time)) = j.note.split_once('\n')
-                {
-                    heard(ui, Path::new(path), time);
-                }
-            });
-            ui.add_space(4.0);
-        }
+        self.read_card(ui);
+        self.own_card(ui);
         let bands = of(Kind::Music);
         if !bands.is_empty() {
             if !bands.iter().any(|b| b.id == self.desk.band) {
@@ -1120,9 +1216,10 @@ impl App {
                             }
                         }
                     });
-                    small(ui, "Fichiers wav, mp3, flac ou ogg. Tu peux aussi en glisser un ici.", p.dim);
+                    small(ui, "Un son ou une vidéo. Tu peux aussi glisser un fichier ici.", p.dim);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add_enabled(!s.running("ecoute"), Button::new("Choisir un fichier")).clicked() {
+                            self.desk.own.aim = super::voice_page::Aim::Listen;
                             self.desk.choose(false);
                         }
                     });
@@ -1143,7 +1240,9 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        self.clean_card(ui);
         self.asset_card(ui, h, Kind::Voice, "Voix");
+        self.asset_card(ui, h, Kind::Clone, "Voix imitée");
         self.asset_card(ui, h, Kind::Music, "Musique et bruitages");
         ui.horizontal(|ui| {
             small(ui, "Powered by Stability AI. Gratuit pour un usage personnel ; un usage commercial demande une inscription.", p.dim);
@@ -1151,6 +1250,7 @@ impl App {
         });
         ui.add_space(4.0);
         self.asset_card(ui, h, Kind::Listen, "Transcription");
+        self.asset_card(ui, h, Kind::Clean, "Nettoyage");
     }
 
     // ------------------------------------------------------------ modèles
@@ -1167,7 +1267,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for m in &list {
                     let mut sub = mem(m.size);
-                    sub += if m.prepared { ", réparti entre carte, RAM et SSD par le moteur CStudio" } else { ", en mémoire avec llama.cpp" };
+                    sub += if m.prepared { ", réparti entre carte, RAM et SSD par le moteur CStudio" } else if m.ours { ", en mémoire avec le moteur CStudio" } else { ", en mémoire avec llama.cpp" };
                     if m.mmproj.is_some() {
                         sub += ", voit les images";
                     }
@@ -1178,7 +1278,7 @@ impl App {
                             }
                         });
                         if ui.add(Button::new(RichText::new("Discuter").size(12.5)).fill(p.track)).clicked() {
-                            s.change(|s| s.model = m.id.clone());
+                            self.desk.use_model(&m.id);
                             self.desk.view = View::Chat;
                         }
                     });
@@ -1200,10 +1300,21 @@ impl App {
                 let sub = format!("{why}, {}, {} à télécharger", speed(&f), gb(m.size));
                 row(ui, m.name, &sub, p.dim, 130.0, |ui| self.install_button(ui, &it, &f, h, &b));
             }
+            let light = light_model();
+            if !list.iter().any(|m| m.id == light.id()) {
+                let f = ai::estimate(&ai::Spec { params: 4.2, active: 4.2, size: light.size, uses: ai::CHAT, min_vram: 0.0, overhead: 0.2 }, &b, self.ctx_k);
+                let sub = format!("Pour les petites machines : 1,6 Go de RAM au plus, sans carte graphique ni lecture d'images. {} à télécharger.", gb(light.size));
+                row(ui, &light.name, &sub, p.dim, 130.0, |ui| self.install_button(ui, &light, &f, h, &b));
+            }
             let big = big_model();
             if 18.6 + 1.5 > b.ram + b.vram && !list.iter().any(|m| m.id.to_lowercase().contains("qwen3-coder-30b") || m.id == big.id()) {
                 let f = install::with_disk(ai::estimate(&ai::Spec { params: 30.5, active: 3.3, size: 18.6, uses: ai::CODE, min_vram: 0.0, overhead: 0.4 }, &b, self.ctx_k), "Qwen3-Coder-30B-A3B");
                 row(ui, "Qwen3 Coder 30B", "Bien plus gros que ta mémoire : CStudio le répartit jusqu'au SSD. 18,6 Go à télécharger.", p.dim, 130.0, |ui| self.install_button(ui, &big, &f, h, &b));
+            }
+            let giant = Item::library("GPT-OSS 120B", "gpt-oss:120b", 63.4);
+            if 63.4 + 1.5 > b.ram + b.vram && !list.iter().any(|m| m.id.to_lowercase().contains("gpt-oss-120b") || m.id == giant.id()) {
+                let f = install::with_disk(ai::estimate(&ai::Spec { params: 117.0, active: 5.1, size: 63.4, uses: ai::CHAT, min_vram: 0.0, overhead: 0.4 }, &b, self.ctx_k), "gpt-oss-120b");
+                row(ui, "GPT-OSS 120B", "Pour une question difficile qui peut attendre : moins d'un mot par seconde sur un PC de 16 Go. 63,4 Go à télécharger, répartis sur tes disques.", p.dim, 130.0, |ui| self.install_button(ui, &giant, &f, h, &b));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -1214,7 +1325,14 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        self.studio_settings(ui);
+        ui.horizontal(|ui| {
+            if ui.button("Ouvrir le dossier des modèles").clicked() {
+                open_path(&s.dirs()[0]);
+            }
+            if ui.button("Régler le calcul et la mémoire").clicked() {
+                self.desk.view = View::Settings;
+            }
+        });
     }
 
     pub fn text_jobs(&mut self, ui: &mut Ui) {
@@ -1308,62 +1426,6 @@ impl App {
         });
     }
 
-    fn studio_settings(&mut self, ui: &mut Ui) {
-        let p = pal(ui);
-        let s = self.desk.studio.clone();
-        let mut g = s.settings();
-        let before = serde_json::to_string(&g).unwrap_or_default();
-        card(ui, |ui| {
-            ui.label(RichText::new("Réglages").font(semi(15.0)));
-            let line = |ui: &mut Ui, name: &str, sub: &str, add: &mut dyn FnMut(&mut Ui)| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(name);
-                        small(ui, sub, p.dim);
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), add);
-                });
-                ui.add_space(4.0);
-            };
-            // De droite à gauche : le premier choix est le plus à droite.
-            line(ui, "Très gros modèles", "Rapide approche les parties secondaires et fait parfois une faute. Fidèle lit tout, bien plus lentement.", &mut |ui| {
-                ui.horizontal(|ui| segmented(ui, &mut g.tolerance, &[(0.3, "Rapide"), (0.2, "Équilibré"), (0.0, "Fidèle")]));
-            });
-            line(ui, "Mémoire laissée aux autres logiciels", "CStudio se fait plus petit dès qu'il reste moins que ça.", &mut |ui| {
-                ui.horizontal(|ui| segmented(ui, &mut g.keep, &[(4.0, "4 Go"), (2.0, "2 Go"), (1.0, "1 Go"), (0.5, "0,5 Go")]));
-            });
-            line(ui, "Longueur de conversation", "Les outils de code demandent au moins 32K. Plus c'est long, plus il faut de mémoire.", &mut |ui| {
-                ui.horizontal(|ui| segmented(ui, &mut g.context, &[(65536, "64K"), (32768, "32K"), (16384, "16K"), (8192, "8K")]));
-            });
-            if !g.disks.is_empty() {
-                line(ui, "Disque des modèles", "Débit mesuré sur ce PC. Les modèles déjà installés restent où ils sont.", &mut |ui| {
-                    let opts: Vec<(PathBuf, String)> = g.disks.iter().map(|d| (d.path.clone(), format!("{} {:.0} Mo/s", d.letter, d.speed))).collect();
-                    ui.horizontal(|ui| {
-                        for (path, name) in opts {
-                            let on = g.models == path;
-                            if ui.add(Button::new(RichText::new(name).color(if on { p.bg } else { p.text })).fill(if on { p.brand } else { p.track })).clicked() {
-                                g.models = path;
-                            }
-                        }
-                    });
-                });
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Ouvrir le dossier des modèles").clicked() {
-                    open_path(&s.dirs()[0]);
-                }
-                if s.port().is_some() && ui.button("Libérer la mémoire").clicked() {
-                    let s = s.clone();
-                    std::thread::spawn(move || s.free_memory());
-                }
-            });
-        });
-        if serde_json::to_string(&g).unwrap_or_default() != before {
-            s.change(|x| *x = g);
-        }
-    }
-
     // ------------------------------------------------------------ connexions
 
     fn connect_view(&mut self, ui: &mut Ui) {
@@ -1421,7 +1483,7 @@ impl App {
             ui.label(RichText::new("CStudio parle le langage d'OpenAI et celui d'Anthropic. Donne cette adresse à ton logiciel, avec n'importe quelle clé.").color(p.dim));
             let port = s.port();
             for (name, tail) in [("Compatible OpenAI", "/v1"), ("Compatible Anthropic", "")] {
-                let url = format!("http://127.0.0.1:{}{tail}", port.unwrap_or(11500));
+                let url = format!("http://127.0.0.1:{}{tail}", port.unwrap_or(match s.settings().port { 0 => 11500, n => n }));
                 ui.horizontal(|ui| {
                     ui.set_min_height(31.0);
                     ui.label(name);
@@ -1463,8 +1525,16 @@ fn big_model() -> Item {
     Item::library("Qwen3 Coder 30B", "qwen3-coder:30b", 18.6)
 }
 
+/// Quatre milliards de paramètres à trois valeurs (−1, 0, 1), avec sa tête de prédiction. Licence Apache 2.0.
+fn light_model() -> Item {
+    const FILE: &str = "Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf";
+    let file = crate::hf::File { path: FILE.into(), size: 1_274_642_176, sha: Some("0acf517de1dc3d85c403a60df6b8b07a4878ac174f368d4390be98406a4d6c0d".into()) };
+    let q = crate::hf::Quant { name: "PQ2_0".into(), size: 1.27, parts: 1, tag: None, files: vec![file], mmproj: None };
+    Item { name: "Bonsai 2 4B rapide".into(), ..Item::hub("prism-ml/Ternary-Bonsai-2-4B-gguf", &q) }
+}
+
 /// Commandes d'un son qui vient d'être créé.
-fn heard(ui: &mut Ui, path: &Path, time: &str) {
+pub fn heard(ui: &mut Ui, path: &Path, time: &str) {
     ui.horizontal(|ui| {
         if ui.button("Réécouter").clicked() {
             media::play(path);

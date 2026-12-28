@@ -36,6 +36,10 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 
 ![Page En direct](docs/media/direct.webp)
 
+**Mémoire.** Ce qui occupe vraiment la RAM, y compris les machines virtuelles que le Gestionnaire des tâches réunit sous le nom « vmmem ». Tu peux éteindre une machine Hyper-V, arrêter WSL et choisir les logiciels qui s'ouvrent avec Windows. Rien n'est forcé ni désinstallé, et chaque réglage se remet comme avant.
+
+![Page Mémoire](docs/media/memoire.webp)
+
 **Logiciels.** Un clic droit arrête un logiciel avec toutes ses tâches de fond.
 
 ![Menu du clic droit sur un logiciel](docs/media/logiciels.webp)
@@ -60,7 +64,10 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Création d'une image](docs/media/cstudio-images.webp)
 ![Vidéo créée par un modèle de 30 milliards de paramètres sur une carte de 2 Go](docs/media/cstudio-videos.webp)
 
-- Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 4,2 et 6,8 tokens/s sur le portable de la démonstration, et entre 0,9 et 1,7 quand d'autres logiciels occupent presque toute la mémoire.
+- Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 6,4 tokens/s sur le portable de la démonstration, et moins quand d'autres logiciels occupent la mémoire.
+- Un modèle de 4 milliards de paramètres écrit à 20 tokens/s sur le processeur seul, avec 1,6 Go de RAM. llama.cpp en fait 7 avec le même modèle.
+- Un modèle de 117 milliards de paramètres répond aussi, réparti sur deux SSD : juste, mais à moins d'un token par seconde.
+- Conversation à voix haute, clonage d'une voix, projets et dossiers pour ranger les discussions, et une page de réglages complète.
 - Des vidéos sans grosse carte : un modèle de 30 milliards de paramètres, réduit de 60 à 18 Go pendant son arrivée, a créé une seconde de vidéo en 45 min sur ce même portable, avec une carte de 2 Go. Le calcul peut s'arrêter et reprendre.
 - Les modèles viennent d'Ollama ou de Hugging Face, et s'installent dans CStudio, Ollama, LM Studio ou plusieurs à la fois. configmam conseille le plus adapté.
 - Au premier lancement, CStudio télécharge le moteur de ta carte graphique, s'il y en a une.
@@ -81,7 +88,7 @@ Pour produire l'installateur publié (Inno Setup 6 et Git Bash requis) : `bash o
 
 L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans droits administrateur.
 
-`configmam.exe --page ia` ouvre directement une page (`direct`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `modeles`, `huggingface`).
+`configmam.exe --page ia` ouvre directement une page (`direct`, `memoire`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `modeles`, `huggingface`).
 
 ## Code
 
@@ -94,6 +101,7 @@ L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans
 | `src/hf.rs` | Recherche en direct dans Hugging Face |
 | `src/setup.rs` | Installation et ouverture des logiciels d'IA avec winget |
 | `src/procs.rs` | Arrêt d'un logiciel et de ses tâches de fond |
+| `src/memory.rs` | Répartition de la mémoire, machines virtuelles, WSL, démarrage de Windows |
 | `src/installed.rs` | Logiciels installés, tailles, désinstallation, nettoyage des restes |
 | `cstudio/` | Le moteur CStudio : lecture GGUF, calcul, cache, serveur local |
 | `src/studio/` | Moteurs téléchargés, installation des modèles, images, vidéos, voix, documents, connexions |
@@ -117,6 +125,8 @@ Pour écrire un token, la machine relit les poids actifs du modèle. La vitesse 
 ## Limites connues
 
 - Les processus protégés (antivirus, système) ne peuvent pas être arrêtés.
+- La page Mémoire ne montre ni les services ni les tâches planifiées qui se lancent avec Windows.
+- Allumer ou éteindre une machine Hyper-V demande une autorisation administrateur. Les machines éteintes en dehors de configmam ne sont pas listées.
 - Les restes rangés sous un nom sans rapport avec le logiciel ne sont pas trouvés.
 - La taille des modèles Hugging Face est estimée d'après leur nom, puis exacte dans « Voir les versions ».
 - La température du processeur n'est pas affichée : Windows ne la donne pas sans pilote noyau.

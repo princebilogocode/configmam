@@ -10,7 +10,7 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 
 | Moteur | Rôle | Origine |
 |---|---|---|
-| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire | Notre code |
+| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, et modèles à trois valeurs (Bonsai 2) sur processeur | Notre code |
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
 | **stable-diffusion.cpp** | Création d'images, calcul des vidéos | Binaire officiel, MIT |
 | **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
@@ -36,11 +36,16 @@ Si un moteur ne démarre pas, CStudio essaie le suivant : CUDA, puis Vulkan, pui
 Un modèle à experts ne consulte que quelques experts par mot.
 
 1. **Précision progressive.** Chaque expert 4 bits est rangé en deux couches : l'ébauche (bits forts, 55 % du poids) et le détail (bits faibles). Les deux réunis redonnent le poids d'origine au bit près.
-2. **Budget d'erreur.** Le réglage fixe la part d'erreur admise. Un expert qui pèse peu dans le mot en cours répond avec son ébauche, sans attendre le SSD.
+2. **Budget d'erreur.** Le réglage fixe la part d'erreur admise. Un expert qui pèse peu dans le mot en cours répond avec son ébauche, sans attendre le SSD. La question est lue deux fois plus finement que la réponse : mémoire vide, c'est elle qui faisait l'essentiel des dégâts.
 3. **Trois étages.** Les experts les plus demandés montent du SSD à la RAM, puis à la carte graphique. La popularité vieillit vite (facteur 1,1 par passage) : sur 470 passages enregistrés, 69 % des experts étaient déjà en mémoire, contre 52 % avec un vieillissement lent.
 4. **Lecture d'avance.** Les experts de la couche suivante sont demandés avant qu'on en ait besoin.
 5. **Mémoire élastique.** Le cache rend de la RAM dès qu'il reste moins que la marge choisie pour les autres logiciels.
 6. **PC utilisable.** Priorité basse, un fil par cœur physique.
+7. **Deux disques.** Un très gros modèle se partage selon le débit mesuré de chacun, pour que le plus rapide n'attende pas l'autre. Le cache garde plus longtemps ce qui vient du disque lent.
+8. **Consignes gardées.** Ce que le modèle a retenu des consignes est écrit sur le disque et relu au démarrage suivant, au bit près.
+9. **Rien en double.** Un gros modèle est rangé pendant son téléchargement, sans écrire l'original. S'il était déjà sur le disque, chaque poids est comparé avant de supprimer l'original.
+
+Les modèles à trois valeurs ont leur propre calcul, tout en nombres entiers. La tête de prédiction de Bonsai 2 propose un mot d'avance, vérifié en même temps que le suivant : le texte est le même, il sort plus vite.
 
 [Strata](https://github.com/Niko1221/Strata) (MIT) a été étudié pour comparaison ; aucun code n'en est repris. Le format d'entrée est le GGUF de [ggml](https://github.com/ggml-org/ggml).
 
@@ -69,17 +74,53 @@ Qwen3-Coder-30B-A3B Q4_K_M (18,6 Go) sur la machine de référence, qui a 16 Go 
 | Moteur | Réglage | Écriture |
 |---|---|---|
 | llama.cpp b13712, processeur (`--no-repack --no-warmup`) | exact | 2,6 tokens/s |
-| CStudio | Fidèle | 1,3 token/s |
-| CStudio | **Équilibré** (0,2, par défaut) | 4,2 à 6,8 tokens/s |
-| CStudio | Rapide (0,3) | 3,9 à 6,9 tokens/s |
+| CStudio | Fidèle | 4,1 tokens/s |
+| CStudio | **Équilibré** (0,1, par défaut) | 6,4 tokens/s |
+| CStudio | Rapide (0,2) | 7,7 tokens/s |
 
-- En mode Fidèle, llama.cpp est plus rapide. Le gain vient du budget d'erreur : les deux moteurs ne font donc pas le même calcul.
-- Comparé mot à mot au modèle complet, Équilibré choisit le même mot 96 fois sur 100. Rapide laisse parfois une faute d'orthographe.
-- Conditions des 4,2 et 6,8 : 3,7 Go de RAM pour le cache, déjà rempli par des questions précédentes, 100 à 120 tokens écrits.
-- La vitesse suit la RAM disponible. Quand d'autres logiciels n'ont laissé que 0,4 à 3 Go au cache, le même réglage a donné 0,9 à 1,7 token/s. CStudio l'indique alors au-dessus de la discussion.
+- CStudio : une seule mesure par réglage, cache vide au départ, une question de code, 100 tokens écrits, 2 Go laissés au PC. La mesure de llama.cpp date d'un autre jour et d'une autre question : l'écart est indicatif.
+- En Fidèle, la vitesse dépend du texte. Sur du code, 79 mots proposés d'avance sur 84 étaient justes. Une mesure plus ancienne, avec moins de mémoire libre, donnait 1,3 token/s.
+
+Précision, mesurée sur gpt-oss-20b et deux textes de 120 mots dans le pire cas, comme si aucun expert n'était en mémoire :
+
+| Réglage | Même mot que le modèle complet | Écart (divergence KL) |
+|---|---|---|
+| Équilibré (0,1) | 96 à 97 % | 0,018 |
+| Rapide (0,2) | 88 à 92 % | 0,049 |
+| 0,3, retiré | 85 à 87 % | 0,11 |
+
+Jusqu'à la version 1.2, Équilibré valait 0,2 et Rapide 0,3. L'ancien Rapide faisait dérailler gpt-oss-120b quand sa mémoire était froide.
+
+gpt-oss-120b (117 milliards de paramètres, 63,4 Go) sur la même machine de 16 Go, réparti sur deux SSD à 410 et 120 à 180 Mo/s :
+
+| Réglage | Écriture |
+|---|---|
+| Fidèle | 0,40 token/s |
+| Équilibré | 0,31 token/s, mémoire froide |
+| Rapide | 0,52 à 0,84 token/s |
+
+Il répond juste et en bon français, mais une réponse de quelques phrases prend plusieurs minutes. C'est fait pour une question qui peut attendre, pas pour discuter.
+
+Bonsai 2 4B (Apache-2.0), quatre fils, processeur seul, PC au calme, cinq demandes de 100 mots :
+
+| Moteur | Écriture | Lecture de la question |
+|---|---|---|
+| llama.cpp b13712 (`llama-bench`) | 6,9 tokens/s | 10 tokens/s |
+| CStudio, sans mot d'avance | 16,9 tokens/s | 39 tokens/s |
+| CStudio, un mot d'avance | 19,0 à 21,3 tokens/s, 20,4 en moyenne | 39 tokens/s |
+
+- Pic de mémoire du moteur : 1,6 Go. L'essai n'a pas été fait sur un vrai PC de 4 Go.
+- Même qualité : perplexité de 15,19 contre 15,22 pour llama.cpp sur 765 mots.
+- Un autre logiciel qui calcule en même temps peut diviser cette vitesse par deux.
+
+gpt-oss-20b (12,1 Go) : 4,3 tokens/s en Équilibré, 5,1 en Rapide.
+
+Conversation à voix haute (Whisper base, Bonsai 2 4B, voix Siwis) : premier son 4,4 s après la fin de la phrase, 11,6 s la première fois. Essai fait avec une question enregistrée, pas avec un vrai micro. Voix clonée (Pocket TTS, français, processeur) : 0,81 à 0,93 fois le temps réel.
+
+- La vitesse suit la RAM disponible. Quand d'autres logiciels n'ont laissé que 0,4 à 3 Go au cache, l'ancien Équilibré (0,2) a donné 0,9 à 1,7 token/s. CStudio l'indique alors au-dessus de la discussion.
 - Strata n'a pas été mesuré : cette carte est sous son minimum.
 
-Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
+Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Avec llama.cpp, Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. CStudio l'emploie quand la discussion contient une image, ou quand la carte a 5 Go et plus. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
 
 Autres durées sur cette machine : une image 512 × 512 en 6 étapes, une minute environ ; 5,8 s de voix en 3,7 s.
 
@@ -119,8 +160,8 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 
 - LM Studio 0.4.32 : un modèle installé depuis CStudio y a été reconnu, chargé et a répondu juste. Essai fait une fois, avec un modèle de 1,9 Go partagé avec Ollama sans copie.
 - Vitesse non comparée à Strata, faute d'une carte qu'il accepte.
-- Seuls les modèles Qwen3 à experts (30B, 235B, 480B) se répartissent jusqu'au SSD. Seul le 30B a été essayé.
-- Pas d'enregistrement au micro. Musique et bruitages : descriptions en anglais, deux minutes au plus.
+- Se répartissent jusqu'au SSD : les modèles Qwen3 à experts (30B, 235B, 480B) et gpt-oss (20B, 120B). Les Qwen3 235B et 480B n'ont pas été essayés.
+- Musique et bruitages : descriptions en anglais, deux minutes au plus.
 - Vidéos : sans son. Sur un petit PC, compte des dizaines de minutes par seconde de vidéo. Wan 2.2 5B se dégrade nettement sous 832 × 480. LingBot-Video ne part pas d'une image et n'enchaîne pas les passages.
 - Windows seulement. macOS et Linux viendront plus tard.
 - Les agents de code envoient des milliers de mots avant la première question. À 25 tokens/s de lecture, compte plusieurs minutes sur un petit PC.

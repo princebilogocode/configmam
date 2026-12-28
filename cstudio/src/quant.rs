@@ -17,6 +17,11 @@ pub enum Ty {
     Q4_K,
     Q5_K,
     Q6_K,
+    /// 32 valeurs de 4 bits (signe et 7 grandeurs) et un exposant : le format d'origine de gpt-oss.
+    MXFP4,
+    /// Trois valeurs, rangées par le moteur : voir `tern`.
+    T2,
+    T3,
 }
 
 impl Ty {
@@ -33,6 +38,7 @@ impl Ty {
             13 => Ty::Q5_K,
             14 => Ty::Q6_K,
             30 => Ty::BF16,
+            39 => Ty::MXFP4,
             _ => return None,
         })
     }
@@ -49,11 +55,17 @@ impl Ty {
             Ty::Q4_K => (256, 144),
             Ty::Q5_K => (256, 176),
             Ty::Q6_K => (256, 210),
+            Ty::MXFP4 => (32, 17),
+            Ty::T2 => (crate::tern::SCALE, 34),
+            Ty::T3 => (crate::tern::GROUP, 138),
         }
     }
     pub const fn row_bytes(self, n: usize) -> usize {
         let (v, b) = self.block();
         n / v * b
+    }
+    pub const fn is_tern(self) -> bool {
+        matches!(self, Ty::T2 | Ty::T3)
     }
     const fn is_k(self) -> bool {
         self.block().0 == 256
@@ -64,12 +76,14 @@ impl Ty {
 #[derive(Default)]
 pub struct Input {
     f: Vec<f32>,
-    q: Vec<i8>,
+    pub(crate) q: Vec<i8>,
     /// Une échelle par bloc (32 ou 256 valeurs).
-    d: Vec<f32>,
+    pub(crate) d: Vec<f32>,
     /// Sommes par 16 et par 32 valeurs, pour les formats K.
-    sums: Vec<i16>,
+    pub(crate) sums: Vec<i16>,
     pairs: Vec<i16>,
+    /// Pour MXFP4 : somme de chaque bloc, à son échelle.
+    whole: Vec<f32>,
 }
 
 impl Input {
@@ -78,6 +92,18 @@ impl Input {
             Ty::F32 | Ty::F16 | Ty::BF16 => {
                 self.f.clear();
                 self.f.extend_from_slice(x);
+            }
+            // Une seule échelle pour toute l'entrée, et la somme de chaque bloc de 128.
+            Ty::T2 | Ty::T3 => {
+                let n = if ty == Ty::T3 { x.len().next_multiple_of(crate::tern::GROUP) } else { x.len() };
+                self.q.clear();
+                self.q.resize(n, 0);
+                self.d.clear();
+                // SAFETY: AVX2 vérifié au démarrage du moteur, largeur multiple de 128.
+                self.d.push(unsafe { quantize(x, &mut self.q[..x.len()]) });
+                self.sums.clear();
+                self.sums.extend(self.q.chunks_exact(crate::tern::SCALE).map(|c| c.iter().map(|&v| v as i16).sum::<i16>()));
+                self.sums.resize(self.sums.len().next_multiple_of(16), 0);
             }
             _ => {
                 let bs = if ty.is_k() { 256 } else { 32 };
@@ -90,6 +116,14 @@ impl Input {
                     self.d.push(unsafe { quantize(b, q) });
                 }
                 self.pairs.clear();
+                self.whole.clear();
+                if ty == Ty::MXFP4 {
+                    self.whole.extend(self.q.chunks_exact(32).zip(&self.d).map(|(q, d)| q.iter().map(|&v| v as i32).sum::<i32>() as f32 * d));
+                    // Lus huit par huit dans le produit.
+                    let n = self.d.len().next_multiple_of(8);
+                    self.d.resize(n, 0.0);
+                    self.whole.resize(n, 0.0);
+                }
                 if ty.is_k() {
                     self.sums.extend(self.q.chunks_exact(16).map(|c| c.iter().map(|&v| v as i16).sum::<i16>()));
                     self.pairs.extend(self.sums.chunks_exact(2).map(|c| c[0] + c[1]));
@@ -210,10 +244,11 @@ pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
                 }
                 r
             }
-            Ty::Q4_0 | Ty::Q5_0 | Ty::Q8_0 => dot_n(ty, w, [x], n)[0],
+            Ty::Q4_0 | Ty::Q5_0 | Ty::Q8_0 | Ty::MXFP4 => dot_n(ty, w, [x], n)[0],
             Ty::Q2_K => dot_q2k(w, x, n / 256),
             Ty::Q3_K => dot_q3k(w, x, n / 256),
             Ty::Q4_K | Ty::Q5_K | Ty::Q6_K => dot_n(ty, w, [x], n)[0],
+            Ty::T2 | Ty::T3 => unreachable!("passe par tern::mul"),
         }
     }
 }
@@ -608,6 +643,7 @@ pub unsafe fn dot_n<const N: usize>(ty: Ty, w: *const u8, x: [&Input; N], n: usi
             Ty::Q4_0 => dot_32::<N, 0>(w, x, n / 32),
             Ty::Q5_0 => dot_32::<N, 5>(w, x, n / 32),
             Ty::Q8_0 => dot_32::<N, 8>(w, x, n / 32),
+            Ty::MXFP4 => dot_mx(w, x, n / 32),
             _ => x.map(|x| dot(ty, w, x, n)),
         }
     }
@@ -676,16 +712,198 @@ unsafe fn layers<const N: usize, const FULL: bool>(mut w: *const u8, mut detail:
     }
 }
 
+/// Grandeurs MXFP4, au double de leur valeur.
+const MX: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// La moitié de 2^(e - 127) : les grandeurs de la table sont doublées.
+fn mx_scale(e: u8) -> f32 {
+    f32::from_bits((e.max(1) as u32 - 1) << 23)
+}
+
+/// Table des 16 codes décalés de `up` pour être positifs, comme le demande la multiplication d'octets.
+#[target_feature(enable = "avx2")]
+fn mx_table(t: [i8; 16], up: i8) -> __m256i {
+    let t = t.map(|v| v + up);
+    // SAFETY: 16 octets lisibles.
+    unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr().cast())) }
+}
+
+/// Blocs traités à la suite, au plus : une ligne de 8192 valeurs.
+const MX_RUN: usize = 256;
+
+/// Prépare une ligne : l'échelle de chaque bloc pour chaque entrée, et ce que le décalage des poids a ajouté.
+/// `exp` : un exposant par bloc, lisible jusqu'au multiple de 8 suivant.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mx_scales<const N: usize>(exp: *const u8, from: usize, nb: usize, x: &[&Input; N], k: &mut [[f32; MX_RUN]; N]) -> [f32; N] {
+    unsafe {
+        let one = _mm256_set1_epi32(1);
+        let mut rest = [_mm256_setzero_ps(); N];
+        for b in (0..nb).step_by(8) {
+            let e = _mm256_max_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(exp.add(b).cast())), one);
+            let e = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_sub_epi32(e, one)));
+            for c in 0..N {
+                debug_assert!(from + b + 8 <= x[c].d.len());
+                _mm256_storeu_ps(k[c].as_mut_ptr().add(b), _mm256_mul_ps(e, _mm256_loadu_ps(x[c].d.as_ptr().add(from + b))));
+                rest[c] = _mm256_fmadd_ps(e, _mm256_loadu_ps(x[c].whole.as_ptr().add(from + b)), rest[c]);
+            }
+        }
+        rest.map(|r| hsum(r))
+    }
+}
+
+/// Un bloc de 32 poids décalés contre chaque entrée, ajouté à `acc`.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mx_block<const N: usize>(q: __m256i, at: usize, b: usize, x: &[&Input; N], k: &[[f32; MX_RUN]; N], acc: &mut [__m256; N]) {
+    unsafe {
+        let one = _mm256_set1_epi16(1);
+        for c in 0..N {
+            let i = _mm256_madd_epi16(_mm256_maddubs_epi16(q, load(x[c].q.as_ptr().add((at + b) * 32).cast())), one);
+            acc[c] = _mm256_fmadd_ps(_mm256_broadcast_ss(k[c].get_unchecked(b)), _mm256_cvtepi32_ps(i), acc[c]);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_mx<const N: usize>(w: *const u8, x: [&Input; N], nb: usize) -> [f32; N] {
+    unsafe {
+        let (t, low) = (mx_table(MX, 12), _mm256_set1_epi8(15));
+        let mut r = [0f32; N];
+        let mut k = [[0f32; MX_RUN]; N];
+        for at in (0..nb).step_by(MX_RUN) {
+            let n = (nb - at).min(MX_RUN);
+            let mut e = [0u8; MX_RUN];
+            (0..n).for_each(|b| e[b] = *w.add((at + b) * 17));
+            let rest = mx_scales(e.as_ptr(), at, n, &x, &mut k);
+            let mut acc = [_mm256_setzero_ps(); N];
+            for b in 0..n {
+                let v = _mm_loadu_si128(w.add((at + b) * 17 + 1).cast());
+                let v = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16::<4>(v), v), low);
+                mx_block(_mm256_shuffle_epi8(t, v), at, b, &x, &k, &mut acc);
+            }
+            (0..N).for_each(|c| r[c] += hsum(acc[c]) - 12.0 * rest[c]);
+        }
+        r
+    }
+}
+
+/// Octets par ligne de `n` valeurs MXFP4 dans l'ébauche (exposants, signe et bit fort) et dans le détail (bits faibles).
+pub const fn mx_row(n: usize) -> (usize, usize) {
+    (n / 32 * 9, n / 32 * 8)
+}
+
+/// Coupe une ligne MXFP4 en deux couches, sans rien perdre. `n` : multiple de 64.
+pub fn split_mx(w: &[u8], n: usize, sk: &mut [u8], de: &mut [u8]) {
+    let nb = n / 32;
+    let (exp, hi) = sk.split_at_mut(nb);
+    let code = |i: usize| {
+        let (b, k) = (i / 32, i % 32);
+        w[b * 17 + 1 + k % 16] >> (k / 16 * 4) & 15
+    };
+    (0..nb).for_each(|b| exp[b] = w[b * 17]);
+    // Quatre blocs à la fois, puis deux : l'octet `j` porte les valeurs j, j + pas, j + 2 pas, j + 3 pas.
+    let mut at = 0;
+    while at < n {
+        let step = if n - at >= 128 { 32 } else { 16 };
+        for j in 0..step {
+            let (mut h, mut l) = (0, 0);
+            for k in 0..4 {
+                let c = code(at + j + k * step);
+                h |= (c >> 2) << (k * 2);
+                l |= (c & 3) << (k * 2);
+            }
+            (hi[at / 4 + j], de[at / 4 + j]) = (h, l);
+        }
+        at += step * 4;
+    }
+}
+
+/// L'inverse de [`split_mx`].
+pub fn join_mx(sk: &[u8], de: &[u8], n: usize, w: &mut [u8]) {
+    let nb = n / 32;
+    w.fill(0);
+    (0..nb).for_each(|b| w[b * 17] = sk[b]);
+    let mut at = 0;
+    while at < n {
+        let step = if n - at >= 128 { 32 } else { 16 };
+        for j in 0..step {
+            for k in 0..4 {
+                let c = (sk[nb + at / 4 + j] >> (k * 2) & 3) << 2 | de[at / 4 + j] >> (k * 2) & 3;
+                let i = at + j + k * step;
+                w[i / 32 * 17 + 1 + i % 16] |= c << (i % 32 / 16 * 4);
+            }
+        }
+        at += step * 4;
+    }
+}
+
+/// Produit avec une ligne MXFP4 en deux couches ; `detail` nul : l'ébauche seule.
+/// # Safety
+/// AVX2 et FMA ; tailles de [`mx_row`] lisibles ; `n` multiple de 64 ; `x` préparés pour MXFP4.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_mx_layers<const N: usize>(sk: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    unsafe { if detail.is_null() { mx_layers::<N, false>(sk, sk, x, n) } else { mx_layers::<N, true>(sk, detail, x, n) } }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mx_layers<const N: usize, const FULL: bool>(sk: *const u8, detail: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    unsafe {
+        // Ébauche : moyennes mesurées sur gpt-oss-20b, 1,25 et 6, ici au quadruple.
+        let t = if FULL { mx_table(MX, 12) } else { mx_table([5, 24, -5, -24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 24) };
+        let (up, unit) = if FULL { (12.0, 1.0) } else { (24.0, 0.25) };
+        let three = _mm256_set1_epi8(3);
+        let (nb, hi) = (n / 32, sk.add(n / 32));
+        let mut r = [0f32; N];
+        let mut k = [[0f32; MX_RUN]; N];
+        for at in (0..nb).step_by(MX_RUN) {
+            let len = (nb - at).min(MX_RUN);
+            // Les exposants sont suivis de `hi` : lire jusqu'à 7 octets de trop reste dans la ligne.
+            let rest = mx_scales(sk.add(at), at, len, &x, &mut k);
+            let (mut a0, mut a1) = ([_mm256_setzero_ps(); N], [_mm256_setzero_ps(); N]);
+            macro_rules! part {
+                ($i:expr, $h:expr, $l:expr, $acc:expr) => {{
+                    let h = _mm256_and_si256($h, three);
+                    let c = if FULL { _mm256_or_si256(_mm256_slli_epi16::<2>(h), _mm256_and_si256($l, three)) } else { h };
+                    mx_block(_mm256_shuffle_epi8(t, c), at, $i, &x, &k, $acc);
+                }};
+            }
+            let mut b = 0;
+            while b + 4 <= len {
+                let h = load(hi.add((at + b) * 8));
+                let l = if FULL { load(detail.add((at + b) * 8)) } else { h };
+                part!(b, h, l, &mut a0);
+                part!(b + 1, _mm256_srli_epi16::<2>(h), _mm256_srli_epi16::<2>(l), &mut a1);
+                part!(b + 2, _mm256_srli_epi16::<4>(h), _mm256_srli_epi16::<4>(l), &mut a0);
+                part!(b + 3, _mm256_srli_epi16::<6>(h), _mm256_srli_epi16::<6>(l), &mut a1);
+                b += 4;
+            }
+            if b < len {
+                let h = _mm_loadu_si128(hi.add((at + b) * 8).cast());
+                let l = if FULL { _mm_loadu_si128(detail.add((at + b) * 8).cast()) } else { h };
+                let low = |v: __m128i| _mm256_set_m128i(_mm_srli_epi16::<2>(v), v);
+                let high = |v: __m128i| _mm256_set_m128i(_mm_srli_epi16::<6>(v), _mm_srli_epi16::<4>(v));
+                part!(b, low(h), low(l), &mut a0);
+                part!(b + 1, high(h), high(l), &mut a1);
+            }
+            (0..N).for_each(|c| r[c] += (hsum(_mm256_add_ps(a0[c], a1[c])) - up * rest[c]) * unit);
+        }
+        r
+    }
+}
+
 /// Décode une ligne en flottants : plongements, et référence des tests.
 pub fn decode(ty: Ty, w: &[u8], out: &mut [f32]) {
     let h = |b: &[u8], i: usize| f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]]));
     let (v, size) = ty.block();
     for (b, o) in w.chunks_exact(size).zip(out.chunks_exact_mut(v)) {
         match ty {
+            Ty::T2 | Ty::T3 => unreachable!("passe par tern::row"),
             Ty::F32 => o[0] = f32::from_le_bytes(b.try_into().unwrap()),
             Ty::F16 => o[0] = h(b, 0),
             Ty::BF16 => o[0] = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16),
             Ty::Q8_0 => (0..32).for_each(|i| o[i] = h(b, 0) * b[2 + i] as i8 as f32),
+            Ty::MXFP4 => (0..32).for_each(|i| o[i] = mx_scale(b[0]) * MX[(b[1 + i % 16] >> (i / 16 * 4) & 15) as usize] as f32),
             Ty::Q4_0 | Ty::Q5_0 => {
                 let (d, q) = (h(b, 0), &b[size - 16..]);
                 let bits = if ty == Ty::Q5_0 { u32::from_le_bytes(b[2..6].try_into().unwrap()) } else { 0 };
@@ -744,7 +962,7 @@ mod tests {
             s ^= s << 17;
             s
         };
-        for ty in [Ty::F32, Ty::F16, Ty::BF16, Ty::Q4_0, Ty::Q5_0, Ty::Q8_0, Ty::Q2_K, Ty::Q3_K, Ty::Q4_K, Ty::Q5_K, Ty::Q6_K] {
+        for ty in [Ty::F32, Ty::F16, Ty::BF16, Ty::Q4_0, Ty::Q5_0, Ty::Q8_0, Ty::Q2_K, Ty::Q3_K, Ty::Q4_K, Ty::Q5_K, Ty::Q6_K, Ty::MXFP4] {
             let n = 768;
             let (v, size) = ty.block();
             let mut w: Vec<u8> = (0..ty.row_bytes(n)).map(|_| rnd() as u8).collect();
@@ -759,6 +977,7 @@ mod tests {
                     Ty::Q2_K => (half(80), half(82)).0,
                     Ty::Q3_K => half(108),
                     Ty::Q6_K => half(208),
+                    Ty::MXFP4 => b[0] = 118 + b[0] % 8,
                     _ => half(0),
                 }
             }
@@ -795,6 +1014,46 @@ mod tests {
         q.set(Ty::Q4_K, &x);
         let (a, b) = unsafe { (dot(Ty::Q4_K, w.as_ptr(), &q, 768), dot_layers(h.as_ptr(), l.as_ptr(), [&q], 768)[0]) };
         assert!((a - b).abs() <= a.abs() * 1e-6, "{a} et {b}");
+    }
+
+    #[test]
+    fn two_layers_rebuild_mxfp4_exactly() {
+        let mut s = 11u32;
+        let mut rnd = move || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            s >> 16
+        };
+        for n in [64, 128, 192, 2880] {
+            let mut w: Vec<u8> = (0..n / 32 * 17).map(|_| rnd() as u8).collect();
+            w.chunks_exact_mut(17).for_each(|b| b[0] = 118 + b[0] % 8);
+            let ((a, b), mut back) = (mx_row(n), vec![0; w.len()]);
+            let (mut sk, mut de) = (vec![0; a], vec![0; b]);
+            split_mx(&w, n, &mut sk, &mut de);
+            join_mx(&sk, &de, n, &mut back);
+            assert_eq!(w, back);
+            let x: Vec<Vec<f32>> = (0..4).map(|_| (0..n).map(|_| rnd() as f32 / 65536.0 - 0.5).collect()).collect();
+            let q: [Input; 4] = std::array::from_fn(|i| {
+                let mut q = Input::default();
+                q.set(Ty::MXFP4, &x[i]);
+                q
+            });
+            let q = [&q[0], &q[1], &q[2], &q[3]];
+            // SAFETY: tailles ci-dessus, AVX2 sur la machine de test.
+            let (full, plain, rough) = unsafe { (dot_mx_layers(sk.as_ptr(), de.as_ptr(), q, n), dot_n(Ty::MXFP4, w.as_ptr(), q, n), dot_mx_layers(sk.as_ptr(), std::ptr::null(), q, n)) };
+            assert!(full.iter().zip(plain).all(|(a, b)| (a - b).abs() < 1e-4 * n as f32 * 0.05), "{full:?} {plain:?}");
+            let mut f = vec![0f32; n];
+            decode(Ty::MXFP4, &w, &mut f);
+            // L'ébauche remplace chaque grandeur par la moyenne de son groupe.
+            let r: Vec<f32> = (0..n).map(|i| {
+                let c = w[i / 32 * 17 + 1 + i % 16] >> (i % 32 / 16 * 4) & 15;
+                mx_scale(w[i / 32 * 17]) * [1.25, 6.0, -1.25, -6.0][(c >> 2) as usize]
+            }).collect();
+            for c in 0..4 {
+                let at = |f: &[f32]| f.iter().zip(&x[c]).map(|(a, b)| a * b).sum::<f32>();
+                let norm = f.iter().map(|v| v * v).sum::<f32>().sqrt() * (n as f32).sqrt();
+                assert!((full[c] - at(&f)).abs() < 0.003 * norm && (rough[c] - at(&r)).abs() < 0.003 * norm, "{n} : {} {}, {} {}", full[c], at(&f), rough[c], at(&r));
+            }
+        }
     }
 
     #[test]

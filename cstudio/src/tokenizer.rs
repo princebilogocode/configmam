@@ -14,6 +14,10 @@ pub struct Tokenizer {
     spm: bool,
     /// Chiffres groupés par combien : 1 pour Qwen, 3 pour Llama 3 et GPT.
     digits: usize,
+    /// Règles de GPT-4o : les mots collés se coupent à la majuscule, « 's » reste avec son mot.
+    camel: bool,
+    /// Dialogue par canaux de gpt-oss : ses marqueurs font partie du texte à trier.
+    pub harmony: bool,
     pub bos: Option<u32>,
     pub eos: Vec<u32>,
     pub add_bos: bool,
@@ -42,7 +46,9 @@ impl Tokenizer {
             return Err("ce fichier ne contient pas de vocabulaire".into());
         }
         let types = g.ints("tokenizer.ggml.token_type");
-        let back: HashMap<char, u8> = (0..=255).map(|b| (byte_char(b), b)).collect();
+        // Tous ces caractères sont sous U+0200 : une table suffit, et l'ouverture d'un gros vocabulaire y gagne.
+        let mut back = [None::<u8>; 512];
+        (0..=255).for_each(|b| back[byte_char(b) as usize] = Some(b));
         let is_special = |i: usize| matches!(types.get(i), Some(3 | 4));
         let pieces: Vec<Vec<u8>> = tokens
             .iter()
@@ -60,7 +66,14 @@ impl Tokenizer {
                     }
                     return t.replace('▁', " ").into_bytes();
                 }
-                t.chars().flat_map(|c| back.get(&c).map(|b| vec![*b]).unwrap_or_else(|| c.to_string().into_bytes())).collect()
+                let mut o = Vec::with_capacity(t.len());
+                for c in t.chars() {
+                    match back.get(c as usize) {
+                        Some(Some(b)) => o.push(*b),
+                        _ => o.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    }
+                }
+                o
             })
             .collect();
         let mut ids = HashMap::with_capacity(pieces.len());
@@ -71,12 +84,16 @@ impl Tokenizer {
             }
         }
         let raw: HashMap<&str, u32> = tokens.iter().enumerate().map(|(i, t)| (t.as_str(), i as u32)).collect();
-        let mut merges = HashMap::new();
+        let mut merges = HashMap::with_capacity(g.strs("tokenizer.ggml.merges").len());
+        let mut both = String::new();
         for (rank, m) in g.strs("tokenizer.ggml.merges").iter().enumerate() {
             // l'espace séparateur n'est jamais le premier caractère
             let Some(cut) = m.char_indices().skip(1).find(|(_, c)| *c == ' ').map(|(i, _)| i) else { continue };
             let (a, b) = (&m[..cut], &m[cut + 1..]);
-            if let (Some(&x), Some(&y), Some(&z)) = (raw.get(a), raw.get(b), raw.get(format!("{a}{b}").as_str())) {
+            both.clear();
+            both.push_str(a);
+            both.push_str(b);
+            if let (Some(&x), Some(&y), Some(&z)) = (raw.get(a), raw.get(b), raw.get(both.as_str())) {
                 merges.insert((x, y), (rank as u32, z));
             }
         }
@@ -90,6 +107,11 @@ impl Tokenizer {
                 eos.push(*i);
             }
         }
+        let harmony = special.iter().any(|s| s.0 == "<|channel|>");
+        if harmony {
+            // « <|end|> » n'y ferme que la réflexion : la réponse vient après.
+            eos = special.iter().filter(|s| ["<|return|>", "<|call|>", "<|endoftext|>"].contains(&s.0.as_str())).map(|s| s.1).collect();
+        }
         eos.sort();
         eos.dedup();
         let pre = g.str("tokenizer.ggml.pre").unwrap_or("");
@@ -97,6 +119,8 @@ impl Tokenizer {
             control: (0..tokens.len()).map(|i| types.get(i) == Some(&3)).collect(),
             scores: if let Some(crate::gguf::Val::Floats(f)) = g.meta.get("tokenizer.ggml.scores") { f.clone() } else { vec![] },
             digits: if pre.starts_with("qwen") { 1 } else { 3 },
+            camel: matches!(pre, "gpt-4o" | "llama4"),
+            harmony,
             bos: id("tokenizer.ggml.bos_token_id"),
             add_bos: g.int("tokenizer.ggml.add_bos_token").map_or(spm, |v| v != 0),
             pieces,
@@ -115,7 +139,7 @@ impl Tokenizer {
     /// Octets d'un token. Les marqueurs de contrôle ne s'affichent pas.
     pub fn bytes(&self, id: u32) -> &[u8] {
         match self.pieces.get(id as usize) {
-            Some(p) if !self.control[id as usize] => p,
+            Some(p) if !self.control[id as usize] || self.harmony => p,
             _ => &[],
         }
     }
@@ -142,7 +166,7 @@ impl Tokenizer {
             if self.spm {
                 self.spm_encode(plain, out.is_empty(), &mut out);
             } else {
-                split(plain, self.digits, |w| self.word(w.as_bytes(), &mut out));
+                split(plain, self.digits, self.camel, |w| self.word(w.as_bytes(), &mut out));
             }
             match next {
                 Some((p, i)) => {
@@ -193,7 +217,10 @@ impl Tokenizer {
 
 /// Découpe en mots comme l'expression de GPT-4 et Qwen :
 /// `'s|'t|'re|'ve|'m|'ll|'d | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,k} | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+`
-fn split(t: &str, digits: usize, mut f: impl FnMut(&str)) {
+///
+/// Avec `camel`, comme GPT-4o : un mot est `[^a-z]*[^A-Z]+` ou `[^a-z]+[^A-Z]*` (lettres seulement), suivi de son
+/// éventuel `'s`, et la ponctuation emporte aussi les `/`.
+fn split(t: &str, digits: usize, camel: bool, mut f: impl FnMut(&str)) {
     let c: Vec<(usize, char)> = t.char_indices().collect();
     let at = |i: usize| c.get(i).map_or(t.len(), |x| x.0);
     let ch = |i: usize| c.get(i).map(|x| x.1);
@@ -204,21 +231,38 @@ fn split(t: &str, digits: usize, mut f: impl FnMut(&str)) {
     let other = |i: usize| i < c.len() && !letter(i) && !number(i) && !space(i);
     let mut i = 0;
     while i < c.len() {
-        let mut j = i;
-        if ch(i) == Some('\'') {
-            let two: String = (i + 1..i + 3).filter_map(ch).flat_map(char::to_lowercase).collect();
-            if ["re", "ve", "ll"].contains(&two.as_str()) {
-                j = i + 3;
-            } else if two.starts_with(['s', 't', 'm', 'd']) {
-                j = i + 2;
+        // Longueur de « 's », « 're »… à cet endroit.
+        let short = |i: usize| {
+            if ch(i) != Some('\'') {
+                return 0;
             }
-        }
+            let two: String = (i + 1..i + 3).filter_map(ch).flat_map(char::to_lowercase).collect();
+            if ["re", "ve", "ll"].contains(&two.as_str()) { 3 } else if two.starts_with(['s', 't', 'm', 'd']) { 2 } else { 0 }
+        };
+        let mut j = if camel { i } else { i + short(i) };
         if j == i {
             let s = if letter(i) { i } else { i + 1 };
             if letter(s) && !number(i) && !nl(i) {
                 j = s;
-                while letter(j) {
-                    j += 1;
+                if camel {
+                    let big = |k: usize| letter(k) && !ch(k).is_some_and(|c| c.is_ascii_lowercase());
+                    let small = |k: usize| letter(k) && !ch(k).is_some_and(|c| c.is_ascii_uppercase());
+                    while big(j) {
+                        j += 1;
+                    }
+                    if small(j) {
+                        while small(j) {
+                            j += 1;
+                        }
+                    } else if let Some(k) = (s..j).rev().find(|k| small(*k)) {
+                        // Que des majuscules ensuite : le mot finit sur la dernière lettre qui n'en est pas une.
+                        j = k + 1;
+                    }
+                    j += short(j);
+                } else {
+                    while letter(j) {
+                        j += 1;
+                    }
                 }
             } else if number(i) {
                 while number(j) && j - i < digits {
@@ -231,7 +275,7 @@ fn split(t: &str, digits: usize, mut f: impl FnMut(&str)) {
                     while other(j) {
                         j += 1;
                     }
-                    while nl(j) {
+                    while nl(j) || camel && ch(j) == Some('/') {
                         j += 1;
                     }
                 } else {
@@ -258,12 +302,14 @@ mod tests {
 
     #[test]
     fn splits_like_gpt4() {
-        let s = |t: &str, d| {
+        let cut = |t: &str, d, camel| {
             let mut v = vec![];
-            split(t, d, |w| v.push(w.to_owned()));
+            split(t, d, camel, |w| v.push(w.to_owned()));
             assert_eq!(v.concat(), t);
             v
         };
+        let s = |t: &str, d| cut(t, d, false);
+        assert_eq!(cut("It's HTTPServer camelCase ABC http://a", 3, true), ["It's", " HTTPServer", " camel", "Case", " ABC", " http", "://", "a"]);
         assert_eq!(s("Hello, world! It's 2026.", 1), ["Hello", ",", " world", "!", " It", "'s", " ", "2", "0", "2", "6", "."]);
         assert_eq!(s("a  b\n\n  c", 3), ["a", " ", " b", "\n\n", " ", " c"]);
         assert_eq!(s("x = foo(1234);\n", 3), ["x", " =", " foo", "(", "123", "4", ");\n"]);

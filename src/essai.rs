@@ -30,6 +30,18 @@ const VISIBLE: &[&str] = &[
     "windows", "mémoire", "noyau", "defender", "affichage", "visual studio code", "ffmpeg", "steam", "démo",
 ];
 
+/// Fichier glissé par l'essai : `file chemin`.
+#[derive(Debug)]
+struct Given(std::path::PathBuf);
+impl DroppedFile for Given {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 pub fn on() -> bool {
     std::env::var_os("CONFIGMAM_ESSAI").is_some()
 }
@@ -69,6 +81,10 @@ pub fn inject(ctx: &Context, raw: &mut RawInput) {
             if t >= n(1) {
                 end(&mut g);
             }
+        }
+        Some("file") => {
+            raw.dropped_files.push(std::sync::Arc::new(Given(line[5..].into())));
+            end(&mut g);
         }
         Some("type") => {
             let text = line[5..].to_owned();

@@ -117,6 +117,65 @@ pub fn pour(from: &[Source], p: &Plan, to: &Path, step: &mut dyn FnMut(u64, u64)
     Ok(())
 }
 
+/// Lit les en-têtes d'un GGUF distant. L'erreur dit pourquoi notre moteur ne peut pas en répartir les experts.
+pub fn gguf_heads(from: &[Source]) -> Result<Vec<(PathBuf, Vec<u8>, u64)>, String> {
+    from.iter()
+        .enumerate()
+        .map(|(k, s)| {
+            // Le vocabulaire est dans la première partie, une quinzaine de Mo au plus chez les modèles connus.
+            let n = s.size.min(if k == 0 { 40 << 20 } else { 4 << 20 });
+            Ok((PathBuf::from(s.url.rsplit('/').next().unwrap_or("modele.gguf")), win::piece(&s.url, 0, n)?, s.size))
+        })
+        .collect()
+}
+
+/// Range un modèle à experts à sa place pendant qu'il arrive : son fichier d'origine n'est jamais écrit.
+/// `second` : dossier sur un autre disque, qui reçoit alors la moitié des experts.
+pub fn spread(from: &[Source], heads: &[(PathBuf, Vec<u8>, u64)], dir: &Path, second: Option<(&Path, u8)>, step: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
+    use cstudio::prepare;
+    let p = prepare::Plan::new(heads, second.map_or(0, |s| s.1))?;
+    let second = second.map(|s| s.0);
+    let mut w = prepare::Pour::new(&p, dir, second, cstudio::os::physical_cores(), true)?;
+    let left = 1.0 - w.done() as f64 / p.total() as f64;
+    let need = p.needed().map(|n| (n as f64 * left) as u64);
+    let place = room(dir, need[0]).and_then(|()| second.map_or(Ok(()), |s| room(s, need[1])));
+    if let Err(e) = place {
+        if w.done() == 0 {
+            w.discard();
+        }
+        return Err(e);
+    }
+    while !w.complete() {
+        let s = &from[w.file];
+        let at = w.at;
+        win::stream(&s.url, at, s.size, &mut |b| {
+            w.push(b)?;
+            if step(w.done(), p.total()) { Ok(()) } else { Err(win::STOPPED.into()) }
+        })?;
+        w.next(Some(&s.sha))?;
+    }
+    w.finish().map(|_| ())
+}
+
+/// Mise au point : `configmam --cstudio-repartir adresse,taille,empreinte dossier second`.
+#[cfg(debug_assertions)]
+pub fn spread_by_hand(from: &str, dir: &str, second: &str) -> i32 {
+    let v: Vec<&str> = from.split(',').collect();
+    let from = [Source { url: v[0].into(), size: v[1].parse().unwrap_or(0), sha: v[2].into() }];
+    let (t, mut last) = (Instant::now(), u64::MAX);
+    let r = gguf_heads(&from).and_then(|h| {
+        spread(&from, &h, Path::new(dir), Some(second).filter(|s| *s != "-").map(|s| (Path::new(s), cstudio::prepare::started(Path::new(dir)).unwrap_or(50))), &mut |d, n| {
+            if d >> 30 != last {
+                last = d >> 30;
+                eprintln!("{:.1} sur {:.1} Go, {:.0} s", d as f64 / 1e9, n as f64 / 1e9, t.elapsed().as_secs_f32());
+            }
+            true
+        })
+    });
+    eprintln!("{r:?} en {:.0} s", t.elapsed().as_secs_f32());
+    r.is_err() as i32
+}
+
 /// Mise au point : `configmam --cstudio-flux liste.txt sortie.gguf`, une ligne « adresse taille empreinte » par fichier.
 #[cfg(debug_assertions)]
 pub fn by_hand(list: &str, to: &str) -> i32 {

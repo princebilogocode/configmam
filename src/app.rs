@@ -1,4 +1,4 @@
-//! Les quatre pages de l'application.
+//! La fenêtre, la navigation et les pages de mesure.
 
 use std::cmp::Ordering as Ord_;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +15,12 @@ use crate::theme::*;
 
 #[path = "app_installed.rs"]
 mod installed_page;
+#[path = "app_memory.rs"]
+mod memory_page;
 #[path = "app_models.rs"]
 mod models_page;
+#[path = "app_voice.rs"]
+mod voice_page;
 #[path = "app_studio.rs"]
 mod studio_page;
 use installed_page::{Act, By, Removal, Shelf, Stop, soft_menu};
@@ -25,6 +29,7 @@ use models_page::{Cache, Hub, Source};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Live,
+    Memory,
     Apps,
     Installed,
     Machine,
@@ -78,6 +83,7 @@ pub struct App {
     /// Descendre jusqu'aux modèles à l'ouverture (--page modeles ou huggingface).
     jump: bool,
     desk: studio_page::Desk,
+    ram: memory_page::Ram,
 }
 
 const BTN: f32 = 148.0;
@@ -114,6 +120,7 @@ impl App {
             icons: Icons::new(ctx.clone()),
             logo: ctx.load_texture("logo", crate::logo(), TextureOptions::LINEAR),
             page: match page {
+                Some("memoire") => Page::Memory,
                 Some("logiciels") => Page::Apps,
                 Some("machine") => Page::Machine,
                 Some("installer") => Page::Installed,
@@ -145,6 +152,7 @@ impl App {
             hub_open: None,
             jump: matches!(page, Some("modeles" | "huggingface")),
             desk: studio_page::Desk::new(ctx.clone()),
+            ram: Default::default(),
         };
         app.scan(&ctx);
         app
@@ -187,6 +195,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 4.0;
         for (page, name) in [
             (Page::Live, "En direct"),
+            (Page::Memory, "Mémoire"),
             (Page::Apps, "Logiciels"),
             (Page::Installed, "Installer"),
             (Page::Machine, "Ma machine"),
@@ -205,6 +214,9 @@ impl App {
             ui.painter().text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, f, if on { p.brand } else { p.text });
             if resp.clicked() {
                 self.page = page;
+                if page == Page::Memory {
+                    self.ram.reopen();
+                }
                 if page == Page::Ai && self.scanned.elapsed() > Duration::from_secs(10) {
                     self.scan(ui.ctx());
                 }
@@ -567,6 +579,7 @@ impl eframe::App for App {
                 ui.set_width(ui.available_width() - 6.0);
                 match self.page {
                     Page::Live => self.live(ui, &s),
+                    Page::Memory => self.memory_page(ui, &s),
                     Page::Machine => self.machine(ui),
                     _ => self.ai(ui, &s),
                 }

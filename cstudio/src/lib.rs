@@ -1,10 +1,13 @@
 //! Moteur d'IA locale pour PC ordinaires. Voir CSTUDIO.md.
 
 pub mod compact;
+pub mod delta;
 pub mod gguf;
 pub mod os;
 pub mod pool;
 pub mod quant;
+pub mod sha;
+pub mod tern;
 pub mod tokenizer;
 pub mod vram;
 pub mod experts;

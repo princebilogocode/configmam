@@ -9,6 +9,7 @@ mod essai;
 mod hf;
 mod icons;
 mod installed;
+mod memory;
 mod procs;
 mod setup;
 mod studio;
@@ -51,7 +52,10 @@ fn main() {
     match raw.as_slice() {
         [a, x] if a == "--arreter" => std::process::exit(procs::run_elevated(x)),
         [a, x] if a == "--nettoyer" => std::process::exit(installed::run_elevated(x)),
+        [a, x] if a == "--memoire" => std::process::exit(memory::run_elevated(x)),
         [a, file] if a == "--cstudio-voix" => std::process::exit(studio::media::speak_process(file)),
+        #[cfg(debug_assertions)]
+        [a, from, dir, second] if a == "--cstudio-repartir" => std::process::exit(studio::flux::spread_by_hand(from, dir, second)),
         #[cfg(debug_assertions)]
         [a, list, to] if a == "--cstudio-flux" => std::process::exit(studio::flux::by_hand(list, to)),
         [a, file, port] if a == "--cstudio" => std::process::exit(studio::serve(file, port)),

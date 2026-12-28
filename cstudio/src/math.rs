@@ -66,6 +66,31 @@ pub fn silu_mul(a: &mut [f32], b: &[f32]) {
     unsafe { go(a, b) }
 }
 
+/// L'activation de gpt-oss : `a = sigmoïde(1,702 a) * a * (b + 1)`, entrées bornées à 7.
+pub fn swiglu_oai(a: &mut [f32], b: &[f32]) {
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn go(a: &mut [f32], b: &[f32]) {
+        let (one, k) = (_mm256_set1_ps(1.0), _mm256_set1_ps(-1.702));
+        let (top, low) = (_mm256_set1_ps(7.0), _mm256_set1_ps(-7.0));
+        let n = a.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            unsafe {
+                let x = _mm256_min_ps(_mm256_loadu_ps(a.as_ptr().add(i)), top);
+                let y = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(b.as_ptr().add(i)), top), low);
+                let s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_mul_ps(k, x))));
+                _mm256_storeu_ps(a.as_mut_ptr().add(i), _mm256_mul_ps(s, _mm256_add_ps(y, one)));
+            }
+        }
+        for i in n..a.len() {
+            let x = a[i].min(7.0);
+            a[i] = x / (1.0 + (-1.702 * x).exp()) * (b[i].clamp(-7.0, 7.0) + 1.0);
+        }
+    }
+    debug_assert_eq!(a.len(), b.len());
+    // SAFETY: AVX2 vérifié au chargement, longueurs égales.
+    unsafe { go(a, b) }
+}
+
 /// `out = x / rms(x) * g`
 pub fn rms_norm(x: &[f32], g: &[f32], eps: f32, out: &mut [f32]) {
     let s: f32 = x.chunks(16).map(|c| c.iter().map(|v| v * v).sum::<f32>()).sum();
@@ -93,32 +118,51 @@ unsafe impl Sync for Mat {}
 
 /// `out[t] = m · x[t]` pour chaque ligne d'entrée.
 pub fn mul(pool: &Pool, m: &Mat, x: &[f32], out: &mut [f32], tmp: &mut Vec<Input>) {
-    let t = x.len() / m.ins;
+    mul_all(pool, &[*m], x, &mut [out], tmp);
+}
+
+/// En dessous de ce nombre d'octets à lire, réveiller les fils coûte plus que le calcul.
+const SMALL: usize = 384 << 10;
+
+/// Plusieurs matrices pour la même entrée, en une seule étape des fils. Elles ont le même format et la même largeur.
+pub fn mul_all(pool: &Pool, mats: &[Mat], x: &[f32], outs: &mut [&mut [f32]], tmp: &mut Vec<Input>) {
+    let Mat { ty, ins, .. } = mats[0];
+    let t = x.len() / ins;
     // Vérifié même en version finale : un fil écrirait hors du tampon.
-    assert!(x.len() == t * m.ins && out.len() == t * m.outs, "dimensions incohérentes");
+    let fits = mats.len() == outs.len() && mats.iter().zip(&*outs).all(|(m, o)| m.ty == ty && m.ins == ins && o.len() == t * m.outs);
+    assert!(x.len() == t * ins && fits, "dimensions incohérentes");
     if tmp.len() < t {
         tmp.resize_with(t, Input::default);
     }
     let ip = Out(tmp.as_mut_ptr());
     if t > 4 {
-        pool.run(t, |i| unsafe { ip.slice(i, 1)[0].set(m.ty, &x[i * m.ins..][..m.ins]) });
+        // SAFETY: une entrée par tâche.
+        pool.run(t, |i| unsafe { ip.slice(i, 1)[0].set(ty, &x[i * ins..][..ins]) });
     } else {
-        (0..t).for_each(|i| tmp[i].set(m.ty, &x[i * m.ins..][..m.ins]));
+        (0..t).for_each(|i| tmp[i].set(ty, &x[i * ins..][..ins]));
     }
     let inputs = &tmp[..t];
-    let rb = m.ty.row_bytes(m.ins);
-    // Un paquet de lignes tient dans le cache L2, et il y en a assez pour équilibrer les fils.
-    let chunk = (m.outs / (pool.threads() * 4)).clamp(8, (128 << 10) / rb.min(128 << 10)).max(1);
-    let o = Out(out.as_mut_ptr());
-    pool.run(m.outs.div_ceil(chunk), |c| {
-        let rows = c * chunk..((c + 1) * chunk).min(m.outs);
-        let mut i = 0;
+    let rb = ty.row_bytes(ins);
+    let mut parts = vec![];
+    for (i, m) in mats.iter().enumerate() {
+        // Un paquet de lignes tient dans le cache L2, et il y en a assez pour équilibrer les fils.
+        let chunk = if ty.is_tern() { crate::tern::chunk(ty, ins, m.outs, pool.threads()) } else { (m.outs / (pool.threads() * 4)).clamp(8, ((128 << 10) / rb.min(128 << 10)).max(8)) };
+        parts.extend((0..m.outs).step_by(chunk).map(|a| (i, a..(a + chunk).min(m.outs))));
+    }
+    let o: Vec<Out<f32>> = outs.iter_mut().map(|o| Out(o.as_mut_ptr())).collect();
+    let part = |c: usize| {
+        let (i, rows) = parts[c].clone();
+        let (m, o) = (&mats[i], &o[i]);
         // SAFETY (tout le bloc) : chaque fil écrit ses propres lignes ; la ligne `r` est dans la matrice et
         // les entrées sont préparées pour ce format.
+        if ty.is_tern() {
+            return unsafe { crate::tern::rows(ty, m.p, ins, m.outs, inputs, rows, o) };
+        }
+        let mut i = 0;
         while i + 4 <= t {
             let x = [&inputs[i], &inputs[i + 1], &inputs[i + 2], &inputs[i + 3]];
             for r in rows.clone() {
-                let v = unsafe { dot_n(m.ty, m.p.add(r * rb), x, m.ins) };
+                let v = unsafe { dot_n(ty, m.p.add(r * rb), x, ins) };
                 for (c, v) in v.into_iter().enumerate() {
                     unsafe { o.slice((i + c) * m.outs + r, 1)[0] = v };
                 }
@@ -128,10 +172,15 @@ pub fn mul(pool: &Pool, m: &Mat, x: &[f32], out: &mut [f32], tmp: &mut Vec<Input
         for (i, x) in inputs.iter().enumerate().skip(i) {
             let o = unsafe { o.slice(i * m.outs + rows.start, rows.len()) };
             for (r, o) in rows.clone().zip(o) {
-                *o = unsafe { dot(m.ty, m.p.add(r * rb), x, m.ins) };
+                *o = unsafe { dot(ty, m.p.add(r * rb), x, ins) };
             }
         }
-    });
+    };
+    if mats.iter().map(|m| m.outs).sum::<usize>() * rb * t <= SMALL {
+        (0..parts.len()).for_each(part);
+    } else {
+        pool.run(parts.len(), part);
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +195,14 @@ mod tests {
         for (a, x) in a.iter().zip(&x) {
             let w = x / (1.0 + (-x).exp());
             assert!((a - w).abs() <= 1e-6 + w.abs() * 1e-5, "silu({x}) = {a}, attendu {w}");
+        }
+        let up: Vec<f32> = x.iter().map(|v| 3.0 - v).collect();
+        let mut a = x.clone();
+        swiglu_oai(&mut a, &up);
+        for ((a, x), y) in a.iter().zip(&x).zip(&up) {
+            let g = x.min(7.0);
+            let w = g / (1.0 + (-1.702 * g).exp()) * (y.clamp(-7.0, 7.0) + 1.0);
+            assert!((a - w).abs() <= 1e-5 + w.abs() * 1e-5, "{x} {y} : {a}, attendu {w}");
         }
         let mut s = x.clone();
         softmax(&mut s);

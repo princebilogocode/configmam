@@ -1,6 +1,7 @@
 //! Fils de calcul. Ils attendent activement quelques microsecondes entre deux étapes, puis s'endorment :
 //! rapides pendant le calcul, invisibles pendant une lecture du disque.
 
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -10,15 +11,20 @@ type Job = *const (dyn Fn(usize) + Sync);
 struct Shared {
     /// Numéro de l'étape en cours ; change à chaque `run`.
     step: AtomicUsize,
-    job: Mutex<Option<SendJob>>,
+    job: UnsafeCell<Option<SendJob>>,
     next: AtomicUsize,
     count: AtomicUsize,
-    busy: AtomicUsize,
+    /// Fils entrés dans l'étape en cours, et `CLOSED` quand il est trop tard pour entrer.
+    gate: AtomicUsize,
     sleepers: AtomicUsize,
     lock: Mutex<()>,
     wake: Condvar,
     stop: AtomicBool,
 }
+
+// SAFETY: `job` n'est écrit que porte fermée et vide, et lu seulement par un fil entré.
+unsafe impl Sync for Shared {}
+const CLOSED: usize = 1 << 31;
 
 #[derive(Clone, Copy)]
 struct SendJob(Job);
@@ -36,10 +42,10 @@ impl Pool {
     pub fn new(threads: usize) -> Pool {
         let s = Arc::new(Shared {
             step: AtomicUsize::new(0),
-            job: Mutex::new(None),
+            job: UnsafeCell::new(None),
             next: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
-            busy: AtomicUsize::new(0),
+            gate: AtomicUsize::new(CLOSED),
             sleepers: AtomicUsize::new(0),
             lock: Mutex::new(()),
             wake: Condvar::new(),
@@ -69,12 +75,12 @@ impl Pool {
         }
         let s = &*self.s;
         let r: &(dyn Fn(usize) + Sync) = &f;
-        // SAFETY: la durée de vie est effacée, mais `run` attend `busy == 0` avant de rendre `f`.
-        let r: Job = unsafe { std::mem::transmute(r) };
-        *s.job.lock().unwrap() = Some(SendJob(r));
+        // SAFETY: la durée de vie est effacée, mais `run` attend que tous les fils entrés soient sortis avant de
+        // rendre `f`, et la porte est fermée ici : personne ne lit `job`.
+        unsafe { *s.job.get() = Some(SendJob(std::mem::transmute::<&(dyn Fn(usize) + Sync), Job>(r))) };
         s.next.store(0, Relaxed);
         s.count.store(n, Relaxed);
-        s.busy.store(self.threads.len(), Relaxed);
+        s.gate.store(0, SeqCst);
         s.step.fetch_add(1, SeqCst);
         if s.sleepers.load(SeqCst) > 0 {
             let _g = s.lock.lock().unwrap();
@@ -87,8 +93,10 @@ impl Pool {
             }
             f(i);
         }
+        // Plus rien à distribuer : un fil encore endormi n'a plus à venir, on ne l'attend pas.
+        s.gate.fetch_or(CLOSED, AcqRel);
         let mut spins = 0;
-        while s.busy.load(Acquire) != 0 {
+        while s.gate.load(Acquire) != CLOSED {
             spins += 1;
             if spins < SPIN { std::hint::spin_loop() } else { std::thread::yield_now() }
         }
@@ -112,11 +120,15 @@ fn worker(s: &Shared) {
             }
             s.sleepers.fetch_sub(1, SeqCst);
         }
-        seen += 1;
+        seen = s.step.load(Acquire);
         if s.stop.load(Acquire) {
             return;
         }
-        let job = s.job.lock().unwrap().unwrap();
+        if s.gate.try_update(AcqRel, Acquire, |g| (g & CLOSED == 0).then_some(g + 1)).is_err() {
+            continue;
+        }
+        // SAFETY: entré dans l'étape : `job` est écrit, et ne change plus avant notre sortie.
+        let job = unsafe { (*s.job.get()).unwrap() };
         let n = s.count.load(Relaxed);
         loop {
             let i = s.next.fetch_add(1, Relaxed);
@@ -126,7 +138,7 @@ fn worker(s: &Shared) {
             // SAFETY: voir `run`.
             unsafe { (*job.0)(i) };
         }
-        s.busy.fetch_sub(1, Release);
+        s.gate.fetch_sub(1, Release);
     }
 }
 
@@ -176,5 +188,13 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5)); // laisse les fils s'endormir
             }
         }
+        // Étapes minuscules à la chaîne : des fils arrivent toujours en retard, sur une étape déjà fermée.
+        let sum = AtomicUsize::new(0);
+        for _ in 0..200_000 {
+            p.run(2, |i| {
+                sum.fetch_add(i + 1, Relaxed);
+            });
+        }
+        assert_eq!(sum.into_inner(), 600_000);
     }
 }

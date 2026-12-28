@@ -31,6 +31,15 @@ pub struct Talk {
     pub title: String,
     pub code: bool,
     pub msgs: Vec<Msg>,
+    /// Projet et dossier de rangement, 0 pour aucun.
+    pub project: u64,
+    pub folder: u64,
+    pub pinned: bool,
+    pub archived: bool,
+    /// Dernière activité, en millisecondes. `id` reste la date de création.
+    pub active: u64,
+    /// Modèle choisi pour cette discussion, vide pour celui du projet ou des réglages.
+    pub model: String,
 }
 
 /// Une réponse en cours d'écriture.
@@ -42,26 +51,9 @@ pub struct Live {
     pub since: Option<Instant>,
 }
 
-fn dir() -> PathBuf {
-    base().join("discussions")
-}
-pub fn load_all() -> Vec<Talk> {
-    let mut v: Vec<Talk> = std::fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()).collect();
-    v.sort_by_key(|t| std::cmp::Reverse(t.id));
-    v
-}
 impl Talk {
     pub fn new() -> Talk {
-        Talk { id: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64), ..Default::default() }
-    }
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(dir());
-        if let Ok(b) = serde_json::to_vec(self) {
-            let _ = std::fs::write(dir().join(format!("{}.json", self.id)), b);
-        }
-    }
-    pub fn delete(&self) {
-        let _ = std::fs::remove_file(dir().join(format!("{}.json", self.id)));
+        Talk { id: history::now(), ..Default::default() }
     }
 }
 
@@ -77,12 +69,16 @@ pub fn base64(b: &[u8]) -> String {
     s
 }
 
-/// Les messages au format commun, avec les seuls passages utiles des documents. `room` : caractères de documents.
-pub fn messages(t: &Talk, room: usize) -> (Vec<Value>, f32) {
+/// Les messages au format commun, avec les seuls passages utiles des documents. `room` : caractères de documents ;
+/// `guide` : consignes de l'utilisateur et du projet.
+pub fn messages(t: &Talk, room: usize, guide: &str) -> (Vec<Value>, f32) {
     let mut out = vec![];
     let mut part = 1f32;
-    if t.code {
-        out.push(json!({"role": "system", "content": "Tu es un assistant de programmation. Donne du code complet et correct dans des blocs, puis une explication courte. Réponds dans la langue de la question."}));
+    let code = if t.code { "Tu es un assistant de programmation. Donne du code complet et correct dans des blocs, puis une explication courte. Réponds dans la langue de la question." } else { "" };
+    // Un seul message système : beaucoup de modèles refusent le second.
+    let system = [code, guide].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+    if !system.is_empty() {
+        out.push(json!({"role": "system", "content": system}));
     }
     let docs = t.msgs.iter().flat_map(|m| &m.joined).filter(|j| matches!(j, Join::Text { .. })).count().max(1);
     let last = t.msgs.iter().rfind(|m| m.user).map(|m| m.text.clone()).unwrap_or_default();
@@ -138,13 +134,15 @@ pub fn halt(s: &Studio, stop: &AtomicBool) {
 
 /// Envoie la discussion et remplit `live` au fil de la réponse. Sans carte rapide, on joint moins de texte :
 /// à 30 morceaux de mots par seconde, 24 000 caractères demandent quatre minutes de lecture.
-pub fn ask(s: &Studio, t: &Talk, model: String, fast: bool, live: Arc<Mutex<Live>>, stop: Arc<AtomicBool>) {
-    let room = s.settings().context * 2; // la moitié du contexte, à quatre caractères par morceau de mot
-    let (msgs, part) = messages(t, room.min(if fast { 24_000 } else { 8_000 }));
+pub fn ask(s: &Studio, t: &Talk, model: String, guide: &str, fast: bool, live: Arc<Mutex<Live>>, stop: Arc<AtomicBool>) {
+    let set = s.settings();
+    let room = set.context * 2; // la moitié du contexte, à quatre caractères par morceau de mot
+    let (msgs, part) = messages(t, room.min(if fast { 24_000 } else { 8_000 }), guide);
+    let body = request(&set, &model, msgs);
     *lock(&live) = Live { busy: true, note: "Démarrage".into(), since: Some(Instant::now()), msg: Msg { model: model.clone(), part, ..Default::default() } };
     let s = s.clone();
     std::thread::spawn(move || {
-        let r = stream(&s, &json!({"model": model, "messages": msgs, "stream": true, "return_progress": true, "max_tokens": 4096, "chat_template_kwargs": {"enable_thinking": s.settings().think}}), &live, &stop);
+        let r = stream(&s, &body, &live, &stop);
         let mut l = lock(&live);
         l.busy = false;
         if let Err(e) = r {
@@ -155,11 +153,22 @@ pub fn ask(s: &Studio, t: &Talk, model: String, fast: bool, live: Arc<Mutex<Live
     });
 }
 
+fn request(s: &Settings, model: &str, msgs: Vec<Value>) -> Value {
+    let mut v = json!({
+        "model": model, "messages": msgs, "stream": true, "return_progress": true, "chat_template_kwargs": {"enable_thinking": s.think},
+        "temperature": s.temperature, "top_p": s.top_p, "top_k": s.top_k, "repeat_penalty": s.repeat, "max_tokens": s.max_tokens,
+    });
+    if s.seed > 0 {
+        v["seed"] = s.seed.into();
+    }
+    v
+}
+
 fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Result<(), String> {
     let port = s.ensure()?;
     lock(live).note = "Chargement du modèle".into();
     s.0.ctx.request_repaint();
-    call(port, "POST", "/cstudio/charger", Some(&json!({"model": body["model"]})), Duration::from_secs(600))?;
+    call(port, "POST", "/cstudio/charger", Some(&json!({"model": body["model"], "images": body["messages"].to_string().contains("\"image_url\"")})), Duration::from_secs(600))?;
     if stop.load(Relaxed) {
         return Ok(());
     }
@@ -226,10 +235,20 @@ mod tests {
         std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
         let doc = Join::Text { name: "a.txt".into(), text: "le ciel est bleu".into() };
         let t = Talk { msgs: vec![Msg { user: true, text: "Couleur ?".into(), joined: vec![doc, Join::Image(png.clone())], ..Default::default() }, Msg { error: "raté".into(), ..Default::default() }], ..Default::default() };
-        let (m, part) = messages(&t, 8000);
+        let (m, part) = messages(&t, 8000, "");
         assert!(m.len() == 1 && part == 1.0);
         assert!(m[0]["content"][0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBO"));
         assert!(m[0]["content"][1]["text"].as_str().unwrap().contains("bleu"));
         std::fs::remove_file(png).unwrap();
+    }
+
+    #[test]
+    fn sends_the_settings() {
+        let t = Talk { code: true, msgs: vec![Msg { user: true, text: "Bonjour".into(), ..Default::default() }], ..Default::default() };
+        let (m, _) = messages(&t, 8000, "Réponds en trois lignes.");
+        assert!(m.len() == 2 && m[0]["role"] == "system" && m[0]["content"].as_str().unwrap().ends_with("\n\nRéponds en trois lignes."));
+        let v = request(&Settings { top_k: 7, seed: 0, max_tokens: 512, ..Default::default() }, "x", m.clone());
+        assert!(v["top_k"] == 7 && v["max_tokens"] == 512 && v.get("seed").is_none() && v["messages"][1]["content"] == "Bonjour");
+        assert_eq!(request(&Settings { seed: 42, ..Default::default() }, "x", m)["seed"], 42);
     }
 }

@@ -65,13 +65,20 @@ pub fn render(template: Option<&str>, messages: &[Value], tools: &[Value], think
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.add_function("raise_exception", |m: String| -> Result<String, Error> { Err(Error::new(ErrorKind::InvalidOperation, m)) });
-        env.add_function("strftime_now", |_: String| String::new());
+        env.add_function("strftime_now", |f: String| crate::os::today(&f));
         env.add_template("chat", t).map_err(|e| format!("gabarit de dialogue illisible : {e}"))?;
         let tools = if tools.is_empty() { None } else { Some(tools.clone()) };
-        return env
+        let harmony = t.contains("<|channel|>");
+        let effort = if think { "medium" } else { "low" };
+        let mut s = env
             .get_template("chat")
-            .and_then(|t| t.render(context! { messages => rest, tools => tools, add_generation_prompt => true, enable_thinking => think, bos_token => "", eos_token => "" }))
-            .map_err(|e| format!("gabarit de dialogue : {e}"));
+            .and_then(|t| t.render(context! { messages => rest, tools => tools.clone(), add_generation_prompt => true, enable_thinking => think, reasoning_effort => effort, bos_token => "", eos_token => "" }))
+            .map_err(|e| format!("gabarit de dialogue : {e}"))?;
+        // gpt-oss réfléchit toujours, sauf si le canal de la réponse est déjà ouvert. Un outil s'appelle sur un autre canal.
+        if harmony && !think && tools.is_none() && s.ends_with("<|start|>assistant") {
+            s += FINAL;
+        }
+        return Ok(s);
     }
     let mut s = String::new();
     for m in &rest {
@@ -79,6 +86,8 @@ pub fn render(template: Option<&str>, messages: &[Value], tools: &[Value], think
     }
     Ok(s + "<|im_start|>assistant\n")
 }
+
+const FINAL: &str = "<|channel|>final<|message|>";
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Event {
@@ -93,6 +102,8 @@ enum State {
     Text,
     Think,
     Call,
+    /// gpt-oss : entre deux messages, quand le canal du suivant se décide.
+    Head,
 }
 
 /// Trie le texte produit au fil de l'eau.
@@ -103,6 +114,9 @@ pub struct Parser {
     close: &'static str,
     schemas: Vec<Value>,
     stops: Vec<String>,
+    harmony: bool,
+    /// gpt-oss : l'outil appelé par le message en cours.
+    tool: String,
     pub stopped: bool,
     pub calls: usize,
 }
@@ -119,8 +133,75 @@ impl Parser {
             close: "</think>",
             schemas: tools.to_vec(),
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
+            harmony: false,
+            tool: String::new(),
             stopped: false,
             calls: 0,
+        }
+    }
+
+    /// Pour un modèle qui écrit par canaux. `prompt` : le texte qui lui a été donné.
+    pub fn harmony(mut self, prompt: &str) -> Parser {
+        self.harmony = true;
+        self.state = if prompt.ends_with(FINAL) { State::Text } else { State::Head };
+        self
+    }
+
+    /// Le format de gpt-oss : `<|channel|>analysis<|message|>…<|end|><|start|>assistant<|channel|>final<|message|>…`.
+    fn channels(&mut self, end: bool) -> Vec<Event> {
+        const CLOSE: [&str; 5] = ["<|end|>", "<|call|>", "<|return|>", "<|start|>", "<|channel|>"];
+        let mut out = vec![];
+        loop {
+            if self.state == State::Head {
+                let Some(i) = self.buf.find("<|message|>") else { break };
+                let head: String = self.buf.drain(..i + 11).collect();
+                let to = head.split("to=functions.").nth(1).map(|t| t.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("").to_owned());
+                self.state = match to {
+                    Some(t) if !t.is_empty() => {
+                        self.tool = t;
+                        State::Call
+                    }
+                    _ if head.contains("analysis") => State::Think,
+                    _ => State::Text,
+                };
+                continue;
+            }
+            let close = CLOSE.iter().filter_map(|t| self.buf.find(t).map(|i| (i, t.len(), false)));
+            let stops = self.stops.iter().filter(|_| self.state == State::Text).filter_map(|t| self.buf.find(t.as_str()).map(|i| (i, t.len(), true)));
+            let Some((i, n, stop)) = close.chain(stops).min_by_key(|x| x.0) else { break };
+            self.flush(i, &mut out);
+            if stop {
+                self.stopped = true;
+                self.buf.clear();
+                return out;
+            }
+            self.buf.drain(..n);
+            self.state = State::Head;
+        }
+        match self.state {
+            State::Head => {}
+            State::Call if !end => {}
+            _ => {
+                let marks = CLOSE.iter().copied().chain(self.stops.iter().map(String::as_str));
+                let keep = marks.filter_map(|t| (1..t.len()).rev().find(|n| t.is_char_boundary(*n) && self.buf.ends_with(&t[..*n]))).max().unwrap_or(0);
+                self.flush(self.buf.len() - if end { 0 } else { keep }, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Rend les `n` premiers octets en attente selon le canal.
+    fn flush(&mut self, n: usize, out: &mut Vec<Event>) {
+        let t: String = self.buf.drain(..n).collect();
+        match self.state {
+            State::Call => {
+                self.calls += 1;
+                let args = serde_json::from_str(t.trim()).unwrap_or_else(|_| json!({}));
+                out.push(Event::Call(std::mem::take(&mut self.tool), args));
+            }
+            _ if t.is_empty() => {}
+            State::Think => out.push(Event::Think(t)),
+            _ => out.push(Event::Text(t)),
         }
     }
 
@@ -130,8 +211,12 @@ impl Parser {
             return out;
         }
         self.buf += s;
+        if self.harmony {
+            return self.channels(end);
+        }
         while !self.stopped {
             match self.state {
+                State::Head => break,
                 State::Text => {
                     let tags = OPEN.iter().map(|t| t.0).chain(DROP).filter_map(|t| self.buf.find(t).map(|i| (i, t.to_owned(), false)));
                     let stops = self.stops.iter().filter_map(|t| self.buf.find(t.as_str()).map(|i| (i, t.clone(), true)));
@@ -284,6 +369,16 @@ mod tests {
         let mut p = Parser::new(&tools, vec!["FIN".into()], false);
         let got = feed(&mut p, "<tool_call>{\"name\":\"lire\",\"arguments\":{\"n\":1}}</tool_call>okFINreste");
         assert_eq!(got, [Event::Call("lire".into(), json!({"n":1})), Event::Text("ok".into())]);
+        assert!(p.stopped);
+    }
+
+    #[test]
+    fn channels_are_sorted_even_letter_by_letter() {
+        let mut p = Parser::new(&[], vec![], false).harmony("<|start|>assistant");
+        let got = feed(&mut p, "<|channel|>analysis<|message|>hum < b<|end|><|start|>assistant<|channel|>commentary to=functions.lire <|constrain|>json<|message|>{\"n\":3}");
+        assert_eq!(got, [Event::Think("hum < b".into()), Event::Call("lire".into(), json!({"n":3}))]);
+        let mut p = Parser::new(&[], vec!["FIN".into()], false).harmony(&format!("x{FINAL}"));
+        assert_eq!(feed(&mut p, "bonjour <|FINreste"), [Event::Text("bonjour <|".into())]);
         assert!(p.stopped);
     }
 

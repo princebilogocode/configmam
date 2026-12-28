@@ -13,6 +13,22 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 
 pub const PAGE: usize = 4096;
 
+/// La date du jour, selon les quelques codes que demandent les gabarits de dialogue.
+pub fn today(format: &str) -> String {
+    // SAFETY: aucun paramètre.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    const M: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let m = M[(t.wMonth as usize).clamp(1, 12) - 1];
+    format
+        .replace("%Y", &t.wYear.to_string())
+        .replace("%m", &format!("{:02}", t.wMonth))
+        .replace("%d", &format!("{:02}", t.wDay))
+        .replace("%B", m)
+        .replace("%b", &m[..3])
+        .replace("%H", &format!("{:02}", t.wHour))
+        .replace("%M", &format!("{:02}", t.wMinute))
+}
+
 pub fn background_priority() {
     // SAFETY: agit sur le fil courant ; un refus est sans conséquence.
     unsafe {

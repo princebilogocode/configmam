@@ -3,10 +3,10 @@
 //! Chaque expert a deux couches : l'ébauche et le détail. Le cache garde les plus demandés, et le SSD
 //! apporte les autres pendant que le processeur calcule ceux qui sont déjà là.
 
-use crate::math::silu_mul;
+use crate::math::{add, silu_mul, swiglu_oai};
 use crate::os::{self, Direct, PAGE, Region};
 use crate::pool::{Out, Pool};
-use crate::quant::{DETAIL, Input, SKETCH, Ty, dot_layers, dot_n};
+use crate::quant::{DETAIL, Input, SKETCH, Ty, dot_layers, dot_mx_layers, dot_n, mx_row};
 use crate::vram::{Fetched, Vram};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -36,15 +36,32 @@ pub struct Part {
     pub detail: usize,
 }
 impl Part {
-    /// Un Q4_K est coupé en deux ; les autres formats sont gardés entiers dans le détail.
+    /// Un Q4_K ou un MXFP4 est coupé en deux ; les autres formats sont gardés entiers dans le détail.
     pub fn split(&self) -> bool {
-        self.ty == Ty::Q4_K
+        matches!(self.ty, Ty::Q4_K | Ty::MXFP4)
+    }
+    /// Octets par ligne dans l'ébauche et dans le détail.
+    pub fn row(&self) -> (usize, usize) {
+        let w = self.ins / 256;
+        match self.ty {
+            Ty::MXFP4 => mx_row(self.ins),
+            Ty::Q4_K => (w * SKETCH, w * DETAIL),
+            t => (w * SKETCH, t.row_bytes(self.ins)),
+        }
     }
     pub fn sketch_len(&self) -> usize {
-        self.outs * self.ins / 256 * SKETCH
+        self.outs * self.row().0
     }
     pub fn detail_len(&self) -> usize {
-        if self.split() { self.outs * self.ins / 256 * DETAIL } else { self.outs * self.ty.row_bytes(self.ins) }
+        self.outs * self.row().1
+    }
+    /// Largeur que nos découpages acceptent.
+    pub fn fits(&self) -> bool {
+        self.ins > 0 && self.ins % if self.ty == Ty::MXFP4 { 64 } else { 256 } == 0
+    }
+    /// Préparation de l'entrée commune à l'ébauche et aux poids coupés en deux.
+    fn common(&self) -> Ty {
+        if self.ty == Ty::MXFP4 { Ty::MXFP4 } else { Ty::Q4_K }
     }
 }
 
@@ -52,18 +69,59 @@ impl Part {
 #[derive(Clone, Debug)]
 pub struct LayerMap {
     pub parts: [Part; 3],
-    pub at: u64,
+    /// Début de la couche sur chaque disque.
+    pub at: [u64; 2],
     pub sketch_len: usize,
     pub detail_len: usize,
+    /// Part du second disque, en pour cent ; 0 : un seul disque. Elle suit leurs débits, pour que l'un n'attende pas
+    /// l'autre. À 50, l'ébauche d'un expert est sur l'un et son détail sur l'autre, en alternant.
+    pub share: u8,
+    /// Où commencent dans l'ébauche les constantes ajoutées par `gate`, `up` et `down`, s'il y en a.
+    pub bias: Option<usize>,
 }
 impl LayerMap {
     pub fn stride(&self) -> u64 {
         (self.sketch_len + self.detail_len) as u64
     }
+    /// Disque et position d'une couche (ébauche ou détail) d'un expert. Les ébauches et les détails se partagent
+    /// séparément, à une demi-période d'écart : une suite d'ébauches seules occupe aussi les deux disques.
+    pub fn place(&self, e: usize, detail: bool) -> (usize, u64) {
+        let (s, d) = (self.sketch_len as u64, self.detail_len as u64);
+        // Ébauches, puis détails, posés sur le second disque par les experts d'avant.
+        let r = self.share as usize;
+        let on = |e: usize| [e * r / 100, (e * r + 50) / 100];
+        let (now, then) = (on(e), on(e + 1));
+        let mine = |k: usize| (then[k] > now[k]) as usize;
+        let disk = mine(detail as usize);
+        let count = |k: usize| (if disk == 1 { now[k] } else { e - now[k] }) as u64;
+        let first = if detail && mine(S) == disk { s } else { 0 };
+        (disk, self.at[disk] + count(S) * s + count(D) * d + first)
+    }
+    pub fn two(&self) -> bool {
+        self.share > 0
+    }
+    /// Octets occupés sur chaque disque par `n` experts.
+    pub fn sizes(&self, n: usize) -> [u64; 2] {
+        let mut z = [0; 2];
+        for (e, d) in (0..n).flat_map(|e| [(e, false), (e, true)]) {
+            let (disk, at) = self.place(e, d);
+            z[disk] = z[disk].max(at + if d { self.detail_len } else { self.sketch_len } as u64 - self.at[disk]);
+        }
+        z
+    }
 }
 
-/// Erreur relative d'une ébauche de 2 bits.
-const SKETCH_COST: f32 = 0.35;
+/// Erreur relative d'une ébauche de 2 bits, mesurée : sur Q4_K, puis sur les poids de gpt-oss.
+fn sketch_cost(t: Ty) -> f32 {
+    if t == Ty::MXFP4 { 0.41 } else { 0.35 }
+}
+
+/// Fonction entre les matrices d'un expert.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Silu,
+    Oai,
+}
 
 const S: usize = 0;
 const D: usize = 1;
@@ -71,6 +129,8 @@ const D: usize = 1;
 struct Req {
     id: usize,
     layer: usize,
+    /// Disque qui possède ces octets ; aucun : tous en ont une copie.
+    disk: Option<usize>,
     at: u64,
     buf: Region,
     urgent: bool,
@@ -85,6 +145,37 @@ struct Done {
 struct Queue {
     list: Mutex<(VecDeque<Req>, bool)>,
     wake: Condvar,
+    meters: [Mutex<Meter>; 2],
+}
+
+/// Débit réel d'un disque, relevé pendant le travail : octets lus, et temps où au moins une lecture était en cours.
+#[derive(Default)]
+struct Meter {
+    bytes: f64,
+    time: f64,
+    running: usize,
+    since: Option<Instant>,
+}
+impl Meter {
+    fn start(&mut self) {
+        self.running += 1;
+        self.since.get_or_insert_with(Instant::now);
+    }
+    fn stop(&mut self, bytes: usize) {
+        self.running -= 1;
+        self.bytes += bytes as f64;
+        if self.running == 0 {
+            self.time += self.since.take().map_or(0.0, |t| t.elapsed().as_secs_f64());
+        }
+        // Un disque ralentit quand il chauffe ou se remplit : le passé s'oublie.
+        if self.bytes > 4e9 {
+            (self.bytes, self.time) = (self.bytes / 2.0, self.time / 2.0);
+        }
+    }
+    /// Octets par seconde, dès qu'il y a de quoi juger.
+    fn speed(&self) -> Option<f64> {
+        (self.bytes > 256e6 && self.time > 0.0).then(|| self.bytes / self.time)
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -94,6 +185,9 @@ pub struct Stats {
     pub sketched: u64,
     pub misses: u64,
     pub skipped: u64,
+    /// Erreur estimée, additionnée sur chaque token de chaque couche, et leur nombre.
+    pub error: f64,
+    pub seen: u64,
     pub read: u64,
     pub wait: Duration,
     pub vram_used: u64,
@@ -115,11 +209,16 @@ pub struct Limits {
 }
 
 pub struct Experts {
+    /// Pour juger un réglage : fait comme si rien n'était en mémoire, sans attendre le disque.
+    pub blank: bool,
+    /// Ce que chaque expert de la couche en cours a le droit de montrer.
+    shown: Vec<u8>,
     maps: Vec<LayerMap>,
     n: usize,
     active: usize,
     dim: usize,
     ff: usize,
+    act: Act,
     /// Deux cases par expert : ébauche, détail.
     slots: Vec<Option<Region>>,
     /// Popularité, avec oubli : chaque usage pèse un peu plus que le précédent.
@@ -131,6 +230,8 @@ pub struct Experts {
     done: Mutex<Receiver<Done>>,
     vram: Option<Vram>,
     pending: usize,
+    /// Prix d'un octet lu sur chaque disque, 1 pour le plus rapide.
+    price: [f32; 2],
     pub stats: Stats,
     pub limits: Limits,
     checked: Instant,
@@ -145,22 +246,25 @@ const READERS: usize = 6;
 const WINDOW: usize = 24;
 
 impl Experts {
-    /// `files` : le modèle préparé, et éventuellement sa copie sur un second disque.
-    pub fn open(files: &[PathBuf], maps: Vec<LayerMap>, n: usize, active: usize, dim: usize, ff: usize, limits: Limits) -> Result<Experts, String> {
-        let size = std::fs::metadata(&files[0]).map_err(|e| e.to_string())?.len();
+    /// `files` : le modèle préparé, puis sa seconde moitié ou une copie sur un autre disque.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(files: &[PathBuf], maps: Vec<LayerMap>, n: usize, active: usize, dim: usize, ff: usize, act: Act, limits: Limits) -> Result<Experts, String> {
+        let size = files.iter().map(|f| std::fs::metadata(f).map(|m| m.len()).map_err(|e| format!("{} : {e}", f.display()))).collect::<Result<Vec<_>, _>>()?;
         for m in &maps {
             let shapes = m.parts.iter().enumerate().all(|(i, p)| (p.ins, p.outs) == if i == 2 { (ff, dim) } else { (dim, ff) });
-            if !shapes || m.at + m.stride() * n as u64 > size {
+            let z = m.sizes(n);
+            let inside = (0..if m.two() { 2 } else { 1 }).all(|d| size.get(d).is_some_and(|s| m.at[d] + z[d] <= *s));
+            if !shapes || !inside {
                 return Err("modèle préparé illisible : relance sa préparation".into());
             }
         }
         let (tx, done) = channel();
-        let queue = Arc::new(Queue { list: Mutex::new((VecDeque::new(), false)), wake: Condvar::new() });
-        for f in files {
+        let queue = Arc::new(Queue { list: Mutex::new((VecDeque::new(), false)), wake: Condvar::new(), meters: Default::default() });
+        for (disk, f) in files.iter().enumerate() {
             for _ in 0..READERS {
                 let d = Direct::open(f).map_err(|e| format!("{} : {e}", f.display()))?;
                 let (q, tx) = (queue.clone(), tx.clone());
-                std::thread::spawn(move || reader(d, &q, &tx));
+                std::thread::spawn(move || reader(d, disk, &q, &tx));
             }
         }
         let vram = if limits.vram {
@@ -193,6 +297,8 @@ impl Experts {
             }
         }
         let mut e = Experts {
+            blank: false,
+            shown: vec![],
             slots: (0..count * 2).map(|_| None).collect(),
             loading: vec![false; count * 2],
             pinned: vec![false; count],
@@ -203,10 +309,12 @@ impl Experts {
             active,
             dim,
             ff,
+            act,
             queue,
             done: Mutex::new(done),
             vram,
             pending: 0,
+            price: [1.0; 2],
             stats: Stats { total, ..Default::default() },
             limits,
             checked: Instant::now() - Duration::from_secs(1),
@@ -231,6 +339,10 @@ impl Experts {
             return;
         }
         self.checked = Instant::now();
+        let speed = |d: usize| self.queue.meters[d].lock().unwrap().speed();
+        if let (Some(a), Some(b)) = (speed(0), speed(1)) {
+            self.price = [a, b].map(|s| (a.max(b) / s).min(4.0) as f32);
+        }
         let (free, _) = os::memory();
         let room = self.stats.used + free;
         let min = 64 << 20;
@@ -246,9 +358,16 @@ impl Experts {
         self.shrink(0);
     }
 
-    /// Valeur d'une couche en mémoire. L'ébauche vaut plus : elle est petite et sert même seule.
+    /// Ce que coûte une nouvelle lecture, selon le disque où elle se ferait.
+    fn price(&self, slot: usize) -> f32 {
+        let m = &self.maps[slot / 2 / self.n];
+        if m.two() { self.price[m.place(slot / 2 % self.n, slot % 2 == D).0] } else { 1.0 }
+    }
+
+    /// Valeur d'une couche en mémoire. L'ébauche vaut plus : elle est petite et sert même seule. Ce qui vient d'un
+    /// disque lent aussi : l'oublier coûterait plus cher.
     fn worth(&self, slot: usize) -> f32 {
-        self.heat[slot / 2] * if slot % 2 == S && self.maps[slot / 2 / self.n].parts.iter().any(Part::split) { 1.6 } else { 1.0 }
+        self.price(slot) * self.heat[slot / 2] * if slot % 2 == S && self.maps[slot / 2 / self.n].parts.iter().any(Part::split) { 1.6 } else { 1.0 }
     }
 
     /// Libère les moins demandés jusqu'à pouvoir ajouter `more` octets.
@@ -296,8 +415,9 @@ impl Experts {
         }
         let (layer, e) = (slot / 2 / self.n, slot / 2 % self.n);
         let m = &self.maps[layer];
-        let (len, off) = if slot % 2 == S { (m.sketch_len, 0) } else { (m.detail_len, m.sketch_len as u64) };
-        let at = m.at + e as u64 * m.stride() + off;
+        let len = if slot % 2 == S { m.sketch_len } else { m.detail_len };
+        let (disk, at) = m.place(e, slot % 2 == D);
+        let disk = m.two().then_some(disk);
         self.shrink(len as u64);
         let buf = Region::new(len).ok_or("mémoire insuffisante")?;
         self.stats.used += buf.len() as u64;
@@ -312,7 +432,7 @@ impl Experts {
         };
         self.stats.read += buf.len() as u64;
         let mut q = self.queue.list.lock().unwrap();
-        let r = Req { id: slot, layer, at, buf, urgent };
+        let r = Req { id: slot, layer, disk, at, buf, urgent };
         if urgent {
             // après les urgences déjà là, avant les lectures anticipées
             let i = q.0.partition_point(|x| x.urgent);
@@ -321,7 +441,8 @@ impl Experts {
             q.0.push_back(r);
         }
         drop(q);
-        self.queue.wake.notify_one();
+        // Avec deux disques, celui qu'on réveillerait seul n'est peut-être pas le bon.
+        if disk.is_some() { self.queue.wake.notify_all() } else { self.queue.wake.notify_one() };
         Ok(())
     }
 
@@ -382,12 +503,12 @@ impl Experts {
                 v.resize_with(t, Input::default);
             }
         }
-        let odd = self.maps[layer].parts[0].ty;
+        let (common, odd) = (self.maps[layer].parts[0].common(), self.maps[layer].parts[0].ty);
         let ip = Out(self.inputs.as_mut_ptr());
         let op = Out(self.other.as_mut_ptr());
         pool.run(t, |i| unsafe {
-            ip.slice(i, 1)[0].set(Ty::Q4_K, &x[i * d..][..d]);
-            if odd.block().0 != 256 {
+            ip.slice(i, 1)[0].set(common, &x[i * d..][..d]);
+            if odd != common && odd.block().0 != 256 {
                 op.slice(i, 1)[0].set(odd, &x[i * d..][..d]);
             }
         });
@@ -397,9 +518,10 @@ impl Experts {
         // Résultats rangés par expert puis additionnés dans l'ordre : le texte ne dépend pas de l'ordre des lectures.
         let mut results: Vec<Option<Vec<f32>>> = vec![None; n];
         let split = self.split(layer);
+        self.shown = if self.blank { want.clone() } else { vec![2; n] };
         let has = |me: &Self, e: usize| -> u8 {
             let id = layer * n + e;
-            if me.exact(layer, id) { 2 } else { me.slots[id * 2 + S].is_some() as u8 }
+            if me.shown[e] == 2 && me.exact(layer, id) { 2 } else { (me.slots[id * 2 + S].is_some() as u8).min(me.shown[e]) }
         };
         let mut todo: Vec<usize> = vec![];
         for &e in &list {
@@ -412,6 +534,7 @@ impl Experts {
         // Les présents se calculent pendant que les absents arrivent ; les plus lourds sont demandés d'abord.
         let load = |e: usize| users[e].iter().map(|u| u.1).fold(0.0, f32::max);
         todo.sort_by(|a, b| load(*b).total_cmp(&load(*a)));
+        let mut served = vec![0u8; n];
         let mut asked = vec![false; n];
         let mut flying = 0usize;
         while !todo.is_empty() {
@@ -447,11 +570,17 @@ impl Experts {
             self.compute(pool, layer, &ready, &users, ff, &mut results);
             for &e in &ready {
                 self.pinned[layer * n + e] = false;
+                served[e] = has(self, e);
                 self.stats.sketched += (has(self, e) < 2) as u64;
             }
             flying = flying.saturating_sub(ready.len());
             todo.retain(|e| !ready.contains(e));
             self.collect(false)?;
+        }
+        if need != Need::Memory {
+            let cost = [1.0, sketch_cost(self.maps[layer].parts[0].ty), 0.0];
+            self.stats.error += list.iter().map(|&e| users[e].iter().map(|u| u.1).sum::<f32>() * cost[served[e] as usize]).sum::<f32>() as f64;
+            self.stats.seen += t as u64;
         }
         // Un token dont des experts ont été ignorés répartit leur poids sur les autres.
         let mut got = vec![0f32; t];
@@ -538,11 +667,18 @@ impl Experts {
         };
         let m = &self.maps[layer];
         let split = self.split(layer);
-        let cost = [1.0, SKETCH_COST, 0.0];
+        let rough = sketch_cost(m.parts[0].ty);
+        let cost = [1.0, rough, 0.0];
         let mut level: Vec<u8> = (0..self.n)
             .map(|e| {
                 let id = layer * self.n + e;
-                if self.exact(layer, id) { 2 } else { self.slots[id * 2 + S].is_some() as u8 }
+                if self.blank {
+                    0
+                } else if self.exact(layer, id) {
+                    2
+                } else {
+                    self.slots[id * 2 + S].is_some() as u8
+                }
             })
             .collect();
         let have = level.clone();
@@ -551,7 +687,7 @@ impl Experts {
             u.iter().for_each(|&(i, w)| of[i].push((e, w)));
         }
         // Un octet venu de la carte coûte bien moins qu'un octet du SSD.
-        let near = |slot: usize| if self.vram.as_ref().is_some_and(|v| v.places.contains_key(&slot)) { 0.08 } else { 1.0 };
+        let near = |slot: usize| if self.vram.as_ref().is_some_and(|v| v.places.contains_key(&slot)) { 0.08 } else { self.price(slot) };
         for v in &of {
             loop {
                 let error: f32 = v.iter().map(|&(e, w)| w * cost[level[e] as usize]).sum();
@@ -563,8 +699,8 @@ impl Experts {
                     let (sk, de) = (m.sketch_len as f32 * near(id + S), m.detail_len as f32 * near(id + D));
                     let full = if have[e] == 1 || !split { de } else { sk + de };
                     match level[e] {
-                        0 => [(w * (1.0 - SKETCH_COST) / sk, e, 1), (w / full, e, 2)].into_iter().max_by(|a, b| a.0.total_cmp(&b.0)),
-                        1 => Some((w * SKETCH_COST / de, e, 2)),
+                        0 => [(w * (1.0 - rough) / sk, e, 1), (w / full, e, 2)].into_iter().max_by(|a, b| a.0.total_cmp(&b.0)),
+                        1 => Some((w * rough / de, e, 2)),
                         _ => None,
                     }
                 };
@@ -591,13 +727,14 @@ impl Experts {
         const CUT: usize = 8;
         let layers = |e: usize| {
             let id = layer * self.n + e;
-            (self.slots[id * 2 + S].as_ref(), self.slots[id * 2 + D].as_ref())
+            (self.slots[id * 2 + S].as_ref(), self.slots[id * 2 + D].as_ref().filter(|_| self.shown[e] == 2))
         };
         let cut = |k: usize, outs: usize| outs * k / CUT..outs * (k + 1) / CUT;
         // Lignes `rows` d'une matrice d'expert contre tous ses tokens, quatre à la fois.
         let block = |p: &Part, e: usize, rows: std::ops::Range<usize>, x: &[&Input], out: &Out<f32>, at: usize| {
             let (s, det) = layers(e);
-            let w = p.ins / 256;
+            let (sr, dr) = p.row();
+            let mx = p.ty == Ty::MXFP4;
             let null = std::ptr::null();
             // SAFETY: les lignes sont dans les zones chargées, les entrées préparées pour ce format,
             // et chaque fil écrit ses propres lignes.
@@ -605,11 +742,12 @@ impl Experts {
                 macro_rules! go {
                     ($r:expr, $x:expr) => {
                         match (p.split(), s, det) {
-                            (false, _, Some(d)) => dot_n(p.ty, d.ptr().add(p.detail + $r * p.ty.row_bytes(p.ins)), $x, p.ins),
+                            (false, _, Some(d)) => dot_n(p.ty, d.ptr().add(p.detail + $r * dr), $x, p.ins),
+                            (true, Some(s), d) if mx => dot_mx_layers(s.ptr().add(p.sketch + $r * sr), d.map_or(null, |d| d.ptr().add(p.detail + $r * dr)), $x, p.ins),
                             (true, Some(s), Some(d)) => {
-                                dot_layers(s.ptr().add(p.sketch + $r * w * SKETCH), d.ptr().add(p.detail + $r * w * DETAIL), $x, p.ins)
+                                dot_layers(s.ptr().add(p.sketch + $r * sr), d.ptr().add(p.detail + $r * dr), $x, p.ins)
                             }
-                            (_, Some(s), _) => dot_layers(s.ptr().add(p.sketch + $r * w * SKETCH), null, $x, p.ins),
+                            (_, Some(s), _) => dot_layers(s.ptr().add(p.sketch + $r * sr), null, $x, p.ins),
                             _ => unreachable!("expert absent"),
                         }
                     };
@@ -631,7 +769,13 @@ impl Experts {
                 }
             }
         };
-        let k_input = |p: &Part, e: usize| p.ty.block().0 == 256 || layers(e).1.is_none();
+        let k_input = |p: &Part, e: usize| p.ty.block().0 == 256 || p.ty == p.common() || layers(e).1.is_none();
+        // Constantes d'un expert : `gate`, `up`, puis `down`.
+        let bias = |e: usize, i: usize| -> Option<&[f32]> {
+            let (at, s) = (map.bias?, layers(e).0?);
+            // SAFETY: zone vérifiée à l'ouverture, alignée sur 4 octets ; tout motif de bits est un f32.
+            Some(unsafe { std::slice::from_raw_parts(s.ptr().add(at).cast::<f32>().add(i * ff), if i == 2 { d } else { ff }) })
+        };
         pool.run(ready.len() * CUT, |j| {
             let (r, k) = (j / CUT, j % CUT);
             let e = ready[r];
@@ -647,9 +791,16 @@ impl Experts {
                 let at = start[r] + i;
                 // SAFETY: chaque fil a son expert.
                 unsafe {
-                    let a = ap.slice(at * ff, ff);
-                    silu_mul(a, bp.slice(at * ff, ff));
-                    mp.slice(at, 1)[0].set(if k_input(down, ready[r]) { Ty::Q4_K } else { down.ty }, a);
+                    let (a, b) = (ap.slice(at * ff, ff), bp.slice(at * ff, ff));
+                    if let (Some(g), Some(u)) = (bias(ready[r], 0), bias(ready[r], 1)) {
+                        add(a, g);
+                        add(b, u);
+                    }
+                    match self.act {
+                        Act::Silu => silu_mul(a, b),
+                        Act::Oai => swiglu_oai(a, b),
+                    }
+                    mp.slice(at, 1)[0].set(if k_input(down, ready[r]) { down.common() } else { down.ty }, a);
                 }
             }
         });
@@ -660,7 +811,11 @@ impl Experts {
             block(down, ready[r], cut(k, d), &x, &op, start[r] * d);
         });
         for (r, &e) in ready.iter().enumerate() {
-            results[e] = Some(o[start[r] * d..(start[r] + users[e].len()) * d].to_vec());
+            let mut v = o[start[r] * d..(start[r] + users[e].len()) * d].to_vec();
+            if let Some(b) = bias(e, 2) {
+                v.chunks_exact_mut(d).for_each(|v| add(v, b));
+            }
+            results[e] = Some(v);
         }
     }
 
@@ -710,7 +865,7 @@ impl Drop for Experts {
     }
 }
 
-fn reader(f: Direct, q: &Queue, tx: &Sender<Done>) {
+fn reader(f: Direct, disk: usize, q: &Queue, tx: &Sender<Done>) {
     os::background_priority();
     loop {
         let mut r = {
@@ -719,13 +874,17 @@ fn reader(f: Direct, q: &Queue, tx: &Sender<Done>) {
                 if g.1 {
                     return;
                 }
-                if let Some(r) = g.0.pop_front() {
+                let mine = g.0.iter().position(|r| r.disk.is_none_or(|d| d == disk));
+                if let Some(r) = mine.and_then(|i| g.0.remove(i)) {
                     break r;
                 }
                 g = q.wake.wait(g).unwrap();
             }
         };
+        let meter = &q.meters[disk.min(1)];
+        meter.lock().unwrap().start();
         let n = f.read(r.at, &mut r.buf);
+        meter.lock().unwrap().stop(*n.as_ref().unwrap_or(&0));
         let buf = match n {
             Ok(n) if n == r.buf.len() => Ok(r.buf),
             Ok(_) => Err(format!("modèle incomplet (couche {})", r.layer)),

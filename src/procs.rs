@@ -35,7 +35,7 @@ pub fn is_vital(key: &str) -> bool {
 const SHARED: &[&str] = &["downloads", "desktop", "documents", "bin", "windowsapps", "programs", "temp", "tools", "links"];
 
 /// Dossier propre au logiciel, ou rien si l'exécutable vit dans un dossier partagé.
-fn own_dir(exe: &Path) -> Option<PathBuf> {
+pub fn own_dir(exe: &Path) -> Option<PathBuf> {
     let d = exe.parent()?;
     let s = d.to_string_lossy().to_lowercase();
     let win = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
@@ -43,7 +43,7 @@ fn own_dir(exe: &Path) -> Option<PathBuf> {
     (!s.starts_with(&win) && !SHARED.contains(&name.as_str()) && d.components().count() >= 4).then(|| d.to_owned())
 }
 
-fn within(p: &Path, dir: &Path) -> bool {
+pub fn within(p: &Path, dir: &Path) -> bool {
     let (p, d) = (p.to_string_lossy().to_lowercase(), dir.to_string_lossy().to_lowercase());
     p.strip_prefix(&d).is_some_and(|r| r.starts_with('\\'))
 }
