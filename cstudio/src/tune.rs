@@ -6,14 +6,11 @@
 //! (le texte vu par chaque couche, l'apport de la retouche quand il n'y en a pas) n'est calculé qu'une fois.
 
 use crate::gemm::{Right, block};
-use crate::gguf::Gguf;
-use crate::layers::{Keys, Linear, rows};
+use crate::layers::{Keys, Linear, Noise, Turn, Weights, norm_to, rows};
 use crate::math;
 use crate::pool::{Out, Pool};
-use crate::quant::{Ty, decode_fast};
+use crate::quant::decode_fast;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -186,14 +183,14 @@ pub fn compose(f: &Files, o: &Options, before: Option<Score>, watch: &mut dyn Fn
         }
         let known = &z[p.from * IO..];
         let t = p.canvas;
-        let mut x = noise.draw(t);
+        let mut x = draw(&mut noise, t);
         tell(watch, Event::Value("noise0", &x))?;
         let mut net = Denoiser::open(&f.dit, pool, &cond, t, known)?;
         let times = schedule(o.steps);
         for (i, w) in times.windows(2).enumerate() {
             let v = net.run(pool, &x, w[0], &mut || watch(Event::Pulse)).ok_or(STOPPED)?;
             tell(watch, Event::Value(&format!("step{i}_v"), &v))?;
-            let fresh = noise.draw(t);
+            let fresh = draw(&mut noise, t);
             for ((x, v), n) in x.iter_mut().zip(&v).zip(&fresh) {
                 *x = (1.0 - w[1]) * (*x - w[0] * v) + w[1] * n;
             }
@@ -240,12 +237,12 @@ pub fn compose(f: &Files, o: &Options, before: Option<Score>, watch: &mut dyn Fn
 }
 
 /// Le volume qui amène les crêtes à +2 dB.
-fn level(x: &[f32]) -> f32 {
+pub(crate) fn level(x: &[f32]) -> f32 {
     let peak = x.iter().fold(0f32, |a, v| a.max(v.abs()));
     if peak > 1e-6 { 10f32.powf(2.0 / 20.0) / peak } else { 1.0 }
 }
 /// Applique le volume, puis adoucit ce qui dépasse sous -0,3 dB.
-fn finish(x: &[f32], gain: f32) -> Vec<i16> {
+pub(crate) fn finish(x: &[f32], gain: f32) -> Vec<i16> {
     let top = 10f32.powf(-0.3 / 20.0);
     let knee = 0.8 * top;
     x.iter()
@@ -284,106 +281,11 @@ fn waves(t: f32, n: usize, low: f32, high: f32) -> Vec<f32> {
 
 // ---------------------------------------------------------------- le hasard
 
-/// La même suite que PyTorch sur une carte NVIDIA (Philox 4x32-10) : une graine donne le même morceau que les autres
-/// logiciels qui utilisent ce modèle.
-struct Noise {
-    seed: u64,
-    at: u64,
+/// `t` lignes de `IO` valeurs normales. La référence range par canal, puis par instant.
+fn draw(noise: &mut Noise, t: usize) -> Vec<f32> {
+    let x = noise.draw(t * IO);
+    (0..t * IO).map(|i| x[i % IO * t + i / IO]).collect()
 }
-impl Noise {
-    /// Blocs de 256 valeurs que la carte de référence calcule à la fois.
-    const GRID: usize = 288;
-
-    fn new(seed: u64) -> Noise {
-        Noise { seed, at: 0 }
-    }
-    /// `t` lignes de `IO` valeurs normales.
-    fn draw(&mut self, t: usize) -> Vec<f32> {
-        let n = t * IO;
-        let step = 256 * n.div_ceil(256).min(Self::GRID);
-        let trips = (n - 1) / (4 * step) + 1;
-        let mut out = vec![0.0; n];
-        for i in 0..step {
-            for j in 0..trips {
-                let c = self.at / 4 + j as u64;
-                let r = philox([c as u32, (c >> 32) as u32, i as u32, 0], self.seed);
-                let (a, b) = (bell(r[0], r[1]), bell(r[2], r[3]));
-                for (k, v) in [a.0, a.1, b.0, b.1].into_iter().enumerate() {
-                    let l = i + (j * 4 + k) * step;
-                    if l < n {
-                        // La référence range par canal, puis par instant.
-                        out[l % t * IO + l / t] = v;
-                    }
-                }
-            }
-        }
-        self.at += trips as u64 * 4;
-        out
-    }
-}
-fn philox(mut c: [u32; 4], seed: u64) -> [u32; 4] {
-    let (mut a, mut b) = (seed as u32, (seed >> 32) as u32);
-    for _ in 0..10 {
-        let (p, q) = (0xD251_1F53u64 * c[0] as u64, 0xCD9E_8D57u64 * c[2] as u64);
-        c = [(q >> 32) as u32 ^ c[1] ^ a, q as u32, (p >> 32) as u32 ^ c[3] ^ b, p as u32];
-        (a, b) = (a.wrapping_add(0x9E37_79B9), b.wrapping_add(0xBB67_AE85));
-    }
-    c
-}
-fn bell(a: u32, b: u32) -> (f32, f32) {
-    let u = a as f32 * 2.328_306_4e-10 + 1.164_153_2e-10;
-    let v = b as f32 * 1.462_918_1e-9 + 7.314_590_4e-10;
-    let s = (-2.0 * u.ln()).sqrt();
-    (s * v.sin(), s * v.cos())
-}
-
-// ---------------------------------------------------------------- lecture des fichiers
-
-struct Weights {
-    g: Gguf,
-    f: File,
-    name: String,
-}
-impl Weights {
-    fn open(p: &Path) -> Result<Weights, String> {
-        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bad = |e: std::io::Error| format!("{name} ne s'ouvre pas : {e}");
-        Ok(Weights { g: Gguf::open(p).map_err(bad)?, f: File::open(p).map_err(bad)?, name })
-    }
-    fn int(&self, k: &str) -> Result<usize, String> {
-        self.g.int(k).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| format!("{} : il manque {k}.", self.name))
-    }
-    fn float(&self, k: &str) -> Result<f32, String> {
-        self.g.float(k).ok_or_else(|| format!("{} : il manque {k}.", self.name))
-    }
-    fn has(&self, k: &str) -> bool {
-        self.g.tensors.contains_key(k)
-    }
-    /// Les lignes demandées d'un tenseur, telles qu'elles sont dans le fichier.
-    fn raw(&self, k: &str, dims: &[usize], lines: std::ops::Range<usize>) -> Result<(Ty, Vec<u8>), String> {
-        let t = self.g.tensors.get(k).ok_or_else(|| format!("{} : il manque {k}.", self.name))?;
-        let ty = t.ty().filter(|_| t.dims == dims).ok_or_else(|| format!("{} : {k} n'a pas la forme attendue ({:?}).", self.name, t.dims))?;
-        let rb = ty.row_bytes(dims[0]);
-        let mut b = vec![0; rb * lines.len()];
-        let mut f = &self.f;
-        f.seek(SeekFrom::Start(t.offset + (rb * lines.start) as u64)).and_then(|_| f.read_exact(&mut b)).map_err(|e| format!("{} : {e}", self.name))?;
-        Ok((ty, b))
-    }
-    fn plain(&self, k: &str, dims: &[usize]) -> Result<Vec<f32>, String> {
-        let lines = dims[1..].iter().product();
-        let (ty, b) = self.raw(k, dims, 0..lines)?;
-        let mut out = vec![0.0; dims[0] * lines];
-        b.chunks_exact(ty.row_bytes(dims[0])).zip(out.chunks_exact_mut(dims[0])).for_each(|(b, o)| decode_fast(ty, b, o));
-        Ok(out)
-    }
-    fn linear(&self, k: &str, ins: usize, outs: usize) -> Result<Linear, String> {
-        let (ty, b) = self.raw(&format!("{k}.weight"), &[ins, outs], 0..outs)?;
-        let bias = format!("{k}.bias");
-        let bias = if self.has(&bias) { self.plain(&bias, &[outs])? } else { vec![] };
-        Ok(Linear { ty, all: Arc::new(b), at: 0, bias, ins, outs })
-    }
-}
-
 /// Deux couches séparées par une SiLU.
 fn two(pool: &Pool, a: &Linear, b: &Linear, x: &[f32]) -> Vec<f32> {
     let (mut y, mut out) = (vec![], vec![]);
@@ -403,26 +305,6 @@ fn gated(pool: &Pool, f: &[f32], wide: usize, out: &mut Vec<f32>) {
         o.copy_from_slice(g);
         math::silu_mul(o, v);
     });
-}
-
-/// Rotation des `2 * half` premières valeurs de chaque tête selon la position.
-struct Turn {
-    half: usize,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-}
-impl Turn {
-    fn new(t: usize, half: usize, base: f32) -> Turn {
-        let arg = |i: usize| (i / half) as f32 * base.powf(-((i % half) as f32) / half as f32);
-        Turn { half, cos: (0..t * half).map(|i| arg(i).cos()).collect(), sin: (0..t * half).map(|i| arg(i).sin()).collect() }
-    }
-    fn apply(&self, t: usize, x: &mut [f32]) {
-        let h = self.half;
-        let (a, b) = x[..2 * h].split_at_mut(h);
-        for (((a, b), c), s) in a.iter_mut().zip(b).zip(&self.cos[t * h..]).zip(&self.sin[t * h..]) {
-            (*a, *b) = (*a * c - *b * s, *a * s + *b * c);
-        }
-    }
 }
 
 // ---------------------------------------------------------------- le texte
@@ -730,17 +612,6 @@ impl Denoiser {
     }
 }
 
-/// Chaque ligne ramenée à une force de 1, puis `x * gain + shift`.
-fn norm_to(pool: &Pool, x: &[f32], gain: &[f32], shift: &[f32], eps: f32, out: &mut Vec<f32>) {
-    let n = gain.len();
-    out.resize(x.len(), 0.0);
-    rows(pool, out, n, |i, o| {
-        o.copy_from_slice(&x[i * n..][..n]);
-        math::rms_scale(o, gain, eps);
-        math::add(o, shift);
-    });
-}
-
 // ---------------------------------------------------------------- du latent au son
 
 /// `y = tanh(a x) * gain + shift`
@@ -933,15 +804,13 @@ mod tests {
     #[test]
     fn noise_is_normal_and_repeats() {
         let (mut a, mut b) = (Noise::new(5), Noise::new(5));
-        let (x, y) = (a.draw(400), b.draw(400));
+        let (x, y) = (draw(&mut a, 400), draw(&mut b, 400));
         assert_eq!(x, y);
-        assert_ne!(x, a.draw(400));
+        assert_ne!(x, draw(&mut a, 400));
         let n = x.len() as f32;
         let mean = x.iter().sum::<f32>() / n;
         let var = x.iter().map(|v| v * v).sum::<f32>() / n;
         assert!(mean.abs() < 0.01 && (var - 1.0).abs() < 0.02, "{mean} {var}");
-        // Vecteur de contrôle publié avec Philox 4x32-10.
-        assert_eq!(philox([0; 4], 0), [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8]);
     }
 
     #[test]

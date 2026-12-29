@@ -1,8 +1,8 @@
-//! Page « Sons » : créer une musique ou un bruitage de la durée voulue, puis le prolonger.
+//! Page « Musique » : créer une musique ou un bruitage de la durée voulue, puis le prolonger.
 
 use super::studio_page::{heard, small};
 use super::*;
-use crate::studio::media::{self, ASSETS, Kind};
+use crate::studio::media::{self, Kind};
 use crate::studio::music::{self, Order, Song};
 use crate::studio::{State, engines};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ impl Default for MusicDesk {
 }
 
 /// `3:05`, comme sur un lecteur.
-fn clock(s: u32) -> String {
+pub fn clock(s: u32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 /// Accepte `3:05`, `3 min`, `90` ou `90 s`.
@@ -45,11 +45,11 @@ fn seconds(t: &str) -> Option<f64> {
         None => t.trim_end_matches('s').trim().parse().ok(),
     }
 }
-fn time(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>) -> Response {
+pub fn time(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>) -> Response {
     let d = DragValue::new(v).range(range).speed(1.0).custom_formatter(|x, _| clock(x as u32)).custom_parser(seconds);
     ui.add(d).on_hover_text("Clique pour écrire une durée, comme 3:30")
 }
-fn seed() -> u64 {
+pub fn seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| u64::from(d.subsec_nanos()))
 }
 
@@ -65,7 +65,7 @@ impl App {
     pub fn music_card(&mut self, ui: &mut Ui, h: &Hw) {
         let p = pal(ui);
         let s = self.desk.studio.clone();
-        let bands: Vec<_> = ASSETS.iter().filter(|a| a.kind == Kind::Music && s.has(a.id).is_some()).collect();
+        let bands: Vec<_> = media::all().filter(|a| a.kind == Kind::Music && s.has(a.id).is_some()).collect();
         let Some(first) = bands.first() else { return };
         if !bands.iter().any(|b| b.id == self.desk.music.band) {
             self.desk.music.band = first.id.into();
@@ -79,7 +79,7 @@ impl App {
                 ui.label(RichText::new("Créer une musique ou un bruitage").font(semi(15.0)));
                 let noise = m.band.ends_with("bruitages");
                 let hint = if noise { "En anglais : heavy rain on a metal roof" } else { "En anglais : calm acoustic guitar and soft piano, 90 BPM" };
-                ui.add(TextEdit::multiline(&mut m.tune).desired_rows(2).desired_width(f32::INFINITY).hint_text(RichText::new(hint).color(p.dim)));
+                ui.add(TextEdit::multiline(&mut m.tune).desired_rows(2).desired_width(f32::INFINITY).background_color(p.bg).hint_text(RichText::new(hint).color(p.dim)));
                 ui.horizontal(|ui| {
                     ui.set_min_height(31.0);
                     ui.label("Durée");
@@ -102,7 +102,7 @@ impl App {
                         let b = Button::new(RichText::new("Créer").color(p.bg)).fill(if ok { p.brand } else { p.dim });
                         if ui.add_enabled(ok, b).clicked() {
                             m.refused = false;
-                            music::compose(&s, Order { model: m.band.clone(), prompt: m.tune.clone(), secs: m.secs, seed: seed(), after: None }, engines::own("musique", h));
+                            music::compose(&s, Order { model: m.band.clone(), prompt: m.tune.clone(), secs: m.secs, seed: seed(), after: None }, engines::own(&s, "musique", h));
                         }
                         pick = music::longest() > 120 && ui.add_enabled(!running, Button::new("Prolonger un morceau")).on_hover_text("Choisis un morceau créé par CStudio").clicked();
                     });
@@ -166,7 +166,7 @@ impl App {
             small(ui, format!("Durée finale : {}", clock(m.keep + m.add.min(room))), p.dim);
         });
         ui.label("Style de la suite");
-        ui.add(TextEdit::multiline(&mut m.tune).desired_rows(2).desired_width(f32::INFINITY));
+        ui.add(TextEdit::multiline(&mut m.tune).desired_rows(2).desired_width(f32::INFINITY).background_color(p.bg));
         ui.horizontal(|ui| {
             ui.set_min_height(31.0);
             small(ui, "Le début ne change pas. Le morceau d'origine est conservé.", p.dim);
@@ -175,7 +175,7 @@ impl App {
                 let b = Button::new(RichText::new("Créer la suite").color(p.bg)).fill(if ok { p.brand } else { p.dim });
                 if ui.add_enabled(ok, b).clicked() {
                     let o = Order { model: m.song.model.clone(), prompt: m.tune.clone(), secs: m.keep + m.add, seed: seed(), after: Some((m.song.clone(), m.keep)) };
-                    music::compose(&s, o, engines::own("musique", h));
+                    music::compose(&s, o, engines::own(&s, "musique", h));
                 }
                 close = ui.add_enabled(!running, Button::new("Annuler")).clicked();
             });

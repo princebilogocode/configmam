@@ -6,9 +6,12 @@ pub mod docs;
 pub mod engines;
 pub mod flux;
 pub mod history;
+pub mod hub;
 pub mod install;
 pub mod media;
 pub mod music;
+pub mod reader;
+pub mod song;
 pub mod speech;
 pub mod video;
 pub mod voice;
@@ -58,10 +61,15 @@ pub struct Settings {
     pub model: String,
     pub image: String,
     pub voice: String,
+    /// Vitesse de lecture, 1 : naturelle, et intonation, de -1 à 1.
+    pub pace: f32,
+    pub tone: f32,
     /// Laisser le modèle réfléchir avant de répondre.
     pub think: bool,
     /// Où calculer : « auto », « cpu », « gpu » ou « hybride ».
     pub compute: String,
+    /// Travaux confiés à un autre moteur que le nôtre : « llama », « musique », « ecoute ».
+    pub others: Vec<String>,
     /// Cœurs employés ; 0 : tous les cœurs physiques.
     pub threads: usize,
     /// Placer une partie des très gros modèles sur la carte graphique.
@@ -122,8 +130,13 @@ impl Settings {
         if !COMPUTE.contains(&self.compute.as_str()) {
             self.compute = "auto".into();
         }
+        self.others.retain(|k| engines::OURS.iter().any(|o| o.0 == k));
+        self.others.sort();
+        self.others.dedup();
         self.tolerance = self.tolerance.clamp(0.0, 0.2);
         self.keep = self.keep.clamp(0.5, 64.0);
+        self.pace = self.pace.clamp(0.6, 1.6);
+        self.tone = self.tone.clamp(-1.0, 1.0);
         self.context = self.context.clamp(2048, 1 << 18);
         self.threads = self.threads.min(cstudio::os::physical_cores().max(std::thread::available_parallelism().map_or(1, |n| n.get())));
         self.idle_minutes = self.idle_minutes.min(240);
@@ -161,8 +174,11 @@ impl Default for Settings {
             model: String::new(),
             image: String::new(),
             voice: String::new(),
+            pace: 1.0,
+            tone: 0.0,
             think: false,
             compute: "auto".into(),
+            others: vec![],
             threads: 0,
             vram: true,
             idle_minutes: 10,
@@ -563,7 +579,7 @@ impl Studio {
         json!({
             "dirs": self.dirs(), "llama": engines::exe("llama", "llama-server.exe"), "keep": s.keep, "tolerance": s.tolerance,
             "context": s.context, "parent": std::process::id(), "threads": s.threads, "idle": s.idle_minutes, "port": s.port,
-            "compute": s.compute, "vram": s.vram,
+            "compute": s.compute, "vram": s.vram, "llama_first": s.others.iter().any(|k| k == "llama"),
         })
     }
 
@@ -604,6 +620,7 @@ impl Studio {
                 .arg(&file)
                 .arg(port.to_string())
                 .env("CSTUDIO_CALCUL", set["compute"].as_str().unwrap_or("auto"))
+                .env("CSTUDIO_MOTEUR", if set["llama_first"] == true { "llama.cpp" } else { "" })
                 .env("CSTUDIO_CARTE", if set["vram"] == false { "0" } else { "1" })
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -637,6 +654,7 @@ impl Studio {
     }
     /// Rend toute la mémoire du modèle de texte.
     pub fn free_memory(&self) {
+        reader::release();
         if let Some(p) = self.port() {
             let _ = call(p, "POST", "/cstudio/liberer", Some(&json!({})), Duration::from_secs(20));
         }

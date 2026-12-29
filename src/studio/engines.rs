@@ -1,5 +1,5 @@
 //! Les moteurs officiels téléchargés selon la carte : llama.cpp (texte, vision), stable-diffusion.cpp (images),
-//! sherpa-onnx (voix), sa3.cpp (musique, bruitages) et whisper.cpp (transcription). Notre moteur remplace les deux derniers quand [`own`] le dit. Versions et empreintes figées : rien d'autre n'est exécuté.
+//! sherpa-onnx (voix), sa3.cpp (musique, bruitages), audio.cpp (YuE2) et whisper.cpp (transcription). Notre moteur remplace les deux derniers quand [`own`] le dit. Versions et empreintes figées : rien d'autre n'est exécuté.
 
 use super::*;
 
@@ -16,6 +16,7 @@ const fn pk(kind: &'static str, variant: &'static str, url: &'static str, size: 
 
 macro_rules! llama { ($f:literal) => { concat!("https://github.com/ggml-org/llama.cpp/releases/download/b13712/", $f) }; }
 macro_rules! sd { ($f:literal) => { concat!("https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/", $f) }; }
+macro_rules! acpp { ($f:literal) => { concat!("https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/", $f) }; }
 macro_rules! sa3 { ($f:literal) => { concat!("https://github.com/betweentwomidnights/sa3.cpp/releases/download/v0.2.9/", $f) }; }
 
 #[cfg(windows)]
@@ -35,6 +36,8 @@ static PACKS: &[Pack] = &[
     pk("musique", "cpu", sa3!("sa3-v0.2.9-windows-x64-core.zip"), 6763020, "b2e5b06a5c5f23a880a80930573fc51ad268bdf806771ef27df3845766452ea7"),
     pk("musique", "vulkan", sa3!("sa3-v0.2.9-windows-x64-core.zip"), 6763020, "b2e5b06a5c5f23a880a80930573fc51ad268bdf806771ef27df3845766452ea7"),
     pk("musique", "vulkan", sa3!("sa3-v0.2.9-windows-x64-vulkan.zip"), 12421183, "cbf9595d67398593aeef7d0c1e4a63e472fca4a72f2ba6ce94df4cc863973f06"),
+    pk("chant", "cpu", acpp!("audio-v0.9.9-bin-windows-x64-cpu-portable.zip"), 42075187, "ff5bd6f59d5ab11b765f0b1253df74da63b4edf153845d68064ddfa2decc410f"),
+    pk("chant", "vulkan", acpp!("audio-v0.9.9-bin-windows-x64-vulkan-portable.zip"), 59411087, "99e8a05111441e504b9c3df7a4f8c4a3d79abc3fd2c4ea14e50d09e11718295f"),
     pk("ecoute", "cpu", "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip", 9168428, "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"),
 ];
 
@@ -44,6 +47,7 @@ static PACKS: &[Pack] = &[
     pk("llama", "metal", llama!("llama-b13712-bin-macos-arm64.tar.gz"), 17924305, "cafd1a6f5144847ca7189efe24558b932ac1e88e84f6e38be1b4b53d7500e5d8"),
     pk("sd", "metal", sd!("sd-master-0a45f1e-bin-Darwin-macOS-26.7.3-arm64.zip"), 48843882, "01c76ce533a1b1071a6e9c790de6a48f0cbdf254b19f039948e4b94caa6b3b11"),
     pk("musique", "metal", sa3!("sa3-v0.2.9-macos-universal.zip"), 21859351, "2d856d3af0bae04fbba6fafbadaac52562b2884dcbf274b1cb5f48ad0bac0aa0"),
+    pk("chant", "metal", acpp!("audio-v0.9.9-bin-macos-arm64-metal.tar.gz"), 46786811, "bf02f66333e74a22cf30423e9780e4a00f6de9c61ca3236073895c3ef4098e25"),
     pk("voix", "cpu", "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-osx-arm64-shared.tar.bz2", 20314448, "b10e5c7e2c30ea03de9c442655d14860d9edc475c6251d58a8f5f06e913a1d56"),
 ];
 
@@ -53,7 +57,7 @@ pub fn variant(kind: &str, h: &Hw) -> &'static str {
     if matches!(kind, "voix" | "ecoute") {
         return "cpu";
     }
-    if let Some(g) = h.best_gpu().filter(|g| kind != "musique" && g.nvidia && g.vram >= 5 << 30) {
+    if let Some(g) = h.best_gpu().filter(|g| !matches!(kind, "musique" | "chant") && g.nvidia && g.vram >= 5 << 30) {
         let driver: f32 = g.driver.parse().unwrap_or(0.0);
         match g.cuda {
             Some(c) if c >= (7, 5) && driver >= 580.0 && kind == "llama" => return "cuda13",
@@ -62,7 +66,8 @@ pub fn variant(kind: &str, h: &Hw) -> &'static str {
             _ => {}
         }
     }
-    if h.gpus.is_empty() { "cpu" } else { "vulkan" }
+    // YuE2 demande plus de mémoire que n'en ont les petites cartes, où il s'arrêterait en chemin.
+    if h.gpus.is_empty() || kind == "chant" && h.best_gpu().is_none_or(|g| g.vram < 6 << 30) { "cpu" } else { "vulkan" }
 }
 
 /// Sur un Mac, les binaires officiels utilisent Metal ; la voix et la transcription restent sur le processeur.
@@ -71,12 +76,28 @@ pub fn variant(kind: &str, _h: &Hw) -> &'static str {
     if kind == "voix" || kind == "ecoute" { "cpu" } else { "metal" }
 }
 
-/// Notre moteur fait-il ce travail ici ? Une carte de 5 Go et plus garde la musique pour elle.
-pub fn own(kind: &str, h: &Hw) -> bool {
+/// Les travaux que notre moteur sait faire et qu'un autre peut reprendre : la clé du moteur, le travail, le nom de l'autre.
+pub const OURS: [(&str, &str, &str); 4] = [("llama", "Texte", "llama.cpp"), ("sd", "Images et vidéos", "stable-diffusion.cpp"), ("musique", "Musique et bruitages", "sa3.cpp"), ("ecoute", "Transcription", "whisper.cpp")];
+
+/// L'utilisateur préfère-t-il un autre moteur pour ce travail ?
+pub fn other(s: &Studio, kind: &str) -> bool {
+    lock(&s.0.settings).others.iter().any(|k| k == kind)
+}
+
+/// Installe l'autre moteur dès qu'il est choisi, pour ne pas l'attendre au moment de s'en servir.
+pub fn fetch(s: &Studio, kind: &'static str, name: &str, h: Hw) {
+    if find(kind).is_none() {
+        s.start(&format!("moteur-{kind}"), name, move |t| install(t, kind, &h).map(|_| String::new()));
+    }
+}
+
+/// Notre moteur fait-il ce travail ici ? Une carte de 5 Go et plus garde la musique, les images et les vidéos pour elle.
+pub fn own(s: &Studio, kind: &str, h: &Hw) -> bool {
     cstudio::ear::cpu_ok()
+        && !other(s, kind)
         && match kind {
-            "ecoute" => true,
-            "musique" => h.best_gpu().is_none_or(|g| g.vram < 5 << 30),
+            "ecoute" | "chansons" | "parole" => true,
+            "musique" | "sd" => h.best_gpu().is_none_or(|g| g.vram < 5 << 30),
             _ => false,
         }
 }
@@ -270,6 +291,7 @@ fn get(t: &Ticket, kind: &str, v: &str) -> Result<(), String> {
         "llama" => ("llama-server.exe", &["--list-devices"]),
         "sd" => ("sd-cli.exe", &["--list-devices"]),
         "musique" => ("sa3-server.exe", &["--version"]),
+        "chant" => ("audiocpp_cli.exe", &["--help"]),
         "voix" => ("sherpa-onnx-offline-tts.exe", &["--help"]),
         _ => ("whisper-cli.exe", &["--help"]),
     };

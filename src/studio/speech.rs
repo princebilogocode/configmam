@@ -5,8 +5,11 @@
 
 use super::chat::Live;
 use super::media::{self, Kind};
+use super::reader::{How, Reader};
 use super::voice::{self, Player};
 use super::*;
+use cstudio::script;
+use cstudio::speak::RATE;
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::AtomicU32;
 
@@ -146,16 +149,18 @@ fn converse(s: &Studio, ear: &str, tongue: &str, live: &Mutex<Live>, stop: &Atom
                     if say.is_empty() {
                         continue;
                     }
-                    let (rate, pcm) = tongue.say(&say)?;
-                    if out.is_none() {
-                        out = Some(Player::open(rate).ok_or("Aucune sortie son disponible.")?);
-                        lock(shared).delay = Some(end.elapsed().as_secs_f32());
-                        step(Step::Speaking);
-                    }
-                    if let Some(o) = &mut out {
-                        // Par quarts de seconde : couper la parole prend effet tout de suite.
-                        pcm.chunks(rate as usize / 4).for_each(|c| o.push(c.to_vec()));
-                    }
+                    tongue.say(&say, &mut |rate, pcm| {
+                        if out.is_none() {
+                            out = Some(Player::open(rate).ok_or("Aucune sortie son disponible.")?);
+                            lock(shared).delay = Some(end.elapsed().as_secs_f32());
+                            step(Step::Speaking);
+                        }
+                        if let Some(o) = &mut out {
+                            // Par quarts de seconde : couper la parole prend effet tout de suite.
+                            pcm.chunks(rate as usize / 4).for_each(|c| o.push(c.to_vec()));
+                        }
+                        Ok(!stop.load(Relaxed) && !skip.load(Relaxed))
+                    })?;
                 }
                 None if done => break,
                 None => std::thread::sleep(Duration::from_millis(20)),
@@ -246,7 +251,7 @@ enum Core {
 }
 impl Ear {
     fn open(s: &Studio, model: &str, tongue: &str) -> Result<Ear, String> {
-        let missing = "Installe d'abord un modèle Whisper, dans l'onglet Sons.";
+        let missing = "Installe d'abord un modèle Whisper, dans l'onglet Voix.";
         let at = s.has(model).ok_or(missing)?;
         let a = media::asset(model).ok_or(missing)?;
         let core = if cstudio::ear::cpu_ok() {
@@ -311,15 +316,54 @@ fn language(tongue: &str) -> &str {
 
 // ---------------------------------------------------------------- parler
 
-/// La voix de synthèse, chargée une fois et gardée prête.
-struct Tongue {
+/// La voix qui répond : la nôtre, qui parle dès les premiers mots, ou une voix légère.
+enum Tongue {
+    Natural(Reader, How),
+    Light(Light),
+}
+impl Tongue {
+    fn open(s: &Studio, id: &str) -> Result<Tongue, String> {
+        if media::asset(id).is_some() {
+            return Light::open(s, id).map(Tongue::Light);
+        }
+        let g = s.settings();
+        Ok(Tongue::Natural(Reader::open(s, id)?, How { speed: g.pace, tone: g.tone, ..Default::default() }))
+    }
+    /// Dit un texte. `out` reçoit le son au fur et à mesure et rend faux pour couper la parole.
+    fn say(&mut self, text: &str, out: &mut dyn FnMut(u32, Vec<i16>) -> Result<bool, String>) -> Result<(), String> {
+        let (r, how) = match self {
+            Tongue::Light(l) => return l.say(text).and_then(|(rate, x)| out(rate, x)).map(|_| ()),
+            Tongue::Natural(r, how) => (r, how),
+        };
+        for p in script::pieces(text) {
+            let mut state = Ok(true);
+            let mut give = |x: Vec<i16>| {
+                state = out(RATE as u32, x);
+                matches!(state, Ok(true))
+            };
+            let said = r.say(&p, how, &mut |x| give(voice::pcm(x)));
+            if said.is_ok() {
+                give(vec![0; (p.pause * RATE as f32) as usize]);
+            }
+            // Une parole coupée n'est pas une erreur.
+            if !state? {
+                return Ok(());
+            }
+            said?;
+        }
+        Ok(())
+    }
+}
+
+/// Une voix légère, chargée une fois et gardée prête.
+struct Light {
     child: Child,
     to: ChildStdin,
     from: BufReader<ChildStdout>,
 }
-impl Tongue {
-    fn open(s: &Studio, id: &str) -> Result<Tongue, String> {
-        let missing = "Installe d'abord une voix, dans l'onglet Sons.";
+impl Light {
+    fn open(s: &Studio, id: &str) -> Result<Light, String> {
+        let missing = "Installe d'abord une voix, dans l'onglet Voix.";
         let at = s.has(id).ok_or(missing)?;
         let dll = engines::exe("voix", "sherpa-onnx-c-api.dll").ok_or(missing)?;
         let a = media::asset(id).filter(|a| a.kind == Kind::Voice).ok_or(missing)?.args(&at);
@@ -328,7 +372,7 @@ impl Tongue {
         let mut c = win::hidden(std::env::current_exe().map_err(|e| e.to_string())?);
         let mut child = c.arg("--cstudio-voix").arg(&ask).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
         let (to, from) = (child.stdin.take().ok_or("voix muette")?, BufReader::new(child.stdout.take().ok_or("voix muette")?));
-        Ok(Tongue { child, to, from })
+        Ok(Light { child, to, from })
     }
     fn say(&mut self, text: &str) -> Result<(u32, Vec<i16>), String> {
         let gone = |_| "La voix de synthèse s'est arrêtée.".to_string();
@@ -341,7 +385,7 @@ impl Tongue {
         Ok((rate.max(8000), b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()))
     }
 }
-impl Drop for Tongue {
+impl Drop for Light {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

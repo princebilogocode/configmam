@@ -279,6 +279,16 @@ fn parse_files(body: &str) -> Result<Vec<Quant>, String> {
     Ok(out)
 }
 
+/// Tous les fichiers d'un dépôt, avec leur empreinte.
+pub fn raw_files(id: &str) -> Result<Vec<File>, String> {
+    if !id_ok(id) {
+        return Err("Nom de modèle invalide.".into());
+    }
+    let (body, _) = https_get(HOST, &format!("/api/models/{id}/tree/main?recursive=true"))?;
+    let v: Vec<ApiFile> = serde_json::from_str(&body).map_err(|_| "Réponse inattendue de Hugging Face.".to_owned())?;
+    Ok(v.into_iter().map(File::from).collect())
+}
+
 pub fn files(id: &str) -> Result<Vec<Quant>, String> {
     if !id_ok(id) {
         return Err("Nom de modèle invalide.".into());

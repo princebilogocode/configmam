@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::studio::install::{self, CSTUDIO, Item, NAMES};
-use crate::studio::media::{self, ASSETS, Asset, Kind, Paint};
+use crate::studio::media::{self, Asset, Kind, Paint};
 use crate::studio::{self, State, Studio, chat, connect, docs, engines, speech, video};
 use chat::{Join, Live, Msg, Talk};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ pub enum View {
     Image,
     Video,
     Voice,
+    Music,
     Models,
     Connect,
     Settings,
@@ -68,6 +69,7 @@ pub struct Desk {
     // sons
     pub own: super::voice_page::VoiceDesk,
     pub music: super::music_page::MusicDesk,
+    pub song: super::song_page::SongDesk,
     listen: String,
     pics: std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<TextureHandle>)>,
     /// Destinations cochées pour le modèle dont le menu est ouvert.
@@ -115,6 +117,7 @@ impl Desk {
             film: (Instant::now(), video::current()),
             own: Default::default(),
             music: Default::default(),
+            song: Default::default(),
             listen: String::new(),
             pics: Default::default(),
             dest: Default::default(),
@@ -185,6 +188,11 @@ impl Desk {
     }
 }
 
+/// Le modèle de la discussion ouverte, s'il y en a un.
+pub fn chosen_model(d: &Desk) -> Option<String> {
+    let list = lock(&d.studio.0.models).clone();
+    Some(d.model(&list)).filter(|m| !m.is_empty())
+}
 fn open_path(p: &Path) {
     let _ = crate::win::open(&p.to_string_lossy(), "", false);
 }
@@ -316,6 +324,7 @@ impl App {
         for f in dropped.into_iter().map(|f| f.path().to_owned()).chain(self.desk.chosen()).filter(|f| f.is_file()) {
             match self.desk.view {
                 View::Voice => self.take_sound(f),
+                View::Music => self.take_tune(f),
                 View::Image if docs::is_image(&f) => self.desk.from = Some(f),
                 View::Video if docs::is_image(&f) => self.desk.opening = Some(f),
                 _ => {
@@ -326,7 +335,7 @@ impl App {
         }
         title(ui, "CStudio", "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet.");
         ui.horizontal(|ui| {
-            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Voice, "Sons"), (View::Models, "Modèles"), (View::Connect, "Connexions"), (View::Settings, "Réglages")]);
+            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Music, "Musique"), (View::Voice, "Voix"), (View::Models, "Modèles"), (View::Connect, "Connexions"), (View::Settings, "Réglages")]);
         });
         ui.add_space(8.0);
         self.setup_card(ui, h);
@@ -339,6 +348,7 @@ impl App {
                         View::Image => self.image_view(ui, h),
                         View::Video => self.video_view(ui, h),
                         View::Voice => self.voice_view(ui, h),
+                        View::Music => self.song_view(ui, h),
                         View::Models => self.studio_models(ui, h),
                         View::Settings => self.settings_view(ui),
                         _ => self.connect_view(ui),
@@ -685,12 +695,15 @@ impl App {
         let ears = [self.desk.listen.clone(), "whisper-small".into(), "whisper-base".into(), self.listener()];
         let ear = ears.into_iter().find(|x| s.has(x).is_some());
         let set = s.settings().voice;
-        let tongue = media::asset(&set).filter(|a| a.kind == Kind::Voice && s.has(a.id).is_some()).or_else(|| ASSETS.iter().find(|a| a.kind == Kind::Voice && a.files[0].0.starts_with("vits-piper") && s.has(a.id).is_some()));
+        // Une voix imitée sans la voix naturelle répondrait trop lentement.
+        let natural = s.has(crate::studio::reader::MODEL).is_some();
+        let list: Vec<String> = crate::studio::voice::choices(&s).into_iter().map(|v| v.0).filter(|id| natural || media::asset(id).is_some()).collect();
+        let tongue = list.iter().find(|id| **id == set).or(list.first()).cloned();
         self.desk.errors.clear();
         match (ear, tongue) {
-            (Some(e), Some(t)) => self.desk.speech = Some(speech::Speech::start(&s, model.to_owned(), e, t.id.into(), self.desk.live.clone())),
-            (None, _) => self.desk.errors.push("Pour parler, installe d'abord un modèle Whisper dans l'onglet Sons.".into()),
-            _ => self.desk.errors.push("Pour entendre la réponse, installe d'abord une voix dans l'onglet Sons.".into()),
+            (Some(e), Some(t)) => self.desk.speech = Some(speech::Speech::start(&s, model.to_owned(), e, t, self.desk.live.clone())),
+            (None, _) => self.desk.errors.push("Pour parler, installe d'abord un modèle Whisper dans l'onglet Voix.".into()),
+            _ => self.desk.errors.push("Pour entendre la réponse, installe d'abord une voix dans l'onglet Voix.".into()),
         }
     }
 
@@ -822,8 +835,7 @@ impl App {
         let p = pal(ui);
         let s = self.desk.studio.clone();
         let have = lock(&s.0.assets).clone();
-        let usable: Vec<(String, String)> = ASSETS
-            .iter()
+        let usable: Vec<(String, String)> = media::all()
             .filter(|a| a.kind == Kind::Image && have.contains_key(a.id))
             .map(|a| (a.id.to_owned(), a.name.to_owned()))
             .chain(have.keys().filter_map(|k| Some((k.clone(), k.strip_prefix("perso:")?.to_owned()))))
@@ -884,7 +896,7 @@ impl App {
                         let b = Button::new(RichText::new("Créer l'image").color(p.bg)).fill(if ok { p.brand } else { p.dim });
                         if ui.add_enabled(ok, b).clicked() {
                             let seed = self.desk.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64 & 0x7FFF_FFFF));
-                            media::paint(&s, Paint { model: model.clone(), prompt: self.desk.prompt.trim().to_owned(), size: self.desk.size, steps, seed, from: self.desk.from.clone(), strength: self.desk.strength });
+                            media::paint(&s, Paint { model: model.clone(), prompt: self.desk.prompt.trim().to_owned(), size: self.desk.size, steps, seed, from: self.desk.from.clone(), strength: self.desk.strength }, h.clone());
                         }
                     });
                 });
@@ -936,22 +948,22 @@ impl App {
     fn video_view(&mut self, ui: &mut Ui, h: &Hw) {
         let p = pal(ui);
         let s = self.desk.studio.clone();
-        let usable: Vec<&'static video::Recipe> = video::RECIPES.iter().filter(|r| s.has(r.asset).is_some()).collect();
+        let usable: Vec<(&'static Asset, &'static video::Recipe)> = media::all().filter(|a| a.kind == Kind::Video && s.has(a.id).is_some()).filter_map(|a| Some((a, video::recipe(a.id)?))).collect();
         let running = s.running("video");
         if self.desk.film.0.elapsed() > Duration::from_secs(1) {
             self.desk.film = (Instant::now(), video::current());
         }
-        if let Some(r) = usable.iter().find(|r| r.asset == self.desk.clip).or(usable.first()).copied() {
+        if let Some((a, r)) = usable.iter().find(|x| x.0.id == self.desk.clip).or(usable.first()).copied() {
             if !r.sizes.iter().any(|x| x.0 == self.desk.shape) {
                 self.desk.shape = r.sizes[0].0;
             }
             card(ui, |ui| {
                 ui.add(TextEdit::multiline(&mut self.desk.scene).desired_rows(3).desired_width(f32::INFINITY).hint_text(RichText::new("Décris la scène : le sujet, ce qu'il fait, le décor, la lumière, le mouvement de la caméra.").color(p.dim)));
                 ui.horizontal_wrapped(|ui| {
-                    ComboBox::from_id_salt("video").selected_text(media::asset(r.asset).map_or("", |a| a.name)).width(190.0).show_ui(ui, |ui| {
-                        for x in &usable {
-                            if ui.selectable_label(x.asset == r.asset, media::asset(x.asset).map_or("", |a| a.name)).clicked() {
-                                self.desk.clip = x.asset.into();
+                    ComboBox::from_id_salt("video").selected_text(a.name).width(190.0).show_ui(ui, |ui| {
+                        for (v, x) in &usable {
+                            if ui.selectable_label(v.id == a.id, v.name).clicked() {
+                                self.desk.clip = v.id.into();
                                 self.desk.shape = x.sizes[0].0; // le format conseillé pour ce modèle
                             }
                         }
@@ -1000,7 +1012,7 @@ impl App {
                         if ui.add_enabled(ok, b).clicked() {
                             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64 % 1_000_000_000);
                             let from = self.desk.opening.clone().filter(|_| r.starts_from_image);
-                            let f = video::Film::new(r.asset, self.desk.scene.trim(), self.desk.shape, self.desk.secs * r.fps + 1, seed, from);
+                            let f = video::Film::new(a.id, self.desk.scene.trim(), self.desk.shape, self.desk.secs * r.fps + 1, seed, from);
                             self.start_film(Some(f), h);
                         }
                     });
@@ -1093,14 +1105,14 @@ impl App {
         });
     }
 
-    fn asset_card(&mut self, ui: &mut Ui, h: &Hw, kind: Kind, name: &str) {
+    pub fn asset_card(&mut self, ui: &mut Ui, h: &Hw, kind: Kind, name: &str) {
         let p = pal(ui);
         let b = Budget::new(h, 0);
         let s = self.desk.studio.clone();
         card(ui, |ui| {
             ui.label(RichText::new(name).font(semi(15.0)));
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut v: Vec<(&'static Asset, Level)> = ASSETS.iter().filter(|a| a.kind == kind).map(|a| (a, a.level(&b))).collect();
+            let mut v: Vec<(&'static Asset, Level)> = media::all().filter(|a| a.kind == kind).map(|a| (a, a.level(&b))).collect();
             v.sort_by_key(|x| x.1 == Level::No);
             for (a, l) in v {
                 let here = s.has(a.id).is_some();
@@ -1164,16 +1176,15 @@ impl App {
         if s.has(&self.desk.listen).is_some() {
             return self.desk.listen.clone();
         }
-        ASSETS.iter().rev().find(|a| a.kind == Kind::Listen && s.has(a.id).is_some()).map_or(String::new(), |a| a.id.into())
+        media::all().rev().find(|a| a.kind == Kind::Listen && s.has(a.id).is_some()).map_or(String::new(), |a| a.id.into())
     }
 
     fn voice_view(&mut self, ui: &mut Ui, h: &Hw) {
         let p = pal(ui);
         let s = self.desk.studio.clone();
-        let of = |k: Kind| ASSETS.iter().filter(|a| a.kind == k && s.has(a.id).is_some()).collect::<Vec<_>>();
+        let of = |k: Kind| media::all().filter(|a| a.kind == k && s.has(a.id).is_some()).collect::<Vec<_>>();
         self.read_card(ui);
         self.own_card(ui);
-        self.music_card(ui, h);
         let ears = of(Kind::Listen);
         if !ears.is_empty() {
             let cur = self.listener();
@@ -1212,11 +1223,9 @@ impl App {
             ui.add_space(4.0);
         }
         self.clean_card(ui);
-        self.asset_card(ui, h, Kind::Voice, "Voix");
+        self.asset_card(ui, h, Kind::Read, "Voix naturelle");
+        self.asset_card(ui, h, Kind::Voice, "Voix légères");
         self.asset_card(ui, h, Kind::Clone, "Voix imitée");
-        self.asset_card(ui, h, Kind::Music, "Musique et bruitages");
-        super::models_page::music_terms(ui);
-        ui.add_space(4.0);
         self.asset_card(ui, h, Kind::Listen, "Transcription");
         self.asset_card(ui, h, Kind::Clean, "Nettoyage");
     }

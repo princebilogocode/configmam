@@ -10,9 +10,9 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 /// Colonnes d'un panneau, lignes traitées ensemble, profondeur d'un paquet, et lignes de poids dépliées à la fois.
-const NR: usize = 16;
+pub(crate) const NR: usize = 16;
 const MR: usize = 6;
-const KC: usize = 256;
+pub(crate) const KC: usize = 256;
 const GROUP: usize = 64;
 
 /// La matrice de droite : `outs` lignes de `ins` valeurs.
@@ -44,6 +44,11 @@ pub fn ready(data: &[f32], row: usize, col: usize, ins: usize, outs: usize, out:
 pub fn ready_len(ins: usize, outs: usize) -> usize {
     ins * outs.next_multiple_of(NR)
 }
+/// Où [`ready`] met les `NR` valeurs de l'entrée `k`, pour le panneau `p`.
+pub fn ready_at(k: usize, p: usize, ins: usize, outs: usize) -> usize {
+    let k0 = k / KC * KC;
+    k0 * outs.next_multiple_of(NR) + (p * KC.min(ins - k0) + k - k0) * NR
+}
 
 thread_local!(static ROOM: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) });
 
@@ -52,6 +57,15 @@ thread_local!(static ROOM: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new(
 /// `x` contient `t` lignes de `ins` valeurs tous les `ldx` ; `out` a la place de `t` lignes tous les `ldo`, et aucun
 /// autre fil n'écrit ces cases. Avec `Right::Ready`, `rows` couvre toute la matrice.
 pub unsafe fn block(x: *const f32, ldx: usize, t: usize, w: Right, ins: usize, rows: Range<usize>, out: *mut f32, ldo: usize) {
+    // SAFETY: mêmes conditions.
+    unsafe { block_on(x, ldx, t, w, ins, rows, out, ldo, false) }
+}
+
+/// Comme [`block`] ; avec `more`, le produit s'ajoute à ce que `out` contient.
+/// # Safety
+/// Voir [`block`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn block_on(x: *const f32, ldx: usize, t: usize, w: Right, ins: usize, rows: Range<usize>, out: *mut f32, ldo: usize, more: bool) {
     match w {
         Right::Floats { data, row, col } => assert!(rows.is_empty() || ins == 0 || (rows.end - 1) * row + (ins - 1) * col < data.len()),
         Right::Packed { ty, data } => assert!(rows.end * ty.row_bytes(ins) <= data.len()),
@@ -112,13 +126,13 @@ pub unsafe fn block(x: *const f32, ldx: usize, t: usize, w: Right, ins: usize, r
                                 _ => pack.as_ptr().add(p * NR * KC),
                             };
                             if wide == NR {
-                                kernel(m, kc, x, ldx, w, o, ldo, k0 > 0);
+                                kernel(m, kc, x, ldx, w, o, ldo, more || k0 > 0);
                             } else {
                                 let mut tmp = [0f32; MR * NR];
-                                if k0 > 0 {
+                                if more || k0 > 0 {
                                     (0..m).for_each(|l| std::ptr::copy_nonoverlapping(o.add(l * ldo), tmp.as_mut_ptr().add(l * NR), wide));
                                 }
-                                kernel(m, kc, x, ldx, w, tmp.as_mut_ptr(), NR, k0 > 0);
+                                kernel(m, kc, x, ldx, w, tmp.as_mut_ptr(), NR, more || k0 > 0);
                                 (0..m).for_each(|l| std::ptr::copy_nonoverlapping(tmp.as_ptr().add(l * NR), o.add(l * ldo), wide));
                             }
                         }

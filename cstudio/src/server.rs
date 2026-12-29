@@ -336,7 +336,8 @@ impl Server {
     fn start(&self, m: &Found, sees: bool) -> Result<Runner, String> {
         let (how, card) = compute();
         // Notre moteur calcule ces modèles sur le processeur, plus vite que llama.cpp sur une petite carte.
-        let theirs = |exe: &Path| !m.ours || m.both && (sees && m.mmproj.is_some() || card && (how == "gpu" || how != "cpu" && strong(&devices(exe))));
+        let first = std::env::var("CSTUDIO_MOTEUR").is_ok_and(|v| v == "llama.cpp");
+        let theirs = |exe: &Path| !m.ours || m.both && (first || sees && m.mmproj.is_some() || card && (how == "gpu" || how != "cpu" && strong(&devices(exe))));
         if let Some(exe) = self.cfg.llama.as_ref().filter(|e| theirs(e)) {
             let place = if how == "cpu" || !card { vec!["--device".into(), "none".into()] } else { placement(&devices(exe), m.mmproj.is_some(), how == "gpu") };
             let r = self.start_llama(exe, m, &place);

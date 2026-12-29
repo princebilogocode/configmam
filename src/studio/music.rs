@@ -59,14 +59,17 @@ fn unpack(b: &[u8]) -> Option<(String, String, Score)> {
 /// Écrit le son et sa partition.
 fn save(to: &Path, sound: &[i16], model: &str, prompt: &str, score: &Score) -> std::io::Result<()> {
     let mut b = voice::wav_of(sound, RATE, 2, None);
-    let part = pack(model, prompt, score);
-    b.extend(TAG);
+    attach(&mut b, TAG, &pack(model, prompt, score));
+    write(to, &b)
+}
+/// Ajoute à un fichier WAV une section que les lecteurs ignorent.
+pub fn attach(b: &mut Vec<u8>, tag: &[u8; 4], part: &[u8]) {
+    b.extend(tag);
     b.extend((part.len() as u32).to_le_bytes());
-    b.extend(&part);
+    b.extend(part);
     b.resize(b.len().next_multiple_of(2), 0);
     let size = (b.len() - 8) as u32;
     b[4..8].copy_from_slice(&size.to_le_bytes());
-    write(to, &b)
 }
 
 /// Relit un morceau de CStudio. `None` si ce fichier ne peut pas être prolongé.

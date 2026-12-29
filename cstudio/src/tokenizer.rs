@@ -24,7 +24,7 @@ pub struct Tokenizer {
 }
 
 /// Table GPT-2 : octet -> caractère affichable.
-fn byte_char(b: u8) -> char {
+pub(crate) fn byte_char(b: u8) -> char {
     match b {
         b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => b as char,
         0..=32 => char::from_u32(256 + b as u32).unwrap(),
@@ -130,6 +130,12 @@ impl Tokenizer {
             spm,
             eos,
         })
+    }
+
+    /// Pour un vocabulaire de la famille Qwen qui ne le dit pas : chaque chiffre est un mot.
+    pub(crate) fn one_digit(mut self) -> Tokenizer {
+        self.digits = 1;
+        self
     }
 
     pub fn vocab(&self) -> usize {

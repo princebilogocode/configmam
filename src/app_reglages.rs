@@ -81,6 +81,7 @@ impl App {
         self.models_settings(ui, &mut g);
         self.answers_settings(ui, &mut g);
         self.compute_settings(ui, &mut g);
+        self.engine_settings(ui, &mut g);
         self.creation_settings(ui, &mut g);
         self.history_settings(ui, &mut g);
         self.server_settings(ui, &mut g);
@@ -233,6 +234,36 @@ impl App {
         ui.add_space(4.0);
     }
 
+    /// Notre moteur ou un autre, travail par travail.
+    fn engine_settings(&mut self, ui: &mut Ui, g: &mut Settings) {
+        let s = self.desk.studio.clone();
+        card(ui, |ui| {
+            head(ui, "Moteurs", "CStudio calcule avec son propre moteur quand il sait le faire. Un autre peut mieux convenir à ta machine.", g, |g, d| g.others = d.others);
+            for (kind, work, name) in studio::engines::OURS {
+                let sub = match kind {
+                    "llama" => "Concerne Bonsai 2. Les très gros modèles répartis sur le disque restent sur CStudio, seul à savoir les lire, et les autres passent déjà par llama.cpp.",
+                    "musique" => "sa3.cpp s'arrête à deux minutes et ne prolonge pas un morceau : CStudio reprend la main dans ces cas.",
+                    "sd" => "Concerne Stable Diffusion 1.5, dont DreamShaper 8, et Wan 2.2 5B. Les autres modèles passent déjà par stable-diffusion.cpp.",
+                    _ => "whisper.cpp lit les mêmes modèles.",
+                };
+                let mut other = g.others.iter().any(|k| k == kind);
+                let was = other;
+                set(ui, work, sub, 260.0, |ui| pick(ui, &mut other, &[(false, "CStudio"), (true, name)]));
+                if other != was {
+                    g.others.retain(|k| k != kind);
+                    if other {
+                        g.others.push(kind.into());
+                        if let Some(h) = self.hw.get() {
+                            studio::engines::fetch(&s, kind, name, h.clone());
+                        }
+                    }
+                }
+                self.job_line(ui, &format!("moteur-{kind}"));
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     fn creation_settings(&mut self, ui: &mut Ui, g: &mut Settings) {
         let p = pal(ui);
         let s = self.desk.studio.clone();
@@ -240,12 +271,10 @@ impl App {
         card(ui, |ui| {
             head(ui, "Images, vidéos et sons", "", g, |g, d| (g.out_images, g.out_videos, g.out_sounds) = (d.out_images, d.out_videos, d.out_sounds));
             let own = have.keys().filter_map(|k| Some((k.clone(), k.strip_prefix("perso:")?.to_owned())));
-            let of = |k: Kind| ASSETS.iter().filter(move |a| a.kind == k).filter(|a| have.contains_key(a.id)).map(|a| (a.id.to_owned(), a.name.to_owned()));
+            let of = |k: Kind| media::all().filter(move |a| a.kind == k).filter(|a| have.contains_key(a.id)).map(|a| (a.id.to_owned(), a.name.to_owned()));
             let images: Vec<_> = of(Kind::Image).chain(own).collect();
-            let mine = studio::voice::list().into_iter().map(|o| (o.id, o.name));
-            let voices: Vec<_> = if have.contains_key(studio::voice::MODEL) { mine.collect() } else { vec![] };
-            let voices: Vec<_> = voices.into_iter().chain(of(Kind::Voice)).collect();
-            for (name, sub, v, list) in [("Modèle d'images", "Celui que l'onglet Images propose d'abord.", &mut g.image, images), ("Voix", "Celle qui lit tes textes dans l'onglet Sons.", &mut g.voice, voices)] {
+            let voices: Vec<_> = studio::voice::choices(&s).into_iter().map(|(id, name, _)| (id, name)).collect();
+            for (name, sub, v, list) in [("Modèle d'images", "Celui que l'onglet Images propose d'abord.", &mut g.image, images), ("Voix", "Celle qui lit tes textes dans l'onglet Voix, et répond quand tu parles avec CStudio.", &mut g.voice, voices)] {
                 set(ui, name, sub, 300.0, |ui| {
                     let Some(now) = list.iter().find(|x| x.0 == *v).or(list.first()).cloned() else {
                         small(ui, "Rien d'installé", p.dim);

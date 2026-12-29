@@ -353,6 +353,26 @@ pub fn add_mul(a: &mut [f32], b: &[f32], c: &[f32]) {
     unsafe { go(a, b, c) }
 }
 
+/// `x += sin²(a x) b`, la non-linéarité des décodeurs de son.
+pub fn snake(x: &mut [f32], a: &[f32], b: &[f32]) {
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+    unsafe fn go(x: &mut [f32], a: &[f32], b: &[f32]) {
+        for ((x, a), b) in x.iter_mut().zip(a).zip(b) {
+            // sin² se répète tous les π : on se ramène entre -π/2 et π/2.
+            let u = *x * a;
+            let k = (u * std::f32::consts::FRAC_1_PI).round_ties_even();
+            let u = k.mul_add(8.742_278e-8, k.mul_add(-3.141_592_7, u));
+            let s = u * u;
+            let p = s.mul_add(-2.388_985_9e-8, 2.752_556_2e-6);
+            let p = p.mul_add(s, -1.984_087_4e-4).mul_add(s, 8.333_331e-3).mul_add(s, -1.666_666_7e-1);
+            let v = (p * s).mul_add(u, u);
+            *x += v * v * b;
+        }
+    }
+    // SAFETY: AVX2 et FMA vérifiés au chargement du modèle.
+    unsafe { go(x, a, b) }
+}
+
 /// `a += k b`
 pub fn add_scaled(a: &mut [f32], k: f32, b: &[f32]) {
     #[cfg(target_arch = "x86_64")]
@@ -454,6 +474,18 @@ pub fn mul_all(pool: &Pool, mats: &[Mat], x: &[f32], outs: &mut [&mut [f32]], tm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snake_matches_std() {
+        let x: Vec<f32> = (0..4000).map(|i| i as f32 * 0.037 - 74.0).collect();
+        let (a, b) = (vec![1.7; x.len()], vec![0.6; x.len()]);
+        let mut y = x.clone();
+        snake(&mut y, &a, &b);
+        for (x, y) in x.iter().zip(&y) {
+            let want = x + (1.7 * x).sin().powi(2) * 0.6;
+            assert!((y - want).abs() < 2e-5, "{x} : {y}, attendu {want}");
+        }
+    }
 
     #[test]
     fn vector_functions_match_std() {

@@ -3,7 +3,7 @@ members = ["cstudio"]
 
 [package]
 name = "configmam"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 description = "Configuration de la machine, IA locales compatibles et ressources en temps réel"
 
@@ -14,6 +14,8 @@ serde_json = "1"
 cstudio = { path = "cstudio" }
 
 [target.'cfg(windows)'.dependencies]
+# Écriture des PNG : déjà compilé avec l'interface.
+image = { version = "0.25", default-features = false, features = ["png"] }
 nvml-wrapper = "0.13"
 wmi = "0.18"
 windows-registry = "0.6"

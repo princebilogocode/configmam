@@ -5,6 +5,7 @@ use crate::ai::{Spec, Suits};
 use crate::hf::{self, Quant, Query, Repo};
 use crate::setup::{self, Step};
 use crate::studio::install::{self, Item};
+use crate::studio::hub::{self, Offer};
 use crate::studio::media::{self, ASSETS, Asset, Kind};
 use crate::studio::State;
 use super::studio_page::View;
@@ -24,6 +25,8 @@ pub struct Hub {
     loading: bool,
     error: Option<String>,
     files: HashMap<String, Option<Result<Vec<Quant>, String>>>,
+    /// Ce que contiennent les dépôts d'images, de vidéos et de sons ouverts.
+    offers: HashMap<String, Option<Result<Vec<Offer>, String>>>,
 }
 
 type Rows = Vec<(&'static Model, Fit)>;
@@ -131,7 +134,9 @@ fn task_fr(t: &str) -> &str {
         "image-to-image" => "retouche d'images",
         "text-to-video" | "image-to-video" => "vidéo",
         "automatic-speech-recognition" => "transcription",
-        "text-to-speech" | "text-to-audio" => "voix",
+        "text-to-speech" => "voix",
+        "text-to-audio" => "musique et sons",
+        "audio-to-audio" => "transformation du son",
         "feature-extraction" | "sentence-similarity" => "recherche",
         "" => "type non précisé",
         x => x,
@@ -464,6 +469,7 @@ impl App {
             self.desk.view = match a.kind {
                 Kind::Image => View::Image,
                 Kind::Video => View::Video,
+                Kind::Music | Kind::Song => View::Music,
                 _ => View::Voice,
             };
             self.page = Page::Studio;
@@ -482,20 +488,28 @@ impl App {
             ui.add_space(10.0);
             segmented(ui, &mut self.hub_query.task, &[
                 ("", "Tous"), ("text-generation", "Texte"), ("image-text-to-text", "Vision"), ("text-to-image", "Image"),
-                ("text-to-speech", "Voix"),
+                ("text-to-video", "Vidéo"), ("text-to-speech", "Voix"), ("text-to-audio", "Musique"), ("automatic-speech-recognition", "Transcription"),
             ]);
         });
+        // Les modèles d'images et de sons ne sont pas tous en GGUF, et n'ont pas de longueur de conversation.
+        let media = hub::is_media(self.hub_query.task);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.hub_query.free, "Abliterated");
+            if media {
+                return;
+            }
             ui.checkbox(&mut self.hub_query.gguf, "Prêts à lancer (GGUF)").on_hover_text(
                 "Le format que lisent Ollama, LM Studio, Jan et Strata. Décoche pour voir toute la base, y compris les modèles à convertir.",
             );
         });
-        self.context_choice(ui);
+        if !media {
+            self.context_choice(ui);
+        }
 
         // Une recherche part quand la saisie s'arrête un instant.
         let mut want = self.hub_query.clone();
         want.text = self.model_search.trim().to_owned();
+        want.gguf &= !media;
         if self.hub_typing.0 != want.text {
             self.hub_typing = (want.text.clone(), Instant::now());
         }
@@ -512,7 +526,7 @@ impl App {
                 g.next = None;
             }
             self.hub_open = None;
-            self.hub_fetch(ui.ctx(), want, None);
+            self.hub_fetch(ui.ctx(), want.clone(), None);
         }
 
         let (repos, next, loading, error) = {
@@ -520,10 +534,25 @@ impl App {
             (g.repos.clone(), g.next.clone(), g.loading, g.error.clone())
         };
         ui.spacing_mut().item_spacing.y = 0.0;
+        // D'abord ceux que CStudio connaît déjà : un clic suffit, et tout ce qu'il faut vient avec.
+        let words = want.text.to_lowercase();
+        let known: Vec<_> = hub::starters(want.task).filter(|a| format!("{} {}", a.name, a.what).to_lowercase().contains(&words)).map(|a| (a, a.level(b))).filter(|x| !self.hide || x.1 > Level::No).collect();
+        if !known.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Prêts à installer").font(semi(14.0)).color(p.ok));
+            ui.add_space(6.0);
+            for (a, l) in &known {
+                self.asset_line(ui, a, *l);
+            }
+            ui.add_space(14.0);
+            ui.label(RichText::new("Dans Hugging Face").font(semi(14.0)));
+            ui.add_space(6.0);
+        }
         let mut shown = 0;
         for r in &repos {
             let mut small = "";
-            let fit = r.params.map(|(t, a)| {
+            let media = hub::is_media(&r.task);
+            let fit = r.params.filter(|_| !media).map(|(t, a)| {
                 let uses = if r.gguf { ai::CHAT } else { ai::OTHER };
                 let at = |k: f32| ai::estimate(&Spec { params: t, active: a, size: t * k, uses, min_vram: 0.0, overhead: 0.4 }, b, self.ctx_k);
                 // Compression courante : environ 0,6 octet par paramètre. Sinon la plus forte encore correcte.
@@ -548,23 +577,24 @@ impl App {
                 sub
             };
             let fit = fit.filter(|_| r.gguf);
+            let opens = r.gguf || media;
             let open = self.hub_open.as_deref() == Some(&r.id);
-            let (resp, br) = line(ui, &Line { name: &r.id, sub: &sub, fit: fit.as_ref(), min_vram: 0.0, note: "", unknown: r.gguf }, Sense::click());
+            let (resp, br) = line(ui, &Line { name: &r.id, sub: &sub, fit: fit.as_ref(), min_vram: 0.0, note: "", unknown: r.gguf && !media }, Sense::click());
             let mut toggle = resp.clicked();
             if let Some(br) = br {
                 let mut u = ui.new_child(UiBuilder::new().id_salt(&r.id).max_rect(br));
-                if r.gguf {
+                if opens {
                     toggle |= u.add_sized(br.size(), Button::new(RichText::new(if open { "Refermer" } else { "Voir les versions" }).size(12.5))).clicked();
                 } else if u.add_sized(br.size(), Button::new(RichText::new("Ouvrir la page").size(12.5))).clicked() {
                     toggle = false;
                     ui.ctx().open_url(OpenUrl::new_tab(format!("https://huggingface.co/{}", r.id)));
                 }
             }
-            if toggle && r.gguf {
+            if toggle && opens {
                 self.hub_open = (!open).then(|| r.id.clone());
             }
             if self.hub_open.as_deref() == Some(&r.id) {
-                self.versions(ui, r, b);
+                if media { self.offers(ui, r, b) } else { self.versions(ui, r, b) }
             }
         }
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -619,6 +649,85 @@ impl App {
             drop(g);
             c.request_repaint();
         });
+    }
+
+    /// Ce que contient un dépôt d'images, de vidéos ou de sons, installable d'un clic quand CStudio sait le lancer.
+    fn offers(&mut self, ui: &mut Ui, r: &Repo, b: &Budget) {
+        let p = pal(ui);
+        let hub = self.hub.clone();
+        let state = lock(&hub).offers.get(&r.id).cloned();
+        let page = format!("https://huggingface.co/{}", r.id);
+        Frame::new().fill(p.bg).corner_radius(8).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Le dépôt d'origine d'un modèle du catalogue : sa version prête suffit.
+            let ready = hub::ready(&r.id);
+            for a in &ready {
+                self.asset_line(ui, a, a.level(b));
+            }
+            match state {
+                Some(Some(Err(_))) if !ready.is_empty() => {}
+                _ if r.gated && !ready.is_empty() => {}
+                _ if r.gated => {
+                    ui.label(RichText::new("L'auteur demande un compte Hugging Face pour ce modèle.").color(p.dim));
+                }
+                None => {
+                    lock(&hub).offers.insert(r.id.clone(), None);
+                    let (hub, id, c) = (hub.clone(), r.id.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let f = hub::look(&id);
+                        lock(&hub).offers.insert(id, Some(f));
+                        c.request_repaint();
+                    });
+                    ui.label(RichText::new("Lecture du dépôt").color(p.dim));
+                }
+                Some(None) => {
+                    ui.label(RichText::new("Lecture du dépôt").color(p.dim));
+                }
+                Some(Some(Err(e))) => {
+                    ui.label(RichText::new(e).color(p.bad));
+                    if ui.button("Réessayer").clicked() {
+                        lock(&hub).offers.remove(&r.id);
+                    }
+                }
+                Some(Some(Ok(v))) => {
+                    for o in v.iter() {
+                        if let Ok(m) = &o.model
+                            && !ready.iter().any(|a| a.files[0].3 == m.files[0].3)
+                        {
+                            self.offer_line(ui, m, b);
+                        }
+                    }
+                    // Une seule explication suffit quand rien ne s'installe.
+                    if ready.is_empty() && v.iter().all(|o| o.model.is_err()) {
+                        let why = v.iter().find_map(|o| o.model.as_ref().err()).copied().unwrap_or("Aucun fichier de ce dépôt n'est dans un format que CStudio sait lancer.");
+                        ui.label(RichText::new(why).color(p.dim));
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            if ui.link("Voir la page du modèle").clicked() {
+                ui.ctx().open_url(OpenUrl::new_tab(&page));
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn offer_line(&mut self, ui: &mut Ui, m: &hub::Saved, b: &Budget) {
+        // Le même fichier est peut-être déjà dans le catalogue, ou déjà en cours d'installation.
+        if let Some(a) = media::asset(&m.id).or_else(|| ASSETS.iter().find(|a| a.files[0].3 == m.files[0].3)) {
+            return self.asset_line(ui, a, a.level(b));
+        }
+        let l = media::level(m.kind, m.need, b);
+        let size: u64 = m.files.iter().map(|f| f.2).sum();
+        let more = if m.files.len() > 1 { " en tout" } else { "" };
+        let sub = format!("CStudio, {}, {} à télécharger{more}", m.kind.noun(), mem(size));
+        let fit = Fit { level: l, need: m.need, gpu: 0.0, speed: None, free_up: 0.0, min_vram: false, disk: false };
+        let (_, br) = line(ui, &Line { name: &m.name, sub: &sub, fit: Some(&fit), min_vram: 0.0, note: &m.what, unknown: false }, Sense::hover());
+        let (Some(br), Some(h), true) = (br, self.hw.get(), l > Level::No) else { return };
+        let mut u = ui.new_child(UiBuilder::new().id_salt(&m.id).max_rect(br));
+        if u.add_sized([BTN, 28.0], Button::new(RichText::new("Installer").size(12.5))).on_hover_text(&m.what).clicked() {
+            hub::install(&self.desk.studio, m, h.clone());
+        }
     }
 
     fn versions(&mut self, ui: &mut Ui, r: &Repo, b: &Budget) {

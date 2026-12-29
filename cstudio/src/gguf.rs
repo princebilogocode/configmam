@@ -122,6 +122,10 @@ impl Gguf {
     /// Ouvre un GGUF, et toutes ses parties s'il est découpé (`-00001-of-00003.gguf`).
     pub fn open(path: &Path) -> io::Result<Gguf> {
         let mut g = Gguf { files: vec![], meta: HashMap::new(), tensors: HashMap::new(), meta_end: 0 };
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("safetensors")) {
+            g.add_plain(path)?;
+            return Ok(g);
+        }
         g.add(path)?;
         let n = g.int("split.count").unwrap_or(1);
         if n > 1 {
@@ -138,6 +142,38 @@ impl Gguf {
             g.add(&side)?;
         }
         Ok(g)
+    }
+
+    /// Un safetensors : un en-tête JSON, puis les poids. Les formats sans équivalent gardent un numéro inconnu.
+    fn add_plain(&mut self, path: &Path) -> io::Result<()> {
+        let f = File::open(path)?;
+        let size = f.metadata()?.len();
+        let mut r = Rd(BufReader::new(f), 0);
+        let mut head = vec![0; r.len(1 << 27)?];
+        r.0.read_exact(&mut head)?;
+        let base = 8 + head.len() as u64;
+        let all: HashMap<String, serde_json::Value> = serde_json::from_slice(&head).map_err(|e| bad(format!("en-tête illisible : {e}")))?;
+        for (n, t) in all.into_iter().filter(|(n, _)| n != "__metadata__") {
+            let (raw, one) = match t["dtype"].as_str() {
+                Some("F32") => (0, 4),
+                Some("F16") => (1, 2),
+                _ => (u32::MAX, 1),
+            };
+            let list = |v: &serde_json::Value| v.as_array().map(|a| a.iter().map(|v| v.as_u64()).collect::<Option<Vec<u64>>>()).unwrap_or_default().ok_or_else(|| bad(format!("{n} est mal décrit")));
+            let (mut dims, at) = (list(&t["shape"])?, list(&t["data_offsets"])?);
+            dims.reverse();
+            let len = dims.iter().try_fold(one, |a: u64, d| a.checked_mul(*d)).ok_or_else(|| bad(format!("{n} est mal décrit")))?;
+            let &[from, to] = &at[..] else { return Err(bad(format!("{n} est mal décrit"))) };
+            if raw != u32::MAX && to.checked_sub(from) != Some(len) {
+                return Err(bad(format!("{n} est mal décrit")));
+            }
+            if to.saturating_add(base) > size {
+                return Err(bad("modèle incomplet : le téléchargement s'est arrêté avant la fin"));
+            }
+            self.tensors.insert(n, Tensor { dims: dims.into_iter().map(|d| d as usize).collect(), raw, file: self.files.len(), offset: base + from });
+        }
+        self.files.push(path.to_owned());
+        Ok(())
     }
 
     /// Lit les en-têtes seuls, avant que les poids soient là : (nom, début du fichier, taille complète) de chaque partie.
@@ -183,8 +219,8 @@ impl Gguf {
         for _ in 0..nt {
             let name = r.str()?;
             let nd = r.u32()?;
-            if nd > 4 {
-                return Err(bad("tenseur à plus de 4 dimensions"));
+            if nd > 5 {
+                return Err(bad("tenseur à plus de 5 dimensions"));
             }
             let dims: Vec<usize> = (0..nd).map(|_| r.len(1 << 40)).collect::<io::Result<_>>()?;
             // Assez pour tout modèle réel, et loin des débordements.
@@ -245,6 +281,25 @@ impl Gguf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_files_are_read_and_checked() {
+        let p = std::env::temp_dir().join(format!("cstudio-plain-{}.safetensors", std::process::id()));
+        let write = |shape: &str, to: u32| {
+            let head = format!(r#"{{"__metadata__":{{"format":"pt"}},"a":{{"dtype":"F16","shape":{shape},"data_offsets":[4,{to}]}}}}"#);
+            let mut b = (head.len() as u64).to_le_bytes().to_vec();
+            b.extend(head.as_bytes());
+            b.extend([0; 16]);
+            std::fs::write(&p, &b).unwrap();
+            (Gguf::open(&p), 8 + head.len() as u64)
+        };
+        let (g, base) = write("[3,2]", 16);
+        let t = g.unwrap().tensors["a"].clone();
+        assert_eq!((t.dims, t.raw, t.offset), (vec![2, 3], 1, base + 4));
+        assert!(write("[3,3]", 16).0.is_err()); // taille fausse
+        assert!(write("[3,3]", 22).0.is_err()); // fichier trop court
+        std::fs::remove_file(p).unwrap();
+    }
 
     #[test]
     fn damaged_files_are_refused() {

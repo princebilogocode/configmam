@@ -3,11 +3,14 @@
 //! Les poids viennent du SSD à chaque étape de toute façon : relancer le programme ne coûte presque rien, et permet
 //! de s'arrêter puis reprendre plus tard, de recalculer la mémoire à prendre avant chaque étape, d'essayer la carte
 //! puis le processeur pour garder le plus rapide, et de continuer sur l'autre si l'un des deux lâche.
+//! Notre moteur, quand il connaît le modèle, prend la place de ces programmes : même découpage, mêmes fichiers, et le
+//! modèle reste en mémoire d'une étape à l'autre s'il y a la place.
 //! Une longue vidéo se fait en plusieurs passages, chacun partant de la dernière image du précédent.
 
 use super::media::{self, Kind};
 use super::*;
 use eframe::egui::ColorImage;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 
@@ -42,8 +45,13 @@ pub static RECIPES: &[Recipe] = &[
     },
 ];
 
-pub fn recipe(asset: &str) -> Option<&'static Recipe> {
-    RECIPES.iter().find(|r| r.asset == asset)
+/// La recette d'un modèle ; une variante prise sur Hugging Face suit celle du catalogue qui a les mêmes compagnons.
+pub fn recipe(id: &str) -> Option<&'static Recipe> {
+    let mates = |id: &str| media::asset(id).filter(|a| a.kind == Kind::Video).map(|a| a.files[1..].iter().map(|f| f.3).collect::<Vec<_>>());
+    RECIPES.iter().find(|r| r.asset == id).or_else(|| {
+        let mine = mates(id)?;
+        RECIPES.iter().find(|r| mates(r.asset).as_ref() == Some(&mine))
+    })
 }
 
 impl Recipe {
@@ -169,12 +177,14 @@ fn learn(model: &str, chip: &str, secs: f32, work: f64) {
 /// Durée attendue en secondes, si ce modèle a déjà tourné ici.
 pub fn expect(r: &Recipe, size: (u32, u32), frames: u32) -> Option<f64> {
     let m = speeds();
-    let best = [CARD, CPU].iter().filter_map(|c| m.get(&format!("{} {c}", r.asset))).copied().reduce(f64::min)?;
+    let best = [CARD, CPU, OURS].iter().filter_map(|c| m.get(&format!("{} {c}", r.asset))).copied().reduce(f64::min)?;
     Some(best * work(r, size, 49) / 49.0 * frames as f64 * r.steps() as f64 + 60.0)
 }
 
 const CARD: &str = "carte";
 const CPU: &str = "processeur";
+/// Notre moteur, sur le processeur.
+const OURS: &str = "cstudio";
 
 /// La puce de la prochaine étape. Une petite carte est comparée une fois au processeur, qui gagne parfois.
 fn chip(f: &Film, has_card: bool, small: bool, left: usize, known: &BTreeMap<String, f64>) -> &'static str {
@@ -203,9 +213,13 @@ const SCRIPTS: [(&str, &str); 5] = [
 
 struct Desk<'a> {
     t: &'a Ticket,
-    exe: PathBuf,
+    /// L'autre moteur, quand le nôtre ne fait pas ce travail.
+    exe: Option<PathBuf>,
     r: &'static Recipe,
     files: Vec<String>,
+    /// Le modèle chargé par notre moteur, et la part faite de l'étape en cours.
+    model: RefCell<Option<cstudio::film::Film>>,
+    part: Cell<f32>,
 }
 
 /// Pourquoi une étape a échoué.
@@ -226,10 +240,14 @@ impl From<Trouble> for String {
 impl Desk<'_> {
     /// Exécute un script ; la mémoire accordée dépend de ce qui est libre à cet instant.
     fn run(&self, name: &str, chip: &str, args: &[(&str, String)], tick: &mut dyn FnMut()) -> Result<(), Trouble> {
+        let Some(exe) = &self.exe else {
+            self.part.set(0.0);
+            return self.compute(name, args, tick).map_err(|e| if self.t.stopped() { Trouble::Stopped } else { Trouble::Other(e) });
+        };
         let script = SCRIPTS.iter().find(|s| s.0 == name).map_or("", |s| s.1);
         let file = format!("{name}.dgl");
         std::fs::write(dir().join(&file), script).map_err(|e| Trouble::Other(e.to_string()))?;
-        let mut c = win::hidden(&self.exe);
+        let mut c = win::hidden(exe);
         c.current_dir(dir()).args(["-M", "dgl", "--script", &file]);
         c.args(["--dgl-arg", &format!("family={}", self.r.family)]);
         for (k, v) in args {
@@ -253,6 +271,86 @@ impl Desk<'_> {
         })
         .map_err(|e| if self.t.stopped() { Trouble::Stopped } else if lost { Trouble::Card(e) } else { Trouble::Other(e) })
     }
+    /// La même tâche avec notre moteur.
+    fn compute(&self, name: &str, args: &[(&str, String)], tick: &mut dyn FnMut()) -> Result<(), String> {
+        use cstudio::film::{self, DEEP, PAGE, WORD};
+        let arg = |k: &str| args.iter().find(|a| a.0 == k).map_or("", |a| a.1.as_str());
+        let num = |k: &str| arg(k).parse::<f32>().unwrap_or(0.0);
+        let threads = cstudio::os::physical_cores();
+        let floats = |n: &str| read_floats(&dir().join(n)).ok_or_else(|| format!("{n} est illisible."));
+        let keep = |n: &str, x: &[f32], shape: &[u32]| write_npy(&dir().join(n), "<f4", &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), shape);
+        let mut go = |p: f32| {
+            self.part.set(p);
+            tick();
+            !self.t.stopped()
+        };
+        let decoder = Path::new(&self.files[2]);
+        // La taille d'une image latente vient de la description de l'ébauche.
+        let show = |x: &[f32], shape: &[usize], out: &str| -> Result<(), String> {
+            let &[_, _, n, h, w] = shape else { return Err("Ébauche illisible.".into()) };
+            let mut all = vec![];
+            film::show(decoder, x, (n, h, w), threads, &mut |i| {
+                all.extend_from_slice(i);
+                !self.t.stopped()
+            })?;
+            let (h, w) = (h as u32 * 16, w as u32 * 16);
+            write_npy(&dir().join(out), "|u1", &all, &[all.len() as u32 / (h * w * 3), h, w, 3])
+        };
+        match name {
+            "texte" => {
+                *self.model.borrow_mut() = None;
+                let mut x = film::read(Path::new(&self.files[1]), arg("prompt"), threads, &mut go)?;
+                x.resize(PAGE * WORD, 0.0);
+                keep("texte.npy", &x, &[1, PAGE as u32, WORD as u32])
+            }
+            "depart" => {
+                let mut f = File::open(dir().join("photo.npy")).map_err(|e| e.to_string())?;
+                let (_, shape) = head(&mut f).ok_or("Image de départ illisible.")?;
+                let &[h, w, 3] = &shape[..] else { return Err("Image de départ illisible.".into()) };
+                let mut b = vec![0; h * w * 3];
+                f.read_exact(&mut b).map_err(|e| e.to_string())?;
+                keep("depart.npy", &film::start(decoder, &b, (w, h), threads)?, &[1, DEEP as u32, 1, h as u32 / 16, w as u32 / 16])
+            }
+            "pas" => {
+                let (h, w, n) = (num("height") as usize / 16, num("width") as usize / 16, (num("frames") as usize - 1) / 4 + 1);
+                let (one, all) = (h * w, DEEP * n * h * w);
+                let seed = arg("seed").parse::<u64>().unwrap_or(1);
+                let still = arg("from_image") == "true";
+                let first = if still { floats("depart.npy")?.0 } else { vec![] };
+                let hold = |x: &mut [f32]| first.chunks_exact(one).enumerate().for_each(|(c, f)| x[c * n * one..][..one].copy_from_slice(f));
+                let mut x = if arg("first") == "true" { film::noise(seed ^ 0x5EED, all) } else { floats("etat.npy")?.0 };
+                if x.len() != all || still && first.len() != DEEP * one {
+                    return Err("L'ébauche ne correspond plus à la vidéo demandée.".into());
+                }
+                hold(&mut x);
+                let mut m = self.model.borrow_mut();
+                if m.is_none() {
+                    let spare = (self.t.studio.settings().keep as f64 * 1e9) as u64 + 150_000 * (n * one / 4) as u64 + (1 << 30);
+                    *m = Some(film::Film::open(Path::new(&self.files[0]), &floats("texte.npy")?.0, cstudio::os::memory().0.saturating_sub(spare), threads)?);
+                }
+                let image = m.as_mut().ok_or("Modèle absent.")?.step(&x, (n, h, w), num("level"), still, &mut go)?;
+                let (a, b, c) = (num("keep_image"), num("keep_state"), num("noise"));
+                let fresh = film::noise(seed, all);
+                for ((x, i), e) in x.iter_mut().zip(&image).zip(&fresh) {
+                    *x = i * a + *x * b + e * c;
+                }
+                hold(&mut x);
+                let shape = [1, DEEP as u32, n as u32, h as u32, w as u32];
+                keep("image.npy", &image, &shape)?;
+                keep("suite.npy", &x, &shape)
+            }
+            "apercu" => {
+                let (x, s) = floats("image.npy")?;
+                let &[_, _, n, h, w] = &s[..] else { return Err("Ébauche illisible.".into()) };
+                let first: Vec<f32> = (0..DEEP).flat_map(|c| x[c * n * h * w..][..h * w].to_vec()).collect();
+                show(&first, &[1, DEEP, 1, h, w], "apercu.npy")
+            }
+            _ => {
+                let (x, s) = floats("image.npy")?;
+                show(&x, &s, "images.npy")
+            }
+        }
+    }
     fn vae(&self) -> (&'static str, String) {
         ("vae_path", self.files[2].clone())
     }
@@ -268,14 +366,22 @@ pub fn film(s: &Studio, new: Option<Film>, h: Hw) {
         }
         let mut f = current().ok_or("Aucune vidéo à reprendre.")?;
         let r = recipe(&f.model).ok_or("Modèle inconnu.")?;
-        let exe = engines::ready(t, "sd", "sd-cli.exe")?.ok_or("Installe d'abord un modèle de vidéo.")?;
         let at = t.studio.has(&f.model).ok_or("Ce modèle n'est plus là.")?;
         let files = media::asset(&f.model).ok_or("Modèle inconnu.")?.args(&at);
+        let ours = engines::own(&t.studio, "sd", &h) && cstudio::film::knows(Path::new(&files[0]));
+        let exe = if ours {
+            None
+        } else {
+            if engines::find("sd").is_none() {
+                engines::install(t, "sd", &h)?;
+            }
+            Some(engines::ready(t, "sd", "sd-cli.exe")?.ok_or("Installe d'abord un modèle de vidéo.")?)
+        };
         t.note("Préparation");
         t.studio.free_memory();
-        let has_card = engines::find("sd").is_some_and(|e| e.1 != "cpu");
+        let has_card = !ours && engines::find("sd").is_some_and(|e| e.1 != "cpu");
         let vram = h.best_gpu().or(h.gpus.first()).map_or(0, |g| g.vram);
-        let d = Desk { t, exe, r, files };
+        let d = Desk { t, exe, r, files, model: RefCell::new(None), part: Cell::new(0.0) };
         let n = r.steps();
         while f.missing() > 0 {
             if f.pass == 0 {
@@ -307,14 +413,14 @@ pub fn film(s: &Studio, new: Option<Film>, h: Hw) {
             if from_image && f.step == 0 {
                 t.note("Lecture de l'image de départ");
                 let rgb = if f.made > 0 { frame(&f, f.made - 1) } else { f.from.as_ref().and_then(|p| media::picture(p, 2048)) }.ok_or("L'image de départ ne s'ouvre pas.")?;
-                write_npy(&dir().join("photo.npy"), &cover(&rgb, f.size), &[f.size.1, f.size.0, 3])?;
+                write_npy(&dir().join("photo.npy"), "|u1", &cover(&rgb, f.size), &[f.size.1, f.size.0, 3])?;
                 let seed = f.seed.to_string();
                 careful(&d, &mut f, has_card, "depart", &[d.vae(), ("seed", seed)])?;
             }
             while f.step < n {
                 let k = f.step;
                 let passes = f.passes();
-                let c = chip(&f, has_card, vram < 6 << 30, n - k + n * (passes - 1), &speeds());
+                let c = if ours { OURS } else { chip(&f, has_card, vram < 6 << 30, n - k + n * (passes - 1), &speeds()) };
                 let todo = work(r, f.size, f.pass);
                 let guess = f.times.get(c).map(|x| *x as f64).or_else(|| speeds().get(&format!("{} {c}", f.model)).map(|v| v * todo));
                 let all = (n * (passes - 1) + n - k) as f64;
@@ -332,6 +438,9 @@ pub fn film(s: &Studio, new: Option<Film>, h: Hw) {
                         return;
                     }
                     shown = s;
+                    // Notre moteur sait où il en est ; pour l'autre, on compare au temps habituel.
+                    let part = d.part.get() as f64;
+                    let guess = if part > 0.05 { Some(s as f64 / part) } else { guess };
                     let done = (total as f64 - all) + guess.map_or(0.0, |g| (s as f64 / g).min(0.98));
                     let left = guess.map_or(String::new(), |g| format!(", {}", remaining(g * all - s as f64)));
                     let whole = if passes > 1 || f.made > 0 { format!("Passage {}, étape {} sur {n}", total / n - passes + 1, k + 1) } else { format!("Étape {} sur {n}", k + 1) };
@@ -452,8 +561,28 @@ fn body(f: &mut File) -> Option<u64> {
     h.starts_with(b"\x93NUMPY").then(|| 10 + u16::from_le_bytes([h[8], h[9]]) as u64)
 }
 
-fn write_npy(p: &Path, data: &[u8], shape: &[u32]) -> Result<(), String> {
-    let mut h = format!("{{'descr': '|u1', 'fortran_order': False, 'shape': ({}), }}", shape.iter().map(|x| format!("{x}, ")).collect::<String>());
+/// Début des données et dimensions.
+fn head(f: &mut File) -> Option<(u64, Vec<usize>)> {
+    let at = body(f)?;
+    let mut h = vec![0; at as usize - 10];
+    f.read_exact(&mut h).ok()?;
+    let h = String::from_utf8_lossy(&h).into_owned();
+    let shape = h.split_once("'shape': (")?.1.split_once(')')?.0.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    Some((at, shape))
+}
+
+/// Un tableau de flottants et ses dimensions.
+fn read_floats(p: &Path) -> Option<(Vec<f32>, Vec<usize>)> {
+    let mut f = File::open(p).ok()?;
+    let (_, shape) = head(&mut f)?;
+    let mut b = vec![];
+    f.read_to_end(&mut b).ok()?;
+    let x: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    (x.len() == shape.iter().product::<usize>()).then_some((x, shape))
+}
+
+fn write_npy(p: &Path, kind: &str, data: &[u8], shape: &[u32]) -> Result<(), String> {
+    let mut h = format!("{{'descr': '{kind}', 'fortran_order': False, 'shape': ({}), }}", shape.iter().map(|x| format!("{x}, ")).collect::<String>());
     while (10 + h.len() + 1) % 64 != 0 {
         h.push(' ');
     }

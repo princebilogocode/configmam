@@ -10,10 +10,11 @@ Les PC ordinaires, sans carte graphique ou avec une petite. Machine de référen
 
 | Moteur | Rôle | Origine |
 |---|---|---|
-| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2), transcription (Whisper), musique et bruitages (Stable Audio 3) sur processeur compatible AVX2 | Notre code |
+| **Moteur CStudio** (dossier `cstudio`, Rust) | Modèles à experts (MoE) plus gros que la mémoire, modèles à trois valeurs (Bonsai 2), transcription (Whisper), musique et bruitages (Stable Audio 3), chansons (ACE-Step 1.5), lecture naturelle et empreinte de voix (ZONOS3 Mini), images (Stable Diffusion 1.5), vidéos (Wan 2.2 5B) sur processeur compatible AVX2 | Notre code |
 | **llama.cpp** | Autres modèles de texte, lecture d'images | Binaire officiel, MIT |
-| **stable-diffusion.cpp** | Création d'images, calcul des vidéos | Binaire officiel, MIT |
-| **sherpa-onnx** 1.13 | Lecture à voix haute | Binaire officiel, Apache-2.0 |
+| **stable-diffusion.cpp** | Autres modèles d'images, vidéos de LingBot, et tout le reste avec une carte de 5 Go et plus ou un processeur sans AVX2 | Binaire officiel, MIT |
+| **audio.cpp** | Chansons avec YuE2, séparation de la voix et chant avec ta voix | Binaire du projet, Apache-2.0 |
+| **sherpa-onnx** 1.13 | Voix légères | Binaire officiel, Apache-2.0 |
 | **sa3.cpp** 0.2.9 | Musique et bruitages, seulement avec une carte de 5 Go et plus, ou un processeur sans AVX2 | Binaire du projet, MIT |
 | **whisper.cpp** | Transcription, seulement pour les processeurs sans AVX2 | Binaire officiel, MIT |
 
@@ -52,11 +53,11 @@ Les modèles à trois valeurs ont leur propre calcul, tout en nombres entiers. L
 
 ## Les vidéos
 
-stable-diffusion.cpp fait le calcul. CStudio l'organise (`src/studio/video.rs`, `src/studio/flux.rs`, `cstudio/src/compact.rs`) :
+Notre moteur calcule Wan 2.2 5B (`cstudio/src/film.rs`), stable-diffusion.cpp calcule LingBot-Video. CStudio organise le tout (`src/studio/video.rs`, `src/studio/flux.rs`, `cstudio/src/compact.rs`) :
 
 1. **Compression en flux.** Un modèle trop gros pour être téléchargé entier est compressé en 4 bits pendant qu'il arrive : l'original n'est jamais écrit sur le disque. Chaque fichier d'origine est vérifié par son empreinte, et une coupure ne fait refaire que le fichier en cours. Les parties sensibles (attention, aiguillage des experts, normalisation) gardent 8, 16 ou 32 bits. Le choix de l'échelle, essayé bloc par bloc, réduit l'erreur de 7 % par rapport à la méthode habituelle.
-2. **Une étape, un programme.** L'état est écrit sur le disque après chaque étape. On peut arrêter, éteindre le PC, puis reprendre. La mémoire accordée est recalculée avant chaque étape.
-3. **La puce la plus rapide.** Sur une petite carte, une étape est essayée sur la carte et une sur le processeur ; la suite va au plus rapide. Si le pilote de la carte lâche, l'étape recommence sur le processeur.
+2. **Un état par étape.** L'état est écrit sur le disque après chaque étape. On peut arrêter, éteindre le PC, puis reprendre. La mémoire accordée est recalculée avant chaque étape.
+3. **La puce la plus rapide.** Avec stable-diffusion.cpp et une petite carte, une étape est essayée sur la carte et une sur le processeur ; la suite va au plus rapide. Si le pilote de la carte lâche, l'étape recommence sur le processeur.
 4. **Des calculs courts.** Windows coupe une carte occupée plus de deux secondes par une seule opération. Le calcul est découpé couche par couche, et la longueur d'un passage dépend de la carte.
 5. **Des passages enchaînés.** Une longue vidéo se fait par morceaux, chacun partant de la dernière image du précédent : la mémoire ne grandit pas avec la durée. L'image peut dériver peu à peu.
 6. **Le réalisateur.** LingBot-Video attend une description structurée en anglais. Son propre encodeur de texte, Qwen3-VL 4B, réécrit d'abord la demande.
@@ -65,6 +66,12 @@ stable-diffusion.cpp fait le calcul. CStudio l'organise (`src/studio/video.rs`, 
 |---|---|---|
 | Wan 2.2 5B Turbo | `hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF` | 7,1 Go avec l'encodeur de texte |
 | LingBot-Video 30B, version 8 étapes | `robbyant/lingbot-video-moe-dmd-30b-a3b`, Apache-2.0 | 17,7 Go au lieu de 60,3, plus 2,5 Go d'encodeur |
+
+Ce que fait notre moteur pour Wan :
+
+- **Des poids multipliés sans être dépliés** (`cstudio/src/small.rs`). Ils restent sur 4 et 6 bits et le produit se fait en entiers : 123 à 176 milliards de multiplications par seconde sur quatre fils, contre 53 à 76 en les changeant d'abord en flottants. L'entrée est ramenée à huit bits par paquets de 256 valeurs.
+- **Les mots vides comptés une fois.** Le modèle attend 512 mots. Les places vides sont identiques : une seule est calculée, et son poids dans l'attention vaut pour toutes. Le résultat est le même.
+- **Le modèle reste en mémoire** d'une étape à l'autre s'il y a la place, sinon il est relu couche par couche.
 
 L'échantillonnage de LingBot suit le programme de l'éditeur : mêmes niveaux de bruit, transition DDIM au-dessus de 0,5, Euler en dessous.
 
@@ -135,18 +142,32 @@ Conversation à voix haute (Whisper base, Bonsai 2 4B, voix Siwis), mesurée qua
 
 Pour les modèles qui tiennent en mémoire, CStudio choisit la répartition de llama.cpp : le modèle sur la vraie carte, la lecture d'images sur la puce intégrée. Avec llama.cpp, Bonsai 2 4B passe ainsi de 4,3 à 10,2 tokens/s. CStudio l'emploie quand la discussion contient une image, ou quand la carte a 5 Go et plus. Les petites cartes reçoivent des lots de 128, sinon Windows les croit figées et les réinitialise.
 
-Autres durées sur cette machine : une image 512 × 512 en 6 étapes, une minute environ ; 5,8 s de voix en 3,7 s.
+Autre durée sur cette machine : 5,8 s de voix en 3,7 s.
+
+Images (`cstudio/src/paint.rs`, `cstudio/src/conv.rs`), DreamShaper 8 LCM, 6 étapes, ouverture du modèle comprise :
+
+| Image | stable-diffusion.cpp sur la Quadro | stable-diffusion.cpp sur le processeur | CStudio, processeur, quatre fils |
+|---|---|---|---|
+| 512 × 512 | 63 s | 231 s | 47 à 50 s |
+| 512 × 512 à partir d'une autre image | non mesuré | non mesuré | 38 s |
+| 512 × 768 | non mesuré | non mesuré | 77 s |
+
+La fidélité à la demande n'est renforcée que pendant la première moitié des étapes : c'est ce qui fait gagner 9 à 13 s, sans différence visible sur nos essais.
 
 Vidéos sur la machine de référence :
 
 | Modèle | Vidéo | Une étape sur la Quadro | Une étape sur le processeur | Au total |
 |---|---|---|---|---|
-| Wan 2.2 5B Turbo, 4 étapes | 832 × 480, 25 images | 262 s | 261 s | 18 min environ |
+| Wan 2.2 5B Turbo, 4 étapes, CStudio | 832 × 480, 25 images | sans objet | 145 à 162 s | 10 min 40 s environ |
+| Wan 2.2 5B Turbo, 4 étapes, stable-diffusion.cpp | 832 × 480, 25 images | 262 s | 261 s | 18 min environ |
 | LingBot-Video 30B, 8 étapes | 480 × 272, 17 images | 189 à 197 s | non mesuré | 26 min, scénario non compris |
 | LingBot-Video 30B, 8 étapes | 480 × 272, 25 images | 290 s | 317 s | 45 min environ |
 
+- Wan avec notre moteur, comparé à stable-diffusion.cpp sur les mêmes entrées, 5 images : une étape en 30 s au lieu de 70, demande lue en 12 s au lieu de 52. Le texte et le passage en images sont identiques à l'arrondi près. Une étape s'écarte de 1 à 2 %, à cause du calcul en entiers.
+- Pendant ce calcul, configmam a occupé 3,9 Go au plus, et il restait 3,5 Go de RAM libre au plus bas.
+- Une vidéo partie d'une image, coupée de force pendant la deuxième étape puis reprise, s'est terminée sans défaut visible.
 - LingBot-Video lit 16,8 Go sur le SSD à chaque étape. Relevés pendant ce calcul : 1,0 à 1,2 Go de RAM et 1,5 Go de mémoire vidéo.
-- Il restait 1,4 à 2,4 Go de RAM libre sur le PC pendant ces essais.
+- Il restait 1,4 à 2,4 Go de RAM libre sur le PC pendant les essais avec stable-diffusion.cpp.
 - Le téléchargement compressé des 60,3 Go a pris 93 min, à la vitesse de la connexion.
 - Premier lancement rejoué avec un dossier vierge et la version installée : carte reconnue, disque le plus rapide choisi, moteur Vulkan de 29 Mo téléchargé et prêt en moins de 20 s.
 - Gemma 3 1B, installé dans Ollama et CStudio en cochant les deux cases : un seul téléchargement, et la même réponse juste dans les deux logiciels.
@@ -164,6 +185,23 @@ Musique et bruitages (`cstudio/src/tune.rs`), huit étapes, même texte et même
 - Même son que sa3.cpp sur la carte : les fichiers de musique de 10 s et de 2 min diffèrent de moins de 0,02 %. L'ordre des calculs a été repris du code de sa3.cpp (MIT).
 - Un téléchargement ou un autre calcul en même temps peut doubler ces durées.
 - Une carte de 5 Go et plus garde sa3.cpp jusqu'à 2 min : c'est un choix prudent, non mesuré. Au-delà, notre moteur prend le relais.
+
+Lecture naturelle (`cstudio/src/speak.rs`, `timbre.rs`, `script.rs`), processeur, quatre fils :
+
+- 0,41 à 0,47 seconde de calcul par seconde de son, premier son après 0,5 s, moteur seul. Le programme d'origine demande 1,09 seconde sur la même machine.
+- Dans l'application, modèle déjà chargé : première parole 1,0 à 1,4 s après le clic. Le modèle se charge pendant que tu écris.
+- 12 406 caractères, dix chapitres avec émotions : 16 min 01 s de son en 10 min 13 s. Retranscrit par Whisper base, tout le texte est là et dans l'ordre ; un mot sur dix diffère, surtout des homophones et des accords.
+- L'empreinte d'une voix se calcule une fois, puis reste à côté de l'enregistrement.
+- Les nombres, dates, heures, prix, unités et abréviations courantes sont écrits en toutes lettres avant la lecture, en français seulement. Dans les autres langues, le modèle les lit seul.
+- « Louise » et « Armand » sont dérivées de la seule voix française livrée avec le modèle. Les voix étrangères gardent un accent.
+- Conversation à voix haute avec Bonsai 2 4B, Whisper et la voix Louise : réponse commencée 3,9 s après la fin de la question.
+
+Chansons (`cstudio/src/sing.rs`), processeur, quatre fils :
+
+- ACE-Step 1.5, 30 s de rap en français, 8 étapes : 157 s.
+- Ta voix à la place de celle du modèle : séparation, changement de voix et mixage compris, 827 s pour 30 s de chanson, création comprise, avec une compilation en même temps.
+- Whisper base ne retrouve qu'une partie des paroles chantées en français : l'articulation varie d'un essai à l'autre. « Une autre version » relance avec une autre mélodie.
+- YuE2 3B avec audio.cpp, processeur : 1 061 s pour 29 s de chanson pop, presque sept fois plus que notre moteur avec ACE-Step pour la même durée.
 
 Morceaux longs, jusqu'à dix minutes :
 
@@ -194,8 +232,11 @@ Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tok
 - LM Studio 0.4.32 : un modèle installé depuis CStudio y a été reconnu, chargé et a répondu juste. Essai fait une fois, avec un modèle de 1,9 Go partagé avec Ollama sans copie.
 - Vitesse non comparée à Strata, faute d'une carte qu'il accepte.
 - Se répartissent jusqu'au SSD : les modèles Qwen3 à experts (30B, 235B, 480B) et gpt-oss (20B, 120B). Les Qwen3 235B et 480B n'ont pas été essayés.
-- Musique et bruitages : descriptions en anglais, instrumental seulement, dix minutes au plus (deux sans AVX2, donc sur Mac, où sa3.cpp fait la musique). Le modèle ne chante pas de paroles.
-- Vidéos : sans son. Sur un petit PC, compte des dizaines de minutes par seconde de vidéo. Wan 2.2 5B se dégrade nettement sous 832 × 480. LingBot-Video ne part pas d'une image et n'enchaîne pas les passages.
+- Musique et bruitages : descriptions en anglais, instrumental seulement, dix minutes au plus (deux sans AVX2, donc sur Mac, où sa3.cpp fait la musique).
+- Chansons et lecture naturelle : AVX2 nécessaire, donc pas encore sur Mac. Les images et les vidéos y passent par stable-diffusion.cpp.
+- Images avec notre moteur : la famille Stable Diffusion 1.5 seulement.
+- YuE2 : licence CC BY-NC 4.0, usage non commercial seulement.
+- Vidéos : sans son. Sur un petit PC, compte dix minutes ou plus par seconde de vidéo. Wan 2.2 5B se dégrade nettement sous 832 × 480. LingBot-Video ne part pas d'une image et n'enchaîne pas les passages.
 - Windows 10 et 11, et macOS en version initiale pour les Mac à puce Apple. Linux n'est pas pris en charge.
 - macOS : les paquets officiels des moteurs sont arm64 ; les Mac Intel ne sont pas pris en charge pour l'instant. Les calculs NEON ne sont pas optimisés comme les calculs AVX2 de Windows.
 - macOS : la transcription utilise whisper.cpp, installé avec Homebrew (`whisper-cli`) ; notre moteur de transcription exige AVX2. Les vidéos s'écrivent avec AVFoundation, livré avec macOS ; `ffmpeg` sert de repli.

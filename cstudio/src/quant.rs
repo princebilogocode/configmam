@@ -228,7 +228,7 @@ unsafe fn spread(bits: u32) -> __m256i {
 
 /// Échelles 6 bits de Q4_K et Q5_K : (échelles, minimums).
 #[inline(always)]
-fn scales6(s: &[u8]) -> ([u8; 8], [u8; 8]) {
+pub(crate) fn scales6(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     let (mut a, mut m) = ([0; 8], [0; 8]);
     for j in 0..4 {
         a[j] = s[j] & 63;

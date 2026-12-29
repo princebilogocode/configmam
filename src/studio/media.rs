@@ -5,18 +5,24 @@ use crate::ai::{Budget, Level};
 use eframe::egui::ColorImage;
 use std::process::Stdio;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Kind {
     Image,
     Voice,
     /// Musique et bruitages.
     Music,
+    /// Chansons avec paroles.
+    Song,
     Video,
     Listen,
+    /// Lecture naturelle, avec des voix livrées ou la sienne.
+    Read,
     /// Imitation d'une voix enregistrée.
     Clone,
     /// Nettoyage d'un enregistrement.
     Clean,
+    /// Remplacement de la voix d'une chanson.
+    Swap,
 }
 impl Kind {
     pub fn noun(self) -> &'static str {
@@ -24,25 +30,31 @@ impl Kind {
             Kind::Image => "image",
             Kind::Voice => "voix de synthèse",
             Kind::Music => "musique et bruitages",
+            Kind::Song => "chansons",
             Kind::Video => "vidéo",
             Kind::Listen => "transcription",
+            Kind::Read => "lecture naturelle",
             Kind::Clone => "imitation d'une voix",
             Kind::Clean => "nettoyage du son",
+            Kind::Swap => "ma voix dans une chanson",
         }
     }
     pub fn engine(self) -> &'static str {
         match self {
             Kind::Image | Kind::Video => "sd",
             Kind::Voice | Kind::Clean => "voix",
+            Kind::Read => "parole",
             Kind::Clone => "llama",
             Kind::Music => "musique",
+            Kind::Song => "chansons",
+            Kind::Swap => "chant",
             Kind::Listen => "ecoute",
         }
     }
 }
 
 /// (nom sur le disque, adresse, taille, empreinte)
-type Part = (&'static str, &'static str, u64, &'static str);
+pub type Part = (&'static str, &'static str, u64, &'static str);
 
 pub struct Asset {
     pub id: &'static str,
@@ -51,7 +63,7 @@ pub struct Asset {
     pub kind: Kind,
     pub files: &'static [Part],
     /// Réglages du programme ; « {x} » désigne le fichier x du modèle.
-    args: &'static [&'static str],
+    pub args: &'static [&'static str],
     pub steps: u32,
     /// Go de mémoire vive et vidéo à réunir.
     pub need: f32,
@@ -60,7 +72,11 @@ pub struct Asset {
 macro_rules! hf { ($r:literal, $f:literal) => { concat!("https://huggingface.co/", $r, "/resolve/main/", $f) }; }
 macro_rules! tts { ($f:literal) => { concat!("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/", $f) }; }
 
-const QWEN4B: Part = ("qwen3-4b-q4.gguf", hf!("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf"), 2497281312, "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a");
+pub const Z_VAE: Part = ("flux1-vae-bf16.safetensors", hf!("wbruna/Z-Image-Turbo-sdcpp-GGUF", "ae_bf16.safetensors"), 167666902, "f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3");
+pub const FLUX2_VAE: Part = ("flux2-vae.safetensors", hf!("ai-toolkit/flux2_vae", "ae.safetensors"), 336211292, "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3");
+pub const UMT5: Part = ("umt5-xxl-q4.gguf", hf!("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf"), 3655145312, "17cf97a5bbbc60a646d6105b832b6f657ce904a8a1ad970e4b59df0c67584a40");
+pub const TAE22: Part = ("taew2_2.safetensors", "https://raw.githubusercontent.com/madebyollin/taehv/main/safetensors/taew2_2.safetensors", 22848048, "b84609b2a133d48434bd9636bfcb44bf05168dc436e2d3cecf26256faa1f5325");
+pub const QWEN4B: Part = ("qwen3-4b-q4.gguf", hf!("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf"), 2497281312, "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a");
 
 // Partagés entre la musique et les bruitages.
 const T5: Part = ("t5gemma-encoder-q8.gguf", hf!("thepatch/t5gemma-b-b-ul2-GGUF", "t5gemma-b-b-ul2-encoder-0.3B-v1.0-Q8_0.gguf"), 299297568, "3a182ed5d3c9d551069dd715f4f7714768a9da1783a48e0558e7bcb3b9acb1b6");
@@ -90,7 +106,7 @@ pub static ASSETS: &[Asset] = &[
         files: &[
             ("flux2-klein-4b-q4.gguf", hf!("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_0.gguf"), 2460394048, "d7d4c306c1ad9568a26d33cfd32a35aefdb180ca134e76e40d7acdf04b7e62f5"),
             QWEN4B,
-            ("flux2-vae.safetensors", hf!("ai-toolkit/flux2_vae", "ae.safetensors"), 336211292, "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"),
+            FLUX2_VAE,
         ],
         args: &["--diffusion-model", "{0}", "--llm", "{1}", "--vae", "{2}", "--cfg-scale", "1"],
     },
@@ -99,7 +115,7 @@ pub static ASSETS: &[Asset] = &[
         files: &[
             ("z-image-turbo-q4.gguf", hf!("leejet/Z-Image-Turbo-GGUF", "z_image_turbo-Q4_0.gguf"), 3683370944, "2bc57986874c84f7ec6d02d9d7070a53b0029954a0e38a6e1342eb91095572f5"),
             QWEN4B,
-            ("flux1-vae-bf16.safetensors", hf!("wbruna/Z-Image-Turbo-sdcpp-GGUF", "ae_bf16.safetensors"), 167666902, "f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3"),
+            Z_VAE,
         ],
         args: &["--diffusion-model", "{0}", "--llm", "{1}", "--vae", "{2}", "--cfg-scale", "1"],
     },
@@ -107,8 +123,8 @@ pub static ASSETS: &[Asset] = &[
         id: "wan-5b", name: "Wan 2.2 5B Turbo", what: "Belles vidéos en 4 étapes, à partir d'un texte ou d'une image.", kind: Kind::Video, steps: 4, need: 3.0,
         files: &[
             ("wan22-5b-turbo-q4.gguf", hf!("hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF", "Wan2_2-TI2V-5B-Turbo-Q4_K_M.gguf"), 3437927136, "13b3bee8fcafd9f9a3778ed1a0ca973f4a7d152094ea305f8384b0abd7e1ad51"),
-            ("umt5-xxl-q4.gguf", hf!("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf"), 3655145312, "17cf97a5bbbc60a646d6105b832b6f657ce904a8a1ad970e4b59df0c67584a40"),
-            ("taew2_2.safetensors", "https://raw.githubusercontent.com/madebyollin/taehv/main/safetensors/taew2_2.safetensors", 22848048, "b84609b2a133d48434bd9636bfcb44bf05168dc436e2d3cecf26256faa1f5325"),
+            UMT5,
+            TAE22,
         ],
         args: &["{0}", "{1}", "{2}"],
     },
@@ -121,6 +137,27 @@ pub static ASSETS: &[Asset] = &[
             ("taew2_1.safetensors", "https://raw.githubusercontent.com/madebyollin/taehv/main/safetensors/taew2_1.safetensors", 22642902, "04766eac0221b5390b985ae3fdcca652cbb4b1e8b82b28ea7ff89dfad1b1a93f"),
         ],
         args: &["{0}", "{1}", "{2}"],
+    },
+    #[cfg(target_arch = "x86_64")]
+    Asset {
+        id: reader::MODEL, name: "Voix naturelle", what: "Douze voix, et la tienne à partir de dix secondes. Émotions, vitesse, textes très longs. ZONOS3 Mini.", kind: Kind::Read, steps: 0, need: 1.6,
+        files: &[
+            ("parole-modele.gguf", hf!("Zyphra/ZONOS3-Mini", "gguf/backbone-ptq.gguf"), 663150624, "66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec"),
+            ("parole-decodeur.gguf", hf!("Zyphra/ZONOS3-Mini", "gguf/zac-keep2.gguf"), 452325440, "834e5b70b88294afc3c702a478487e0664dcc6b574c16fc6167d72444aabeafd"),
+            ("parole-nuances.gguf", hf!("Zyphra/ZONOS3-Mini", "gguf/steer.gguf"), 204960, "6e8e3f86e89a09801ce083b9286f43263ec696acfaff72e25aca537aa9efa90c"),
+            ("parole-empreinte.gguf", hf!("Zyphra/ZONOS3-Mini", "gguf/spk-encoder.gguf"), 45385728, "9539f340b70be246005403b9c254732e180e85e0b3c57fb1973f0d6bc6c59bdc"),
+            ("parole-gaspard.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/French/Gaspard_fr_M_1.embedding.npy"), 896, "6e19a9a545af6a263c00b997368d8396ff8abc761b53dce2a6d4df735f0766e9"),
+            ("parole-ginevra.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/Italian/Ginevra_it_F_1.embedding.npy"), 896, "950ecf44f57fd053effd83c65f7f35059df0dcd1bb99dbc197b6649507171621"),
+            ("parole-ximena.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/Spanish/Ximena_es_F_1.embedding.npy"), 896, "b9cc1284c52003705619b37f2c25c59e170d2c70650af39e5692b2fe91782bd6"),
+            ("parole-rodrigo.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/Spanish/Rodrigo_es_M_1.embedding.npy"), 896, "0305b7ab40d5d4a1df07ed7aa1c164f64ede1ac4b6250fa56383b4c3ae03e1e1"),
+            ("parole-thiago.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/Portuguese/Thiago_pt_M_1.embedding.npy"), 896, "fd1eee487091ef60636fe08cbafc15133c34a3f697629e1057e749c5b9893dc0"),
+            ("parole-liesel.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/German/Liesel_de_F_1.embedding.npy"), 896, "2d44e40f8c1f43fcabaabf301e14bfc48325bf4596cb04e076d662d8b2724c5d"),
+            ("parole-savannah.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/English/Savannah_en-American_F_1.embedding.npy"), 896, "dd81587e66f96fb62da47ef13d5d867de464ca386a83f01b4403cdd19629ca6c"),
+            ("parole-imogen.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/English/Imogen_en-British_F_1.embedding.npy"), 896, "683424b91faeade48c8a92e05e1c3679366abbba443ef62eccba8dc40de48e9e"),
+            ("parole-thaddeus.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/English/Thaddeus_en-announcervoice_M_1.embedding.npy"), 896, "fc8e21356730988aa20da70123991404345e0bdbfe3afe31e6371d8d93095461"),
+            ("parole-rupert.npy", hf!("Zyphra/ZONOS3-Mini", "gguf/voices/English/Rupert_en-British_M_1.embedding.npy"), 896, "0c68e699376dbafdc1ab0fadc133f48e7df9cb33b3a7b80b05f42c5c0aad8fa7"),
+        ],
+        args: &[],
     },
     Asset {
         id: "siwis", name: "Siwis, français", what: "Voix féminine claire.", kind: Kind::Voice, steps: 0, need: 0.4,
@@ -172,6 +209,37 @@ pub static ASSETS: &[Asset] = &[
         ],
         args: SA3,
     },
+    #[cfg(target_arch = "x86_64")]
+    Asset {
+        id: song::MODEL, name: "ACE-Step 1.5, chansons", what: "Chante tes paroles en cinquante langues, dans tous les styles, jusqu'à dix minutes.", kind: Kind::Song, steps: 8, need: 3.0,
+        files: &[
+            ("ace-step-1.5-partition-q8.gguf", hf!("Serveurperso/ACE-Step-1.5-GGUF", "acestep-5Hz-lm-1.7B-Q8_0.gguf"), 1975837568, "726f99a82f050b32ebc5c5e36acaa9d7acd06bfe5e579a62b00e0d0d6d0b7ec6"),
+            ("ace-step-1.5-texte-q8.gguf", hf!("Serveurperso/ACE-Step-1.5-GGUF", "Qwen3-Embedding-0.6B-Q8_0.gguf"), 784144960, "972f23255e46adfe744a0eb9a0039f3c63988f65753b0968d776e8b27168c321"),
+            ("ace-step-1.5-turbo-q4.gguf", hf!("Serveurperso/ACE-Step-1.5-GGUF", "acestep-v15-turbo-Q4_K_M.gguf"), 1445710272, "55b4d8514850f3d0f82536f37e99673aaf48df802b5ae5b153eea32a2e2daa5e"),
+            ("ace-step-1.5-son.gguf", hf!("Serveurperso/ACE-Step-1.5-GGUF", "vae-BF16.gguf"), 337420928, "0599862ac5d15cd308e1d2e368373aea6c02e25ebd1737ad4a4562a0901b0ef8"),
+        ],
+        args: &[],
+    },
+    Asset {
+        id: song::YUE, name: "YuE2 3B, chansons", what: "Voix très naturelles. Usage non commercial seulement, et bien plus lent sans grosse carte graphique.", kind: Kind::Song, steps: 0, need: 6.0,
+        files: &[
+            ("yue2/yue2-3b-q4_0.gguf", hf!("audio-cpp/Yue2-3B-GGUF", "yue2-3b-q4_0.gguf"), 2665641504, "b80215b59a7fe41a4c76b6163c0ae1031672f892b5951d66fefaa2053a815029"),
+            ("yue2/yue2-vae-f16.gguf", hf!("audio-cpp/Yue2-3B-GGUF", "yue2-vae-f16.gguf"), 265218656, "d4f4a05d8f291ae820cd1e43609da3fa91b56465810091a2b08c3350b751719d"),
+            ("yue2/sidecars/yue2-generation-config.json", hf!("audio-cpp/Yue2-3B-GGUF", "sidecars/yue2-generation-config.json"), 466, "203830cebde6e3644eb291925362990d198e66c3b6006cd11f1aaa21904bcc61"),
+            ("yue2/sidecars/yue2-model-config.json", hf!("audio-cpp/Yue2-3B-GGUF", "sidecars/yue2-model-config.json"), 959, "ad3477bbef890bf98ae196c1e4b44779494a6231c4ab66f32708eabadf265329"),
+            ("yue2/sidecars/yue2-qwen.tiktoken", hf!("audio-cpp/Yue2-3B-GGUF", "sidecars/yue2-qwen.tiktoken"), 2561218, "b2b1b8dfb5cc5f024bafc373121c6aba3f66f9a5a0269e243470a1de16a33186"),
+            ("yue2/sidecars/yue2-vae-config.json", hf!("audio-cpp/Yue2-3B-GGUF", "sidecars/yue2-vae-config.json"), 1378, "f0191bb9694009956de44e0c361a6f1334760be4c8f848e599bde242a54a0970"),
+        ],
+        args: &[],
+    },
+    Asset {
+        id: song::SWAP, name: "Ma voix chante", what: "Remplace la voix d'une chanson par la tienne, à partir d'un enregistrement. HTDemucs et SoulX-Singer.", kind: Kind::Swap, steps: 8, need: 3.0,
+        files: &[
+            ("htdemucs-q8.gguf", hf!("audio-cpp/audio.cpp-gguf", "HTDemucs-GGUF/htdemucs-q8_0.gguf"), 61940768, "b0f532ac6e5f373aeb11fa0df73253251e133832d9c8b9942dc58f50bc5b4388"),
+            ("soulx-singer-svc-q8.gguf", hf!("audio-cpp/SoulX-Singer-GGUF", "SoulX-Singer-SVC-GGUF/soulx-singer-svc-q8_0.gguf"), 1593903776, "1ed47055d338ddaadd7951fd8e19057fb9c367725c91e21b1b3761515db39bbb"),
+        ],
+        args: &["{0}", "{1}"],
+    },
     Asset {
         id: "whisper-base", name: "Whisper base", what: "Rapide, pour un son net.", kind: Kind::Listen, steps: 0, need: 0.5,
         files: &[("ggml-base-q5_1.bin", hf!("ggerganov/whisper.cpp", "ggml-base-q5_1.bin"), 59707625, "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898")],
@@ -190,7 +258,26 @@ pub static ASSETS: &[Asset] = &[
 ];
 
 pub fn asset(id: &str) -> Option<&'static Asset> {
-    ASSETS.iter().find(|a| a.id == id)
+    ASSETS.iter().find(|a| a.id == id).or_else(|| hub::known().into_iter().find(|a| a.id == id))
+}
+
+/// Le catalogue, puis les modèles pris sur Hugging Face.
+pub fn all() -> impl DoubleEndedIterator<Item = &'static Asset> {
+    ASSETS.iter().chain(hub::known())
+}
+
+/// À l'aise ou non sur cette machine, pour un modèle qui demande `need` Go.
+pub fn level(kind: Kind, need: f32, b: &Budget) -> Level {
+    match kind {
+        Kind::Image | Kind::Music | Kind::Song | Kind::Video if need > b.ram + b.vram => Level::No,
+        Kind::Image if need <= b.vram => Level::Great,
+        Kind::Image if need <= 3.5 => Level::Ok,
+        Kind::Video if b.vram >= 8.0 => Level::Great,
+        Kind::Song | Kind::Swap if b.vram < 6.0 => Level::Slow,
+        Kind::Image | Kind::Video => Level::Slow,
+        _ if need > 1.5 && b.vram < 4.0 => Level::Ok,
+        _ => Level::Great,
+    }
 }
 
 impl Asset {
@@ -200,17 +287,13 @@ impl Asset {
     pub fn key(&self) -> String {
         format!("media {}", self.id)
     }
+    /// Le moteur qui le fait fonctionner.
+    pub fn engine(&self) -> &'static str {
+        if self.id == song::YUE { "chant" } else { self.kind.engine() }
+    }
     /// Place sur cette machine.
     pub fn level(&self, b: &Budget) -> Level {
-        match self.kind {
-            Kind::Image | Kind::Music | Kind::Video if self.need > b.ram + b.vram => Level::No,
-            Kind::Image if self.need <= b.vram => Level::Great,
-            Kind::Image if self.need <= 3.5 => Level::Ok,
-            Kind::Video if b.vram >= 8.0 => Level::Great,
-            Kind::Image | Kind::Video => Level::Slow,
-            _ if self.need > 1.5 && b.vram < 4.0 => Level::Ok,
-            _ => Level::Great,
-        }
+        level(self.kind, self.need, b)
     }
     pub fn args(&self, dir: &Path) -> Vec<String> {
         self.args
@@ -224,7 +307,8 @@ impl Asset {
 pub fn installed(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     let mut m = BTreeMap::new();
     for d in dirs.iter().rev().map(|d| d.join("studio")) {
-        for a in ASSETS {
+        hub::load(&d);
+        for a in all() {
             if a.files.iter().all(|f| d.join(f.0).exists()) {
                 m.insert(a.id.to_owned(), d.clone());
             }
@@ -239,17 +323,25 @@ pub fn installed(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
 }
 
 pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
+    install_then(s, a, h, |_| Ok(()));
+}
+
+/// Installe un modèle ; `first` reçoit le dossier avant le premier téléchargement.
+pub fn install_then(s: &Studio, a: &'static Asset, h: Hw, first: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
     s.start(&a.key(), a.name, move |t| {
         // Sans disque assez libre pour de gros modèles, le dossier par défaut suffit ; `room` vérifie la place.
         let _ = engines::choose_home(t, &h);
         if t.stopped() {
             return Err(win::STOPPED.into());
         }
-        if !engines::own(a.kind.engine(), &h) {
-            engines::install(t, a.kind.engine(), &h)?;
+        // Pour les images et les vidéos, notre moteur ne connaît qu'une partie des modèles.
+        if !engines::own(&t.studio, a.engine(), &h) || a.engine() == "sd" && !["dreamshaper", "wan-5b"].contains(&a.id) {
+            engines::install(t, a.engine(), &h)?;
         }
         let dir = t.studio.dirs()[0].join("studio");
         room(&dir, a.files.iter().filter(|f| !dir.join(f.0).exists()).map(|f| f.2).sum())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        first(&dir)?;
         for (k, (name, url, size, sha)) in a.files.iter().enumerate() {
             let what = if a.files.len() > 1 { format!("Téléchargement, fichier {} sur {}", k + 1, a.files.len()) } else { "Téléchargement".into() };
             let to = dir.join(name);
@@ -276,6 +368,7 @@ pub fn install(s: &Studio, a: &'static Asset, h: Hw) {
         t.studio.change(|s| match a.kind {
             Kind::Image => s.image = a.id.into(),
             Kind::Voice => s.voice = a.id.into(),
+            Kind::Read => s.voice = reader::stocks().next().map_or(String::new(), |v| v.0),
             _ => {}
         });
         Ok("Installé".into())
@@ -290,11 +383,14 @@ pub fn remove(s: &Studio, id: &str) -> Result<(), String> {
         s.refresh();
         return Ok(());
     };
-    let kept: Vec<&str> = ASSETS.iter().filter(|o| o.id != id && s.has(o.id).is_some()).flat_map(|o| o.files.iter().map(|f| f.0)).collect();
+    let kept: Vec<&str> = all().filter(|o| o.id != id && s.has(o.id).is_some()).flat_map(|o| o.files.iter().map(|f| f.0)).collect();
     for f in a.files.iter().filter(|f| !kept.contains(&f.0)) {
         let p = at.join(f.0);
         if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) }.map_err(|e| e.to_string())?;
+        // Un sous-dossier du modèle disparaît avec son dernier fichier ; un dossier non vide refuse de lui-même.
+        p.ancestors().skip(1).take(f.0.matches('/').count()).for_each(|d| drop(std::fs::remove_dir(d)));
     }
+    hub::forget(&at, id);
     s.refresh();
     Ok(())
 }
@@ -430,10 +526,92 @@ pub fn paint_args(p: &Paint, at: &Path, out: &Path) -> Vec<String> {
     v
 }
 
-pub fn paint(s: &Studio, p: Paint) {
+/// Écrit une image en PNG. `max` : le plus grand côté voulu, pour agrandir un aperçu.
+fn save(p: &cstudio::paint::Picture, to: &Path, max: u32) -> Result<(), String> {
+    let img = image::RgbImage::from_raw(p.w as u32, p.h as u32, p.rgb.clone()).ok_or("Image incomplète.")?;
+    let k = max / img.width().max(img.height()).max(1);
+    let img = if k > 1 { image::imageops::resize(&img, img.width() * k, img.height() * k, image::imageops::FilterType::Triangle) } else { img };
+    img.save_with_format(to, image::ImageFormat::Png).map_err(|e| format!("L'image ne s'écrit pas : {e}"))
+}
+
+/// L'image de départ, recadrée au centre et mise à la taille demandée.
+fn start_from(p: &Path, (w, h): (u32, u32)) -> Result<cstudio::paint::Picture, String> {
+    let i = picture(p, 4096).ok_or("L'image de départ ne se lit pas.")?;
+    let (iw, ih) = (i.resolution()[0] as u32, i.resolution()[1] as u32);
+    let rgb: Vec<u8> = i.pixels().iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
+    let img = image::RgbImage::from_raw(iw, ih, rgb).ok_or("L'image de départ ne se lit pas.")?;
+    let k = (iw as f64 / w as f64).min(ih as f64 / h as f64);
+    let (cw, ch) = (((w as f64 * k) as u32).clamp(1, iw), ((h as f64 * k) as u32).clamp(1, ih));
+    let cut = image::imageops::crop_imm(&img, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
+    let img = image::imageops::resize(&cut, w, h, image::imageops::FilterType::Triangle);
+    Ok(cstudio::paint::Picture { w: w as usize, h: h as usize, rgb: img.into_raw() })
+}
+
+/// Le fichier du modèle, si notre moteur sait dessiner avec.
+fn ours(p: &Paint, at: &Path) -> Option<PathBuf> {
+    let file = match asset(&p.model) {
+        Some(a) if a.files.len() == 1 => at.join(a.files[0].0),
+        Some(_) => return None,
+        None => at.to_owned(),
+    };
+    cstudio::paint::knows(&file).then_some(file)
+}
+
+/// Le dessin par notre moteur.
+fn draw(t: &Ticket, p: &Paint, file: &Path, out: &Path) -> Result<(), String> {
+    use cstudio::paint::{Ask, Event, Way};
+    let args = asset(&p.model).map_or(&[][..], |a| a.args);
+    let after = |k: &str| args.iter().position(|a| *a == k).and_then(|i| args.get(i + 1)).copied();
+    let from = p.from.as_ref().map(|f| start_from(f, p.size)).transpose()?;
+    let ask = Ask {
+        prompt: &p.prompt,
+        avoid: "",
+        size: (p.size.0 as usize, p.size.1 as usize),
+        steps: p.steps as usize,
+        guide: after("--cfg-scale").and_then(|v| v.parse().ok()).unwrap_or(7.0),
+        seed: p.seed,
+        way: if after("--sampling-method") == Some("lcm") { Way::Lcm } else { Way::Euler },
+        from: from.as_ref().map(|f| (f, p.strength)),
+    };
+    let mut shown = (String::new(), 0);
+    let pic = cstudio::paint::paint(file, &ask, cstudio::os::physical_cores(), &mut |e| {
+        let (note, part) = match e {
+            Event::Load => ("Chargement du modèle", 0.0),
+            Event::Draw(x) => ("Dessin", x),
+            Event::Finish(x) => ("Finition", x),
+            Event::View(v) => {
+                let _ = save(v, &preview(), 512);
+                t.studio.0.ctx.request_repaint();
+                return !t.stopped();
+            }
+        };
+        let now = (note.to_owned(), (part * 100.0) as u64);
+        if now != shown {
+            t.edit(|j| (j.note, j.done, j.total) = (now.0.clone(), now.1, if part > 0.0 { 100 } else { 0 }));
+            t.studio.0.ctx.request_repaint();
+            shown = now;
+        }
+        !t.stopped()
+    })
+    .map_err(|e| if t.stopped() { win::STOPPED.into() } else { e })?;
+    save(&pic, out, 0)
+}
+
+pub fn paint(s: &Studio, p: Paint, h: Hw) {
     s.start("image", "Image", move |t| {
-        let exe = engines::ready(t, "sd", "sd-cli.exe")?.ok_or("Installe d'abord un modèle d'images.")?;
         let at = t.studio.has(&p.model).ok_or("Ce modèle n'est plus là.")?;
+        if let Some(file) = ours(&p, &at).filter(|_| engines::own(&t.studio, "sd", &h)) {
+            t.note("Chargement du modèle");
+            t.studio.free_memory();
+            let dir = t.studio.out(Kind::Image);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(preview());
+            let (out, since) = (dir.join(format!("image-{}.png", stamp())), Instant::now());
+            draw(t, &p, &file, &out)?;
+            t.studio.0.ctx.request_repaint();
+            return Ok(format!("{}\n{:.0} s", out.display(), since.elapsed().as_secs_f32()));
+        }
+        let exe = engines::ready(t, "sd", "sd-cli.exe")?.map_or_else(|| engines::install(t, "sd", &h).and_then(|_| engines::ready(t, "sd", "sd-cli.exe")).and_then(|e| e.ok_or("Installe d'abord un modèle d'images.".into())), Ok)?;
         t.note("Chargement du modèle");
         t.studio.free_memory(); // le modèle de texte et l'image se gêneraient
         let dir = t.studio.out(Kind::Image);
@@ -675,7 +853,9 @@ pub fn listen(s: &Studio, model: String, file: PathBuf) {
     s.start("ecoute", "Transcription", move |t| {
         let at = t.studio.has(&model).ok_or("Ce modèle n'est plus là.")?;
         let a = asset(&model).ok_or("Modèle inconnu.")?;
-        if cstudio::ear::cpu_ok() {
+        // Sans l'autre moteur sous la main, le nôtre reste là.
+        let apart = engines::other(&t.studio, "ecoute") && engines::exe("ecoute", "whisper-cli.exe").is_some();
+        if cstudio::ear::cpu_ok() && !apart {
             t.note("Lecture du fichier");
             match voice::decode(&file, 16_000, 4.0 * 3600.0) {
                 Ok(x) => {
@@ -827,7 +1007,10 @@ mod tests {
     #[test]
     fn catalogue_is_consistent() {
         for a in ASSETS {
-            assert!(a.files.iter().all(|f| f.3.len() == 64 && f.1.starts_with("https://") && !f.0.contains(['/', '\\'])), "{}", a.id);
+            assert!(a.files.iter().all(|f| f.3.len() == 64 && f.1.starts_with("https://") && !f.0.contains(['\\', ':']) && f.0.split('/').all(|p| !matches!(p, "" | "." | ".."))), "{}", a.id);
+            if matches!(a.kind, Kind::Song | Kind::Swap | Kind::Read) {
+                continue; // ces modèles prennent leurs fichiers par leur nom
+            }
             if a.kind == Kind::Music {
                 assert!(a.args(Path::new("")).iter().all(|x| !x.contains(['/', '\\', '{'])), "chemins relatifs attendus");
             }

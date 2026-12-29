@@ -58,7 +58,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Page IA en local](docs/media/ia.webp)
 ![Recherche dans Hugging Face](docs/media/huggingface.webp)
 
-**CStudio.** Discuter, coder, lire des images et des documents, créer des images, des vidéos, de la musique et des bruitages, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet.
+**CStudio.** Discuter, coder, lire des images et des documents, créer des images, des vidéos, des chansons, de la musique et des bruitages, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet.
 
 ![Discussion avec un modèle de 30 milliards de paramètres](docs/media/cstudio.webp)
 ![Création d'une image](docs/media/cstudio-images.webp)
@@ -68,8 +68,13 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 - Un modèle de 4 milliards de paramètres écrit à 20 tokens/s sur le processeur seul, avec 1,6 Go de RAM. llama.cpp en fait 7 avec le même modèle.
 - Un modèle de 117 milliards de paramètres répond aussi, réparti sur deux SSD : juste, mais à moins d'un token par seconde.
 - Des morceaux de musique instrumentale jusqu'à dix minutes, et la suite d'un morceau déjà créé, avec un autre style si tu veux. Trois minutes de musique demandent environ trois minutes de calcul sur le portable de la démonstration. Sur Mac, deux minutes au plus.
-- Conversation à voix haute, clonage d'une voix, projets et dossiers pour ranger les discussions, et une page de réglages complète.
-- Des vidéos sans grosse carte : un modèle de 30 milliards de paramètres, réduit de 60 à 18 Go pendant son arrivée, a créé une seconde de vidéo en 45 min sur ce même portable, avec une carte de 2 Go. Le calcul peut s'arrêter et reprendre.
+- Des chansons avec paroles : rap, R&B, pop, K-pop, afrobeats et onze autres styles. Colle tes paroles ou fais-les écrire, choisis la durée ou laisse le modèle décider. Trente secondes chantées demandent 2 min 37 s sur ce portable. Ta voix, enregistrée ou envoyée une fois, peut remplacer celle du modèle. Sur Mac, les chansons ne sont pas encore disponibles.
+- Une lecture à voix haute naturelle : douze voix, ou la tienne à partir de dix secondes d'enregistrement. Treize façons de parler se placent dans le texte (`[joyeux]`, `[triste]`, `[chuchoté]`), ainsi que des silences (`[pause 2s]`), avec la vitesse et l'intonation au choix. Un texte de 12 400 caractères a donné 16 min de son en 10 min. Pas encore sur Mac, où les voix légères restent disponibles.
+- Dans la recherche Hugging Face, les modèles d'images, de vidéo, de voix, de musique et de transcription que CStudio sait lancer s'installent en un clic, avec les fichiers qui les accompagnent.
+- Notre moteur calcule par défaut. Les réglages permettent de lui préférer llama.cpp, sa3.cpp, whisper.cpp ou stable-diffusion.cpp.
+- Conversation à voix haute, projets et dossiers pour ranger les discussions, et une page de réglages complète.
+- Des images sans carte graphique : 512 × 512 en moins de 50 s sur le processeur de ce portable, à partir d'un texte ou d'une autre image.
+- Des vidéos sans grosse carte : une seconde en 832 × 480 en moins de 11 min avec Wan 2.2 5B, sur le processeur seul. Un modèle de 30 milliards de paramètres, réduit de 60 à 18 Go pendant son arrivée, a créé une seconde de vidéo en 45 min sur ce même portable, avec une carte de 2 Go. Le calcul peut s'arrêter et reprendre.
 - Les modèles viennent d'Ollama ou de Hugging Face, et s'installent dans CStudio, Ollama, LM Studio ou plusieurs à la fois. configmam conseille le plus adapté.
 - Au premier lancement, CStudio télécharge le moteur de ta carte graphique, s'il y en a une.
 - Claude Code, opencode, Codex et DeepSeek Harness s'ouvrent branchés sur ton modèle, sans toucher à leur configuration.
@@ -165,4 +170,4 @@ Pour écrire un token, la machine relit les poids actifs du modèle. La vitesse 
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE). Les programmes dont notre moteur s'inspire sont cités dans [LICENCES-TIERCES.md](LICENCES-TIERCES.md). Chaque modèle garde sa propre licence ; YuE2 est réservé à un usage non commercial.

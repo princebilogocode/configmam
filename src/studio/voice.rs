@@ -24,6 +24,8 @@ pub const MODEL: &str = "pocket-fr";
 pub const CLEANER: &str = "nettoyage";
 /// Début de l'identifiant d'une voix personnelle dans les réglages.
 pub const OWN: &str = "perso:";
+/// L'empreinte d'une voix, à côté de son enregistrement.
+pub const PRINT: &str = "empreinte.bin";
 
 /// Une voix enregistrée par l'utilisateur.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,8 +60,26 @@ pub fn list() -> Vec<Own> {
     v
 }
 
+/// Les voix qui peuvent lire ici : identifiant, nom et description. Les siennes d'abord.
+pub fn choices(s: &Studio) -> Vec<(String, String, String)> {
+    choices_of(s, list())
+}
+pub fn choices_of(s: &Studio, mine: Vec<Own>) -> Vec<(String, String, String)> {
+    let natural = s.has(reader::MODEL).is_some();
+    let mut v = vec![];
+    if natural || s.has(MODEL).is_some() {
+        v.extend(mine.into_iter().map(|o| (o.id, o.name, "ta voix".into())));
+    }
+    if natural {
+        v.extend(reader::stocks().map(|(id, x)| (id, x.name.into(), x.what.into())));
+    }
+    v.extend(media::all().filter(|a| a.kind == media::Kind::Voice && s.has(a.id).is_some()).map(|a| (a.id.into(), a.name.into(), "voix légère".into())));
+    v
+}
+
 pub fn remove(o: &Own) -> Result<(), String> {
-    // Seulement nos deux fichiers : le dossier reste s'il contient autre chose.
+    // Seulement nos fichiers : le dossier reste s'il contient autre chose.
+    let _ = std::fs::remove_file(o.dir.join(PRINT));
     for f in ["voix.wav", "voix.json"] {
         std::fs::remove_file(o.dir.join(f)).map_err(|e| e.to_string())?;
     }
@@ -497,7 +517,7 @@ pub fn pieces(text: &str, max: usize) -> Vec<String> {
 
 /// Secondes de son à préparer avant de commencer, pour que la lecture ne rattrape pas la création.
 /// `total` : durée estimée du texte ; `speed` : secondes de son créées par seconde.
-fn lead(total: f32, speed: f32) -> f32 {
+pub(super) fn lead(total: f32, speed: f32) -> f32 {
     (total * (1.0 - speed * 0.95)).clamp(0.4, 12.0)
 }
 
@@ -812,6 +832,11 @@ pub fn learn(s: &Studio, name: String, from: From) {
             return Err(e);
         }
         let id = format!("{OWN}{}", dir.file_name().unwrap_or_default().to_string_lossy());
+        if t.studio.has(reader::MODEL).is_some() {
+            t.note("Étude de la voix");
+            // Un échec se dira à la première lecture.
+            let _ = reader::print(&t.studio, &Own { id: id.clone(), name: String::new(), dir });
+        }
         t.studio.change(|s| s.voice = id);
         Ok(format!("La voix « {} » est prête.", name.trim()))
     });

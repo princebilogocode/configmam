@@ -23,6 +23,8 @@ mod models_page;
 mod voice_page;
 #[path = "app_music.rs"]
 mod music_page;
+#[path = "app_song.rs"]
+mod song_page;
 #[path = "app_studio.rs"]
 mod studio_page;
 use installed_page::{Act, By, Removal, Shelf, Stop, soft_menu};
