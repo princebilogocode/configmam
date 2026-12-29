@@ -64,9 +64,17 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Création d'une image](docs/media/cstudio-images.webp)
 ![Vidéo créée par un modèle de 30 milliards de paramètres sur une carte de 2 Go](docs/media/cstudio-videos.webp)
 
-- Un modèle de 18,6 Go tourne sur un PC de 16 Go : CStudio le répartit entre la carte, la RAM et le SSD. Mesuré à 6,4 tokens/s sur le portable de la démonstration, et moins quand d'autres logiciels occupent la mémoire.
+Les grands modèles d'OpenAI, gpt-oss-120b et gpt-oss-20b, y tournent aussi, comme Qwen3-Coder 30B. CStudio garde en mémoire les parties les plus demandées et lit le reste sur le SSD. Vitesses d'écriture mesurées sur le portable de la démonstration, avec 16 Go de RAM :
+
+| Modèle | Taille | Fidèle (calcul exact) | Équilibré (conseillé) | Rapide |
+|---|---|---|---|---|
+| **gpt-oss-120b**, 117 milliards de paramètres | 63,4 Go, réparti sur deux SSD | 0,40 token/s | 0,31 token/s, mémoire encore vide | 0,52 à 0,84 token/s |
+| **gpt-oss-20b** | 12,1 Go | non donné | 4,3 tokens/s | 5,1 tokens/s |
+| Qwen3-Coder 30B | 18,6 Go | 4,1 tokens/s | 6,4 tokens/s | 7,7 tokens/s |
+
+gpt-oss-120b est quatre fois plus gros que la mémoire de ce PC. Il répond juste et en bon français, mais quelques phrases demandent plusieurs minutes : garde-le pour les questions qui peuvent attendre. gpt-oss-20b convient mieux à une discussion. Ces vitesses baissent quand d'autres logiciels occupent la mémoire.
+
 - Un modèle de 4 milliards de paramètres écrit à 20 tokens/s sur le processeur seul, avec 1,6 Go de RAM. llama.cpp en fait 7 avec le même modèle.
-- Un modèle de 117 milliards de paramètres répond aussi, réparti sur deux SSD : juste, mais à moins d'un token par seconde.
 - Des morceaux de musique instrumentale jusqu'à dix minutes, et la suite d'un morceau déjà créé, avec un autre style si tu veux. Trois minutes de musique demandent environ trois minutes de calcul sur le portable de la démonstration. Sur Mac, deux minutes au plus.
 - Des chansons avec paroles : rap, R&B, pop, K-pop, afrobeats et onze autres styles. Colle tes paroles ou fais-les écrire, choisis la durée ou laisse le modèle décider. Trente secondes chantées demandent 2 min 37 s sur ce portable. Ta voix, enregistrée ou envoyée une fois, peut remplacer celle du modèle. Sur Mac, les chansons ne sont pas encore disponibles.
 - Une lecture à voix haute naturelle : douze voix, ou la tienne à partir de dix secondes d'enregistrement. Treize façons de parler se placent dans le texte (`[joyeux]`, `[triste]`, `[chuchoté]`), ainsi que des silences (`[pause 2s]`), avec la vitesse et l'intonation au choix. Un texte de 12 400 caractères a donné 16 min de son en 10 min. Pas encore sur Mac, où les voix légères restent disponibles.
