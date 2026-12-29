@@ -35,7 +35,7 @@ jobs:
           xcrun simctl install "$ID" "$APP"
           for page in "cstudio texte" "modeles texte" "cstudio voix" "cstudio image" "appareil texte"; do
             set -- $page
-            xcrun simctl launch --terminate-running-process "$ID" io.github.princebilogocode.configmam -page "$1" -mode "$2"
+            xcrun simctl launch --terminate-running-process "$ID" com.iconedor.cstudio -page "$1" -mode "$2"
             sleep 15
             xcrun simctl io "$ID" screenshot "capture-$1-$2.png"
             # L'application doit être encore ouverte.

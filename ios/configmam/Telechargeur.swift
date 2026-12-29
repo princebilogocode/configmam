@@ -22,7 +22,7 @@ final class Telechargeur: NSObject {
     @ObservationIgnored var reveil: (() -> Void)?
 
     @ObservationIgnored private lazy var session: URLSession = {
-        let c = URLSessionConfiguration.background(withIdentifier: "io.github.princebilogocode.configmam.modeles")
+        let c = URLSessionConfiguration.background(withIdentifier: "com.iconedor.cstudio.modeles")
         c.isDiscretionary = false
         c.sessionSendsLaunchEvents = true
         return URLSession(configuration: c, delegate: self, delegateQueue: nil)

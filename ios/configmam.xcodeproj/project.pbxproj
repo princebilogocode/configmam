@@ -61,7 +61,7 @@
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/coeur/$(PLATFORM_NAME)";
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = "-lcoeur";
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.princebilogocode.configmam;
+				PRODUCT_BUNDLE_IDENTIFIER = com.iconedor.cstudio;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -96,7 +96,7 @@
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/coeur/$(PLATFORM_NAME)";
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = "-lcoeur";
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.princebilogocode.configmam;
+				PRODUCT_BUNDLE_IDENTIFIER = com.iconedor.cstudio;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
