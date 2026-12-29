@@ -216,7 +216,7 @@ fn ask(t: &Ticket, model: &str, idea: &str, style: &str, language: &str, secs: u
     let port = t.studio.ensure()?;
     call(port, "POST", "/cstudio/charger", Some(&json!({"model": model, "images": false})), Duration::from_secs(600))?;
     if t.stopped() {
-        return Err(win::STOPPED.into());
+        return Err("Arrêté.".into());
     }
     t.note("Écriture");
     let (code, mut r) = send(port, "POST", "/v1/chat/completions", Some(&request(model, idea, style, language, secs)), Duration::from_secs(1800))?;
@@ -229,7 +229,7 @@ fn ask(t: &Ticket, model: &str, idea: &str, style: &str, language: &str, secs: u
     for l in r.lines() {
         if t.stopped() {
             let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({})), Duration::from_secs(5));
-            return Err(win::STOPPED.into());
+            return Err("Arrêté.".into());
         }
         let l = l.map_err(|e| format!("L'écriture s'est interrompue : {e}"))?;
         let Some(v) = l.strip_prefix("data:").and_then(|d| serde_json::from_str::<Value>(d.trim()).ok()) else { continue };

@@ -896,6 +896,9 @@ impl App {
                         let b = Button::new(RichText::new("Créer l'image").color(p.bg)).fill(if ok { p.brand } else { p.dim });
                         if ui.add_enabled(ok, b).clicked() {
                             let seed = self.desk.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64 & 0x7FFF_FFFF));
+                            // Sinon l'ébauche de l'image précédente s'affiche en attendant la nouvelle.
+                            let _ = std::fs::remove_file(media::preview());
+                            self.desk.pics.remove(&media::preview());
                             media::paint(&s, Paint { model: model.clone(), prompt: self.desk.prompt.trim().to_owned(), size: self.desk.size, steps, seed, from: self.desk.from.clone(), strength: self.desk.strength }, h.clone());
                         }
                     });

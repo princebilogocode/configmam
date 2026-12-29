@@ -82,6 +82,9 @@ struct Recipe {
 }
 
 const FAST: &[&str] = &["turbo", "lightning", "lcm", "hyper", "schnell", "dmd"];
+/// Les familles que notre moteur calcule sans aide.
+pub const SD15: &str = "Famille Stable Diffusion 1.5.";
+pub const WAN5: &str = "Famille Wan 2.2 5B Turbo.";
 const LATER: &str = "CStudio ne sait pas encore lancer ce type de modèle.";
 const PIECE: &str = "Ce fichier n'est qu'une partie d'un modèle.";
 
@@ -125,7 +128,7 @@ fn recognise(name: &str, head: &[u8]) -> Result<Recipe, &'static str> {
             // Un Stable Diffusion converti ne dit pas sa famille, mais ses tenseurs ont gardé leur nom.
             ("" | "sd" | "sdxl", _) if let Some(xl) = whole(|p| head.windows(p.len()).any(|w| w == p.as_bytes())) => Ok(checkpoint(&low, xl)),
             // Même architecture et mêmes compagnons que celui du catalogue ; sans « turbo », il faudrait dix fois plus d'étapes.
-            ("wan", 825) if has(&["ti2v-5b", "ti2v_5b"]) && fast => Ok(Recipe { kind: Kind::Video, what: "Famille Wan 2.2 5B Turbo.", steps: 4, more: 0.6, args: vec!["{0}", "{1}", "{2}"], with: &[UMT5, TAE22] }),
+            ("wan", 825) if has(&["ti2v-5b", "ti2v_5b"]) && fast => Ok(Recipe { kind: Kind::Video, what: WAN5, steps: 4, more: 0.6, args: vec!["{0}", "{1}", "{2}"], with: &[UMT5, TAE22] }),
             ("audiocpp", _) => Err("CStudio ne sait pas encore piloter ce modèle de son."),
             _ => Err(LATER),
         };
@@ -158,7 +161,7 @@ fn checkpoint(low: &str, xl: bool) -> Recipe {
     if v_pred {
         args.extend(["--prediction", "v"]);
     }
-    let what = if xl { "Famille SDXL. Choisis le format « Grand » pour le meilleur résultat." } else { "Famille Stable Diffusion 1.5." };
+    let what = if xl { "Famille SDXL. Choisis le format « Grand » pour le meilleur résultat." } else { SD15 };
     Recipe { kind: Kind::Image, what, steps: if fast { 6 } else { 25 }, more: 1.0, args, with: &[] }
 }
 
@@ -329,6 +332,14 @@ mod tests {
         old.extend(full[..2].join(" ").bytes());
         assert!(recognise("sd.gguf", &old).is_err());
         old.extend(b"cond_stage_model.transformer.x");
+        // Notre moteur suffit pour cette famille : rien d'autre à télécharger. Pas pour les autres, ni pour un réglage qu'il n'a pas.
+        let alone = |n: &str, h: &[u8]| {
+            let r = recognise(n, h).unwrap();
+            media::ours_alone("hf-x", r.what, &r.args)
+        };
+        assert!(alone("DreamShaper8_LCM.gguf", &old) && !alone("sd15-vpred.gguf", &old));
+        assert!(!alone("x/Juggernaut-XL_v9.safetensors", &st(&full)) && !alone("z-image-turbo-Q4.gguf", &gg("lumina2", 453)));
+        assert!(alone("x/Wan2.2-TI2V-5B-Turbo-GGUF/a-Q3_K_S.gguf", &gg("wan", 825)));
         assert_eq!(recognise("DreamShaper8_LCM.gguf", &old).unwrap().steps, 6);
         assert_eq!(recognise("ggml-small.bin", b"lmgg\0\0\0\0").unwrap().kind, Kind::Listen);
         for (n, h) in [("flux1-dev.gguf", gg("flux", 780)), ("qwen.gguf", gg("qwen_image", 1933)), ("a.gguf", gg("audiocpp", 1400)), ("b.gguf", b"GGUF".to_vec()), ("c.bin", vec![])] {

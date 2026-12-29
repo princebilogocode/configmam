@@ -335,7 +335,7 @@ pub fn install_then(s: &Studio, a: &'static Asset, h: Hw, first: impl FnOnce(&Pa
             return Err(win::STOPPED.into());
         }
         // Pour les images et les vidéos, notre moteur ne connaît qu'une partie des modèles.
-        if !engines::own(&t.studio, a.engine(), &h) || a.engine() == "sd" && !["dreamshaper", "wan-5b"].contains(&a.id) {
+        if !engines::own(&t.studio, a.engine(), &h) || a.engine() == "sd" && !ours_alone(a.id, a.what, a.args) {
             engines::install(t, a.engine(), &h)?;
         }
         let dir = t.studio.dirs()[0].join("studio");
@@ -547,10 +547,16 @@ fn start_from(p: &Path, (w, h): (u32, u32)) -> Result<cstudio::paint::Picture, S
     Ok(cstudio::paint::Picture { w: w as usize, h: h as usize, rgb: img.into_raw() })
 }
 
+/// Notre moteur calcule-t-il ce modèle sans aide ? S'il se trompe, l'autre moteur s'installe au premier dessin.
+pub fn ours_alone(id: &str, what: &str, args: &[&str]) -> bool {
+    !args.contains(&"--prediction") && (["dreamshaper", "wan-5b"].contains(&id) || [hub::SD15, hub::WAN5].contains(&what))
+}
+
 /// Le fichier du modèle, si notre moteur sait dessiner avec.
 fn ours(p: &Paint, at: &Path) -> Option<PathBuf> {
     let file = match asset(&p.model) {
-        Some(a) if a.files.len() == 1 => at.join(a.files[0].0),
+        // Ce réglage n'est pas écrit dans le fichier, et notre moteur ne l'a pas : l'image serait grise.
+        Some(a) if a.files.len() == 1 && !a.args.contains(&"--prediction") => at.join(a.files[0].0),
         Some(_) => return None,
         None => at.to_owned(),
     };
@@ -592,8 +598,7 @@ fn draw(t: &Ticket, p: &Paint, file: &Path, out: &Path) -> Result<(), String> {
             shown = now;
         }
         !t.stopped()
-    })
-    .map_err(|e| if t.stopped() { win::STOPPED.into() } else { e })?;
+    })?;
     save(&pic, out, 0)
 }
 
