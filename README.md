@@ -2,9 +2,9 @@
 
 Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine, trie les modèles qui tiennent dans sa mémoire et les lance avec Ollama. Son onglet CStudio fait tourner des IA sans autre logiciel, même plus grosses que ta mémoire. configmam montre aussi, en direct, quel logiciel utilise quoi, et désinstalle les logiciels avec leurs restes.
 
-Applications natives Windows et macOS, écrites en Rust. Gratuites, sous licence MIT.
+Applications natives Windows, macOS et Android, avec un moteur écrit en Rust. Gratuites, sous licence MIT.
 
-**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (6 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) · [voir le site](https://princebilogocode.github.io/configmam/)
+**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (6 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) ou **[télécharger pour Android](https://github.com/princebilogocode/configmam/releases/download/v0.1.0-mobile/configmam-android.apk)** (7 Mo, Android 9 ou plus récent) · [voir le site](https://princebilogocode.github.io/configmam/)
 
 L'installateur Windows et le paquet macOS ne sont pas signés par un développeur. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ». Sous macOS, au premier lancement d'une version téléchargée, fais un clic droit sur l'application, puis « Ouvrir ».
 

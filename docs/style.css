@@ -137,6 +137,12 @@ section > h2 + p { margin-top: 1.2rem; }
 .nettoyage li::marker { font-weight: 640; color: var(--marque); }
 .nettoyage img { border-radius: 12px; }
 
+/* sur téléphone */
+.telephone .deux { display: grid; grid-template-columns: minmax(17rem, 1fr) minmax(0, 1.5fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; }
+.telephone h2 + p, .telephone .grand + p { margin-top: 1.2rem; }
+.ecrans { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(.6rem, 1.4vw, 1.2rem); }
+.ecrans img { border-radius: clamp(10px, 1.4vw, 20px); box-shadow: 0 0 0 1.5px var(--trait); }
+
 .leger p.enorme { font-stretch: 112%; font-weight: 560; font-size: clamp(1.6rem, 3.5vw, 3rem); line-height: 1.16; letter-spacing: -.022em; max-width: 26ch; }
 
 .prendre { background: var(--marque); color: #fff; }
@@ -149,11 +155,14 @@ section > h2 + p { margin-top: 1.2rem; }
 footer { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding: 2rem var(--marge); color: var(--doux); }
 
 @media (max-width: 860px) {
-  .accueil .tete, .film .deux, .vue, .nettoyage .deux, .creer, .choisir { grid-template-columns: minmax(0, 1fr); }
+  .accueil .tete, .film .deux, .vue, .nettoyage .deux, .telephone .deux, .creer, .choisir { grid-template-columns: minmax(0, 1fr); }
   .barre { gap: 1rem; }
   .barre .lien { display: none; }
   .film video { order: -1; }
   .modeles li span.d { display: none; }
+  .modeles li { gap: .5rem; font-size: .92rem; }
+  .ecrans { grid-template-columns: repeat(3, 68%); overflow-x: auto; scroll-snap-type: x proximity; margin-inline: calc(var(--marge) * -1); padding: 2px var(--marge) .6rem; }
+  .ecrans img { scroll-snap-align: center; border-radius: 16px; }
   .seg.w { font-size: 0; }
   .seg { padding-inline: .5rem; font-size: .85rem; }
 }

@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>configmam : les IA que ton PC peut lancer</title>
-<meta name="description" content="Application Windows et macOS gratuite et open source. Elle lit ta configuration, montre les IA que ton ordinateur peut lancer en local et les installe. Avec CStudio : discussion, images, vidéos et musique, même sur une petite carte graphique.">
+<meta name="description" content="Application Windows, macOS et Android gratuite et open source. Elle lit ta configuration, montre les IA que ton ordinateur peut lancer en local et les installe. Avec CStudio : discussion, images, vidéos et musique, même sur une petite carte graphique.">
 <meta property="og:title" content="configmam : les IA que ton PC peut lancer">
-<meta property="og:description" content="Gratuit, open source, 6 Mo à télécharger. Pour Windows 10 et 11 et macOS (Mac à puce Apple).">
+<meta property="og:description" content="Gratuit, open source, 6 Mo à télécharger. Pour Windows 10 et 11, macOS (Mac à puce Apple) et Android.">
 <meta property="og:image" content="https://princebilogocode.github.io/configmam/media/partage.png">
 <meta name="theme-color" content="#dfe9e6">
 <link rel="icon" href="icone.svg" type="image/svg+xml">
 <link rel="preload" href="archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?3">
+<link rel="stylesheet" href="style.css?5">
 </head>
 <body>
 <nav class="barre" aria-label="Principale">
@@ -19,6 +19,7 @@
   <a class="lien" href="#cstudio">CStudio</a>
   <a class="lien" href="#film">Démonstration</a>
   <a class="lien" href="#visite">Visite</a>
+  <a class="lien" href="#telephone">Téléphone</a>
   <a class="lien" href="https://github.com/princebilogocode/configmam">Code source</a>
   <a class="bouton" href="#prendre">Télécharger</a>
 </nav>
@@ -32,7 +33,8 @@
       <div class="actions">
         <a class="bouton" href="https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe">Télécharger pour Windows</a>
         <a class="bouton secondaire" href="https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg">Télécharger pour macOS</a>
-        <span class="note">5 à 6 Mo, gratuit, open source</span>
+        <a class="bouton secondaire" href="https://github.com/princebilogocode/configmam/releases/download/v0.1.0-mobile/configmam-android.apk">Télécharger pour Android</a>
+        <span class="note">5 à 7 Mo, gratuit, open source</span>
       </div>
     </div>
   </div>
@@ -158,6 +160,28 @@
   </div>
 </section>
 
+<section class="telephone" id="telephone">
+  <div class="deux">
+    <div>
+      <h2>Aussi dans ton téléphone</h2>
+      <p class="grand">L'application Android fait tourner les modèles dans l'appareil. Une fois le modèle installé, elle répond, lit et dessine sans connexion.</p>
+      <p>La page Modèles place en haut ceux que ton téléphone supporte. Cherche dans Hugging Face par nom, trie les résultats, choisis un modèle de texte, sans censure, de voix ou d'images.</p>
+      <dl class="temps">
+        <div><dt>Discuter avec Bonsai 2 2B</dt><dd>15,7 tokens/s</dd></div>
+        <div><dt>Lire 5 secondes de texte</dt><dd>11 s</dd></div>
+        <div><dt>Dessiner une image de 384 × 384</dt><dd>1 min 09</dd></div>
+      </dl>
+      <p class="note">Mesuré sur un téléphone à puce Helio G99 avec 8 Go de RAM. Il faut Android 9 ou plus récent et une puce ARM 64 bits. La musique et la vidéo restent sur ordinateur.</p>
+      <div class="actions"><a class="bouton" href="https://github.com/princebilogocode/configmam/releases/download/v0.1.0-mobile/configmam-android.apk">Télécharger l'APK</a> <a href="https://github.com/princebilogocode/configmam/releases/tag/v0.1.0-mobile">Version iPhone et détails</a></div>
+    </div>
+    <div class="ecrans">
+      <img src="media/tel-modeles.webp" alt="Page Modèles sur Android : un modèle d'images conseillé, puis la recherche Hugging Face" width="620" height="1248" loading="lazy">
+      <img src="media/tel-images.webp" alt="Image créée dans le téléphone à partir de la description « une pirogue sur un fleuve au coucher du soleil »" width="620" height="1248" loading="lazy">
+      <img src="media/tel-voix.webp" alt="Page Voix sur Android : choix de la voix, du ton et de la vitesse, avec un texte déjà lu" width="620" height="1248" loading="lazy">
+    </div>
+  </div>
+</section>
+
 <section class="nettoyage">
   <div class="deux">
     <div>
@@ -180,9 +204,9 @@
 
 <section class="prendre" id="prendre">
   <h2>Installe configmam</h2>
-  <p class="grand">Pour Windows 10 et 11, 64 bits, et pour macOS sur Mac à puce Apple. Sans compte et sans droits administrateur. CStudio est compris. Les cartes AMD sont prévues, mais pas encore essayées sur une vraie machine.</p>
-  <div class="actions"><a class="bouton" href="https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe">Télécharger l'installateur</a> <a class="bouton secondaire" href="https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg">Télécharger pour macOS</a> <a href="https://github.com/princebilogocode/configmam/releases">Toutes les versions</a></div>
-  <p style="margin-top:1.6rem">L'installateur Windows et le paquet macOS ne sont pas encore signés. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ». Sous macOS, fais un clic droit sur l'application, puis « Ouvrir » au premier lancement.</p>
+  <p class="grand">Pour Windows 10 et 11, 64 bits, pour macOS sur Mac à puce Apple et pour Android. Sans compte et sans droits administrateur. CStudio est compris. Les cartes AMD sont prévues, mais pas encore essayées sur une vraie machine.</p>
+  <div class="actions"><a class="bouton" href="https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe">Télécharger l'installateur</a> <a class="bouton secondaire" href="https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg">Télécharger pour macOS</a> <a class="bouton secondaire" href="https://github.com/princebilogocode/configmam/releases/download/v0.1.0-mobile/configmam-android.apk">Télécharger pour Android</a> <a href="https://github.com/princebilogocode/configmam/releases">Toutes les versions</a></div>
+  <p style="margin-top:1.6rem">L'installateur Windows et le paquet macOS ne sont pas encore signés. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ». Sous macOS, fais un clic droit sur l'application, puis « Ouvrir » au premier lancement. Sur Android, ouvre le fichier reçu et autorise ton navigateur à installer des applications.</p>
 </section>
 </main>
 <footer><span>configmam, sous licence MIT</span><a href="https://github.com/princebilogocode/configmam">Code source sur GitHub</a><a href="https://github.com/princebilogocode/configmam/issues">Signaler un problème</a></footer>

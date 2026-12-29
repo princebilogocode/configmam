@@ -70,7 +70,7 @@ final class HuggingFace {
 
     private func page(_ adresse: () async throws -> String) async {
         do {
-            let (corps, lien) = try await lire(try await adresse())
+            let (corps, lien, _) = try await lire(try await adresse())
             let r = try await Coeur.demander("trier", ["genre": sorte, "page": corps, "lien": lien]) as? Objet ?? [:]
             guard !Task.isCancelled else { return }
             let connus = Set(depots.map(\.id))

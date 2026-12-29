@@ -22,9 +22,10 @@ struct ConfigmamApp: App {
 }
 
 struct Fenetre: View {
-    enum Page { case cstudio, modeles, appareil }
-    @State private var page = Page.cstudio
-    @State private var mode = "texte"
+    enum Page: String { case cstudio, modeles, appareil }
+    // « -page modeles -mode voix » au lancement ouvre directement une page.
+    @State private var page = Page(rawValue: UserDefaults.standard.string(forKey: "page") ?? "") ?? .cstudio
+    @State private var mode = UserDefaults.standard.string(forKey: "mode") ?? "texte"
     @State private var etat = Etat.commun
 
     var body: some View {

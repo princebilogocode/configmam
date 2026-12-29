@@ -33,10 +33,14 @@ jobs:
           xcrun simctl boot "$ID"
           xcrun simctl bootstatus "$ID" -b
           xcrun simctl install "$ID" "$APP"
-          xcrun simctl launch "$ID" io.github.princebilogocode.configmam
-          sleep 25
-          xcrun simctl io "$ID" screenshot capture.png
-          xcrun simctl spawn "$ID" launchctl list | grep configmam
+          for page in "cstudio texte" "modeles texte" "cstudio voix" "cstudio image" "appareil texte"; do
+            set -- $page
+            xcrun simctl launch --terminate-running-process "$ID" io.github.princebilogocode.configmam -page "$1" -mode "$2"
+            sleep 15
+            xcrun simctl io "$ID" screenshot "capture-$1-$2.png"
+            # L'application doit être encore ouverte.
+            xcrun simctl spawn "$ID" launchctl list | grep configmam
+          done
 
       - name: Tests du moteur et du cœur
         run: cargo test --release -p cstudio -p configmam-mobile --lib
@@ -47,5 +51,5 @@ jobs:
           name: iphone
           path: |
             dist/configmam-iphone.ipa
-            capture.png
+            capture-*.png
             journal.txt
