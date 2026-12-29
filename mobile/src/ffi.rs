@@ -28,7 +28,7 @@ pub unsafe extern "C" fn configmam_rendre(p: *mut c_char) {
 /// Pour Kotlin : `Coeur.appel(String): String`. Les textes passent en octets UTF-8, sans la variante propre à Java.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_princebilogocode_configmam_Coeur_appel<'a>(env: jni::JNIEnv<'a>, _: jni::objects::JClass<'a>, ask: jni::objects::JByteArray<'a>) -> jni::sys::jbyteArray {
+pub extern "system" fn Java_com_iconedor_cstudio_Coeur_appel<'a>(env: jni::JNIEnv<'a>, _: jni::objects::JClass<'a>, ask: jni::objects::JByteArray<'a>) -> jni::sys::jbyteArray {
     let ask = env.convert_byte_array(&ask).unwrap_or_default();
     let r = safe(&String::from_utf8_lossy(&ask));
     env.byte_array_from_slice(r.as_bytes()).map_or(std::ptr::null_mut(), |a| a.into_raw())

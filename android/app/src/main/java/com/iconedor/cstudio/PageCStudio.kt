@@ -1,4 +1,4 @@
-package io.github.princebilogocode.configmam
+package com.iconedor.cstudio
 
 import android.content.ClipData
 import android.text.format.DateUtils

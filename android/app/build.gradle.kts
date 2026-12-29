@@ -10,11 +10,11 @@ plugins {
 val signature = Properties().apply { rootProject.file("signature.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) } }
 
 android {
-    namespace = "io.github.princebilogocode.configmam"
+    namespace = "com.iconedor.cstudio"
     compileSdk = 36
     ndkVersion = "28.2.13676358"
     defaultConfig {
-        applicationId = "io.github.princebilogocode.configmam"
+        applicationId = "com.iconedor.cstudio"
         minSdk = 28
         targetSdk = 36
         versionCode = 1

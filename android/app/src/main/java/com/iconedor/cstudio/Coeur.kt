@@ -1,4 +1,4 @@
-package io.github.princebilogocode.configmam
+package com.iconedor.cstudio
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext

@@ -1,4 +1,4 @@
-package io.github.princebilogocode.configmam
+package com.iconedor.cstudio
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box

@@ -1,4 +1,4 @@
-package io.github.princebilogocode.configmam
+package com.iconedor.cstudio
 
 import android.app.Notification
 import android.app.NotificationChannel

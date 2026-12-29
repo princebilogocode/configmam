@@ -1,1 +1,1 @@
--keep class io.github.princebilogocode.configmam.Coeur { native <methods>; }
+-keep class com.iconedor.cstudio.Coeur { native <methods>; }
