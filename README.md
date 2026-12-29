@@ -87,7 +87,7 @@ gpt-oss-120b est quatre fois plus gros que la mémoire de ce PC. Il répond just
 - Au premier lancement, CStudio télécharge le moteur de ta carte graphique, s'il y en a une.
 - Claude Code, opencode, Codex et DeepSeek Harness s'ouvrent branchés sur ton modèle, sans toucher à leur configuration.
 
-Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md).
+Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md). Deux documents d'Abdoul R BILOGO présentent CStudio : un [article scientifique](https://princebilogocode.github.io/configmam/publications/article-cstudio.pdf) (7 pages) et une [fiche technique](https://princebilogocode.github.io/configmam/publications/fiche-technique-cstudio.pdf) (2 pages).
 
 Les captures masquent les logiciels personnels de la machine de test.
 
