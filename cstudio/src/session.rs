@@ -217,10 +217,13 @@ impl Engine {
         // Le dernier token est toujours recalculé : ses scores servent.
         let same = self.past.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(prompt.len() - 1);
         let keep = if (WORTH..prompt.len()).contains(&o.keep) { o.keep } else { 0 };
+        // D'abord revenir en arrière : un modèle à état ne s'arrête pas toujours où on le voudrait, parfois il repart de
+        // zéro. C'est ce point réel qu'il faut comparer à la lecture gardée.
+        let same = self.model.trim(same);
+        self.past.truncate(same);
         let memo = self.memo_file(&prompt[..keep], o).filter(|_| keep > same);
         let known = memo.as_ref().is_some_and(|f| self.recall(f, &prompt[..keep]));
-        let same = if known { keep } else { self.model.trim(same.min(self.past.len())) };
-        self.past.truncate(same);
+        let same = self.past.len();
         let memo = memo.filter(|_| !known);
         let mut rep = Report { prompt: prompt.len(), reused: same, ..Default::default() };
         if let Some(e) = &mut self.model.experts {

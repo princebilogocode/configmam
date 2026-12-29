@@ -55,6 +55,55 @@ fn quoted(p: &Path) -> Result<String, String> {
     if s.contains(['"', '\r', '\n']) { Err("Dossier invalide.".into()) } else { Ok(format!("\"{}\"", s.replace('%', "%%"))) }
 }
 
+/// Ce qu'un petit modèle doit savoir pour bien se servir de ses outils. Sans cela, il répond qu'il ne peut pas lire les
+/// fichiers. En anglais, la langue des autres consignes, et sans aucun signe particulier : le texte passe par un .cmd.
+const GUIDE: &str = "You are a coding assistant working on the computer of the user. The files of the user are in the current directory: use the tools to look at them before you answer. Never say that you cannot access them and never guess their content. For a greeting or a general question, just reply without any tool. Always write your answers in French, unless the user writes in another language.";
+
+/// Le réglage de DeepSeek Harness : son profil habituel ajoute 31 outils et la liste de toutes les compétences du PC,
+/// soit 12 000 tokens avant la question. Celui-ci garde les fichiers, la recherche et le terminal.
+const PRESET: &str = "- insert:
+    - id: preset-cstudio
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: cstudio
+        order: 0
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: '{GUIDE}'
+              complete: true
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+- id: agent-preset-registry
+  config:
+    default: cstudio
+- id: session-title-llm
+  disabled: true
+";
+
 /// La version de `dsh` installée est-elle antérieure à la 0.3 ?
 fn before_03(exe: &Path) -> bool {
     let out = win::hidden(exe).arg("--version").env("DSH_TELEMETRY_DISABLED", "1").stdin(std::process::Stdio::null()).output();
@@ -69,6 +118,8 @@ fn older(version: &str) -> bool {
 fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context: usize, vision: bool, old: bool) -> Result<(String, Vec<(PathBuf, String)>), String> {
     let model = safe(model)?;
     let url = format!("http://127.0.0.1:{port}");
+    // Place gardée pour chaque réponse.
+    let output = (context / 4).min(4096);
     let mut files = vec![];
     let mut env: Vec<(&str, String)> = vec![];
     let args = match name {
@@ -81,11 +132,13 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             }
             env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()));
             env.push(("API_TIMEOUT_MS", "3600000".into()));
-            // Sans cela il suppose un million de tokens et déborde la mémoire du modèle.
-            env.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.to_string()));
-            env.push(("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "4096".into()));
+            // Sans cela il suppose un million de tokens et déborde la mémoire du modèle. Mais il résume la discussion
+            // 13 000 tokens avant la fin annoncée : avec 16 384, c'était après chaque réponse. On en annonce 11 000 de
+            // plus, et le résumé part 2 000 tokens avant la vraie fin (mesuré avec la 2.1.358).
+            env.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS", (context + 11_000).to_string()));
+            env.push(("CLAUDE_CODE_MAX_OUTPUT_TOKENS", output.to_string()));
             // Moins d'outils et de consignes à relire : un modèle local démarre bien plus vite.
-            "--bare --tools Bash,Read,Edit,Write".to_owned()
+            format!("--bare --tools Bash,Read,Edit,Write --append-system-prompt \"{GUIDE}\"")
         }
         "opencode" => {
             // Son propre dossier : les serveurs MCP et greffons habituels rempliraient la mémoire du modèle.
@@ -94,7 +147,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             let v = json!({
                 "$schema": "https://opencode.ai/config.json",
                 "provider": {"cstudio": {"npm": "@ai-sdk/openai-compatible", "name": "CStudio", "options": {"baseURL": format!("{url}/v1"), "apiKey": "cstudio", "timeout": false},
-                    "models": {model: {"name": model, "limit": {"context": context, "output": 4096}}}}},
+                    "models": {model: {"name": model, "limit": {"context": context, "output": output}}}}},
                 "model": format!("cstudio/{model}"), "small_model": format!("cstudio/{model}"),
                 "agent": {"title": {"disable": true}},
             });
@@ -108,8 +161,13 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
         "Codex" => {
             // Son propre dossier : les greffons habituels ajoutent des dizaines de milliers de tokens à chaque demande.
             let home = base().join("connexions").join("codex");
+            // Ses consignes, ses agents et ses compétences prenaient 6 700 tokens avant la question, contre 1 900 ainsi.
+            let guide = home.join("consigne.md");
+            let read = if cfg!(windows) { "Get-Content notes.txt" } else { "cat notes.txt" };
+            files.push((guide.clone(), format!("{GUIDE} To read a file, run a command with exec_command, for example: {read}")));
+            let guide = serde_json::to_string(&guide.to_string_lossy()).unwrap_or_default();
             files.push((home.join("config.toml"), format!(
-                "model = \"{model}\"\nmodel_provider = \"cstudio\"\nmodel_context_window = {context}\nweb_search = \"disabled\"\n\n[model_providers.cstudio]\nname = \"CStudio\"\nbase_url = \"{url}/v1\"\nwire_api = \"responses\"\nenv_key = \"CSTUDIO_API_KEY\"\nstream_idle_timeout_ms = 3600000\n"
+                "model = \"{model}\"\nmodel_provider = \"cstudio\"\nmodel_context_window = {context}\nmodel_instructions_file = {guide}\nweb_search = \"disabled\"\n\n[features]\nmulti_agent = false\ngoals = false\n\n[skills]\ninclude_instructions = false\n\n[model_providers.cstudio]\nname = \"CStudio\"\nbase_url = \"{url}/v1\"\nwire_api = \"responses\"\nenv_key = \"CSTUDIO_API_KEY\"\nstream_idle_timeout_ms = 3600000\n"
             )));
             env.push(("CODEX_HOME", env_path(&home)));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
@@ -118,7 +176,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
         "DeepSeek Harness" => {
             let home = base().join("connexions").join("dsh");
             let input = if vision { "[text, image]" } else { "[text]" };
-            let route = format!("displayName: CStudio\napiKeyEnv: CSTUDIO_API_KEY\napi: openai-completions\nbaseURL: {url}/v1\nmodels:\n  - id: {model}\n    input: {input}\n    contextWindow: {context}\n    maxTokens: 4096\n");
+            let route = format!("displayName: CStudio\napiKeyEnv: CSTUDIO_API_KEY\napi: openai-completions\nbaseURL: {url}/v1\nstreamIdleTimeoutMs: 3600000\nmodels:\n  - id: {model}\n    input: {input}\n    contextWindow: {context}\n    maxTokens: {output}\n");
             let pad = |n: usize| route.lines().map(|l| format!("{}{l}\n", " ".repeat(n))).collect::<String>();
             // Jusqu'à la 0.2, un seul connecteur porte tous les fournisseurs. Depuis la 0.3, chacun a le sien.
             let entry = if old {
@@ -126,7 +184,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             } else {
                 format!("- insert:\n    - id: llm-pi-ai-cstudio\n      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n      config:\n        provider: cstudio\n{}", pad(8))
             };
-            files.push((home.join("cordis.patch.yml"), format!("{entry}- id: agent-default-model\n  config:\n    provider: cstudio\n    model: {model}\n")));
+            files.push((home.join("cordis.patch.yml"), format!("{entry}{}- id: agent-default-model\n  config:\n    provider: cstudio\n    model: {model}\n", PRESET.replace("{GUIDE}", GUIDE))));
             env.push(("DSH_HOME", env_path(&home)));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
             env.push(("DSH_TELEMETRY_DISABLED", "1".into()));
@@ -204,7 +262,12 @@ pub fn open(s: &Studio, a: &'static Agent, model: String, folder: PathBuf) {
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
-        Ok("Ouvert dans une nouvelle fenêtre. Garde configmam ouvert.".into())
+        Ok(if a.bin == "dsh" {
+            // Il ouvre toujours son dossier à lui, et ne sait pas en recevoir un autre au démarrage.
+            format!("Ouvert dans ton navigateur. Choisis-y ton dossier avec « Add workspace » : {}. Garde configmam ouvert.", folder.display())
+        } else {
+            "Ouvert dans une nouvelle fenêtre. Garde configmam ouvert.".into()
+        })
     });
 }
 
@@ -225,6 +288,13 @@ mod tests {
             assert!(s.contains("11500") || f.iter().any(|x| x.1.contains("11500")), "{}", a.name);
             assert!(s.contains("cd /d \"D:\\mes projets\\100%%\""));
         }
+        // La consigne traverse un .cmd et un fichier YAML entre apostrophes.
+        assert!(GUIDE.chars().all(|c| c.is_ascii_alphanumeric() || " .,:".contains(c)));
+        let (s, _) = go("Claude Code", "x", "C:\\").unwrap();
+        assert!(s.contains(&format!("--append-system-prompt \"{GUIDE}\"")));
+        assert!(s.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS=27384") && s.contains("CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096"));
+        let (_, f) = go("DeepSeek Harness", "x", "C:\\").unwrap();
+        assert!(f[0].1.contains("streamIdleTimeoutMs") && f[0].1.contains(GUIDE) && f[0].1.contains("default: cstudio"));
         assert!(older("0.2.2-rc.5\r\n") && !older("0.3.0-rc.4") && !older("1.0.0") && !older(""));
         assert!(go("Codex", "x & calc", "C:\\").is_err());
         assert!(go("Codex", "x", "C:\\a\" & calc").is_err());

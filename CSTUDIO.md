@@ -216,16 +216,16 @@ Les modèles Stable Audio 3 suivent la [licence communautaire de Stability AI](h
 
 ## Outils de code
 
-Essayés avec Bonsai 2 4B sur la machine de référence, une question courte dans un dossier vide :
+Essayés avec Bonsai 2 4B sur la machine de référence. Claude Code et DeepSeek Harness avec les réglages de la 1.6.1, opencode avec ceux d'avant :
 
-| Outil | Résultat | Durée totale |
-|---|---|---|
-| Codex 0.166 | Réponse juste | 5 min 33 s |
-| DeepSeek Harness 0.2.2 (application de bureau) | Réponse juste | 8 min 18 s |
-| opencode 1.19 | 2 réponses justes sur 4 essais, les autres incomplètes ou mal formées | 6 min environ, puis 8 à 14 s |
-| Claude Code 2.1 | Fichier demandé créé, message final non attendu | plus de 4 min 30 s |
+| Outil | Résultat | Première question | Suivantes |
+|---|---|---|---|
+| Claude Code 2.1.358 | Lit un fichier et l'explique, le modifie, l'exécute et résume son travail : justes | 1 à 2 min | 15 à 50 s, une modification en 40 s à 1 min 50 s |
+| DeepSeek Harness 0.2.2 (application de bureau) | Se présente, puis liste le dossier : justes | 2 min 8 s | 10 s |
+| Codex 0.166 | Choisit la bonne commande. Lancé sans fenêtre, il la refuse lui-même ; tâche complète non revue depuis la 1.6.1 | non mesurée | 25 à 50 s |
+| opencode 1.19 | 2 réponses justes sur 4 essais, les autres incomplètes ou mal formées | 6 min environ | 8 à 14 s |
 
-Presque tout ce temps sert à lire les consignes de l'outil (7 000 à 10 000 tokens). CStudio garde cette lecture en mémoire : les questions suivantes répondent bien plus vite. Un modèle de 4 milliards de paramètres reste irrégulier dans ce rôle.
+La première question sert surtout à lire les consignes de l'outil. CStudio garde cette lecture sur le disque : les questions suivantes répondent bien plus vite. configmam allège aussi ces consignes : DeepSeek Harness passe de 12 200 à 2 500 tokens, Codex de 6 700 à 1 900. DeepSeek Harness ouvre toujours son propre dossier : choisis le tien avec « Add workspace ». Un modèle de 4 milliards de paramètres reste irrégulier sur les tâches longues.
 
 ## Limites
 

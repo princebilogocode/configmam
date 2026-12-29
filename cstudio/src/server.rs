@@ -641,6 +641,9 @@ fn healthy(port: u16) -> bool {
 fn tidy(path: &str, body: &[u8]) -> Option<Vec<u8>> {
     let mut b: Value = serde_json::from_slice(body).ok()?;
     let responses = path.ends_with("/responses");
+    if let Some(a) = b.get_mut("system").and_then(Value::as_array_mut) {
+        a.retain(|p| !p["text"].as_str().is_some_and(|t| t.starts_with(BILLING)));
+    }
     let mut told = vec![];
     if let Some(s) = b["instructions"].as_str().filter(|_| responses) {
         told.push(s.to_owned());
@@ -712,6 +715,18 @@ enum Api {
     Responses,
 }
 
+/// Ligne de facturation que Claude Code place en tête de ses consignes : elle ne dit rien au modèle.
+const BILLING: &str = "x-anthropic-billing-header";
+
+/// Un outil au format des gabarits.
+fn tool(name: &Value, description: &Value, schema: &Value) -> Value {
+    let mut p = schema.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.shift_remove("$schema"); // une adresse web, inutile au modèle
+    }
+    json!({"type": "function", "function": {"name": name, "description": description, "parameters": p}})
+}
+
 fn options(b: &Value, max: Option<u64>) -> Options {
     let d = Options::default();
     let f = |k: &str, d: f32| b[k].as_f64().map_or(d, |v| v as f32);
@@ -720,7 +735,8 @@ fn options(b: &Value, max: Option<u64>) -> Options {
         temperature: f("temperature", d.temperature).clamp(0.0, 2.0),
         top_p: f("top_p", d.top_p).clamp(0.01, 1.0),
         top_k: b["top_k"].as_u64().map_or(d.top_k, |v| v as usize),
-        repeat: f("repeat_penalty", d.repeat).clamp(0.5, 2.0),
+        // Un appel d'outil recopie des chemins et du code à la lettre : pénaliser les répétitions les abîme.
+        repeat: f("repeat_penalty", if b["tools"].as_array().is_some_and(|t| !t.is_empty()) { 1.0 } else { d.repeat }).clamp(0.5, 2.0),
         seed: b["seed"].as_u64().unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)),
         ..d
     }
@@ -748,7 +764,10 @@ fn openai(b: &Value) -> Ask {
 
 fn anthropic(b: &Value) -> Ask {
     let mut out = vec![];
-    let sys = chat::content_text(&b["system"]);
+    let sys = match &b["system"] {
+        Value::Array(a) => a.iter().filter_map(|p| p["text"].as_str()).filter(|t| !t.starts_with(BILLING)).collect::<Vec<_>>().join("\n"),
+        s => chat::content_text(s),
+    };
     if !sys.is_empty() {
         out.push(json!({"role": "system", "content": sys}));
     }
@@ -757,10 +776,11 @@ fn anthropic(b: &Value) -> Ask {
             out.push(m.clone());
             continue;
         };
-        let (mut text, mut calls) = (vec![], vec![]);
+        let (mut text, mut calls, mut thought) = (vec![], vec![], String::new());
         for p in parts {
             match p["type"].as_str() {
                 Some("text") => text.push(p["text"].as_str().unwrap_or("").to_owned()),
+                Some("thinking") => thought += p["thinking"].as_str().unwrap_or(""),
                 Some("tool_use") => calls.push(json!({"id": p["id"], "type": "function", "function": {"name": p["name"], "arguments": p["input"].to_string()}})),
                 Some("tool_result") => out.push(json!({"role": "tool", "tool_call_id": p["tool_use_id"], "content": chat::content_text(&p["content"])})),
                 Some("image") => text.push("[image : ce modèle ne lit pas les images]".into()),
@@ -772,6 +792,10 @@ fn anthropic(b: &Value) -> Ask {
             if !calls.is_empty() {
                 v["tool_calls"] = calls.into();
             }
+            // Entre deux appels d'outil, le modèle doit retrouver ce qu'il pensait.
+            if !thought.is_empty() {
+                v["reasoning_content"] = thought.into();
+            }
             out.push(v);
         }
     }
@@ -779,9 +803,10 @@ fn anthropic(b: &Value) -> Ask {
     Ask {
         model: b["model"].as_str().unwrap_or("").to_owned(),
         messages: out,
-        tools: tools.map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}})).collect(),
+        tools: tools.map(|t| tool(&t["name"], &t["description"], &t["input_schema"])).collect(),
         options: options(b, b["max_tokens"].as_u64()),
         stops: strings(&b["stop_sequences"]),
+        // « adaptive », que Claude Code envoie toujours, laisse le choix : sur un PC, répondre tout de suite vaut mieux.
         think: b["thinking"]["type"] == "enabled",
         stream: b["stream"] == true,
     }
@@ -818,7 +843,7 @@ fn responses(b: &Value) -> Ask {
     Ask {
         model: b["model"].as_str().unwrap_or("").to_owned(),
         messages: out,
-        tools: tools.map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}})).collect(),
+        tools: tools.map(|t| tool(&t["name"], &t["description"], &t["parameters"])).collect(),
         options: options(b, b["max_output_tokens"].as_u64()),
         stops: vec![],
         think: false,
@@ -859,7 +884,8 @@ impl Writer for ChatOut<'_> {
         true
     }
     fn ping(&mut self) -> bool {
-        self.sse.as_mut().is_none_or(Sse::ping)
+        // Un vrai morceau, vide : beaucoup de clients ne comptent pas les commentaires et abandonnent une longue lecture.
+        self.delta(json!({"content": ""}), Value::Null)
     }
     fn event(&mut self, e: Event) -> bool {
         match e {
@@ -1136,6 +1162,26 @@ mod tests {
         assert!(!has(json!({"messages": [{"role": "user", "content": "image_url"}], "tools": [{"type": "image"}]})));
     }
 
+    /// Une vraie demande de Claude Code 2.1, raccourcie.
+    #[test]
+    fn claude_code_is_understood() {
+        let a = anthropic(&json!({
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1;"}, {"type": "text", "text": "Consigne"}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Que fait a.py ?"}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "Je dois le lire."}, {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.py"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "print(1)"}]},
+            ],
+            "tools": [{"name": "Read", "description": "lit", "input_schema": {"$schema": "https://json-schema.org/", "type": "object", "properties": {}}}],
+        }));
+        assert_eq!(a.messages[0], json!({"role": "system", "content": "Consigne"}));
+        assert_eq!(a.messages[2]["reasoning_content"], "Je dois le lire.");
+        assert_eq!(a.messages[3]["role"], "tool");
+        assert_eq!(a.tools[0]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(a.options.repeat, 1.0);
+        assert_eq!(anthropic(&json!({"messages": [{"role": "user", "content": "x"}]})).options.repeat, Options::default().repeat);
+    }
+
     #[test]
     fn a_big_card_is_not_a_small_one() {
         assert!(!strong("  Vulkan0: Quadro M1000M (2213 MiB, 1910 MiB free)\n  Vulkan1: Intel(R) HD Graphics 530 (8100 MiB, 8000 MiB free)"));
@@ -1151,6 +1197,8 @@ mod tests {
         assert!(r["messages"][0]["content"] == "A\n\nB" && r["messages"].as_array().unwrap().len() == 2, "{r}");
         let v = json!({"system": "A", "messages": [{"role": "user", "content": "q"}]});
         assert_eq!(go("/v1/messages", v.clone()), v);
+        let r = go("/v1/messages", json!({"system": [{"type": "text", "text": "x-anthropic-billing-header: a"}, {"type": "text", "text": "B"}], "messages": []}));
+        assert!(r["system"].as_array().unwrap().len() == 1 && r["system"][0]["text"] == "B", "{r}");
     }
 
     #[test]

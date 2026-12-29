@@ -4,7 +4,7 @@ default-members = [".", "cstudio"]
 
 [package]
 name = "configmam"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2024"
 description = "Configuration de la machine, IA locales compatibles et ressources en temps réel"
 

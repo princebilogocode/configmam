@@ -30,6 +30,37 @@ pub fn content_text(c: &Value) -> String {
     }
 }
 
+/// Écrit du JSON comme Python, sur une ligne : `{"a": 1, "b": 2}`.
+struct Spaced;
+impl serde_json::ser::Formatter for Spaced {
+    fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+    fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+    fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        w.write_all(b": ")
+    }
+}
+
+/// Le filtre `tojson` des gabarits, tel que les modèles l'ont lu pendant leur apprentissage. Celui de minijinja, fait
+/// pour des pages web, colle tout et remplace les apostrophes par des codes : les outils deviennent méconnaissables.
+fn tojson(v: &minijinja::Value, args: minijinja::value::Kwargs) -> Result<String, Error> {
+    let bad = |e: serde_json::Error| Error::new(ErrorKind::InvalidOperation, format!("JSON : {e}"));
+    let indent: Option<usize> = args.get("indent")?;
+    let mut out = vec![];
+    match indent {
+        Some(n) => {
+            let pad = " ".repeat(n.min(16));
+            let f = serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes());
+            serde::Serialize::serialize(v, &mut serde_json::Serializer::with_formatter(&mut out, f)).map_err(bad)?;
+        }
+        None => serde::Serialize::serialize(v, &mut serde_json::Serializer::with_formatter(&mut out, Spaced)).map_err(bad)?,
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Applique le gabarit du modèle à des messages au format OpenAI.
 pub fn render(template: Option<&str>, messages: &[Value], tools: &[Value], think: bool) -> Result<String, String> {
     let mut msgs: Vec<Value> = messages.to_vec();
@@ -64,6 +95,7 @@ pub fn render(template: Option<&str>, messages: &[Value], tools: &[Value], think
         env.add_test("iterable", |v: &minijinja::Value| !v.is_none() && v.try_iter().is_ok());
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
+        env.add_filter("tojson", tojson);
         env.add_function("raise_exception", |m: String| -> Result<String, Error> { Err(Error::new(ErrorKind::InvalidOperation, m)) });
         env.add_function("strftime_now", |f: String| crate::os::today(&f));
         env.add_template("chat", t).map_err(|e| format!("gabarit de dialogue illisible : {e}"))?;
@@ -344,6 +376,19 @@ mod tests {
         let m = [json!({"role": "user", "content": "ok"})];
         assert_eq!(render(Some(t), &m, &[], false).unwrap(), "ok");
         assert_eq!(render(Some(t), &m, &[json!({"name": "x"})], false).unwrap(), "outilsok");
+    }
+
+    /// Mêmes octets que `json.dumps(outil, ensure_ascii=False)`, avec quoi les modèles ont appris.
+    #[test]
+    fn tools_are_written_as_models_learned_them() {
+        let tool: Value = serde_json::from_str(r#"{"type":"function","function":{"name":"Lire","description":"l'été <a> & \"b\"","parameters":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer","enum":[1,2]}},"required":["z"]}}}"#).unwrap();
+        let t = "{% for t in tools %}{{ t | tojson }}{% endfor %}";
+        let m = [json!({"role": "user", "content": "ok"})];
+        assert_eq!(
+            render(Some(t), &m, &[tool], false).unwrap(),
+            r#"{"type": "function", "function": {"name": "Lire", "description": "l'été <a> & \"b\"", "parameters": {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "integer", "enum": [1, 2]}}, "required": ["z"]}}}"#
+        );
+        assert_eq!(render(Some("{{ [1] | tojson(indent=2) }}{{ [] | tojson }}"), &m, &[], false).unwrap(), "[\n  1\n][]");
     }
 
     fn feed(p: &mut Parser, s: &str) -> Vec<Event> {
