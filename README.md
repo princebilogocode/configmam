@@ -4,7 +4,7 @@ Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine,
 
 Applications natives Windows et macOS, écrites en Rust. Gratuites, sous licence MIT.
 
-**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (5 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) · [voir le site](https://princebilogocode.github.io/configmam/)
+**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (6 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) · [voir le site](https://princebilogocode.github.io/configmam/)
 
 L'installateur Windows et le paquet macOS ne sont pas signés par un développeur. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ». Sous macOS, au premier lancement d'une version téléchargée, fais un clic droit sur l'application, puis « Ouvrir ».
 
@@ -89,6 +89,15 @@ gpt-oss-120b est quatre fois plus gros que la mémoire de ce PC. Il répond just
 
 Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md). Deux documents de Prince BILOGO présentent CStudio : un [article scientifique](https://princebilogocode.github.io/configmam/publications/article-cstudio.pdf) (7 pages) et une [fiche technique](https://princebilogocode.github.io/configmam/publications/fiche-technique-cstudio.pdf) (2 pages).
 
+### Le piloter par API ou par un agent IA
+
+- La page **API et agents** crée des clés pour tes programmes, tes scripts et tes agents IA. Chaque clé a ses droits, sa date d'expiration et son rythme ; tu la mets en pause ou la supprimes quand tu veux.
+- Quatorze droits, de « Voir l'ordinateur » à « Désinstaller des logiciels ». Les plus sensibles se règlent sur **Non**, **Avec mon accord** ou **Oui** : avec ton accord, une fenêtre montre l'action exacte et attend ta réponse.
+- `configmam --mcp` est un serveur MCP : Claude Code, Codex et les autres agents s'y branchent avec le texte que la page prépare. La même clé sert à l'API HTTP locale.
+- L'accès est éteint au départ, ne répond qu'à cette machine, et un journal garde ce que chaque clé a demandé.
+
+Actions, exemples et limites : [API.md](API.md).
+
 Les captures masquent les logiciels personnels de la machine de test.
 
 ## Compiler
@@ -104,7 +113,7 @@ Pour produire l'installateur publié (Inno Setup 6 et Git Bash requis) : `bash o
 
 L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans droits administrateur.
 
-`configmam.exe --page ia` ouvre directement une page (`direct`, `memoire`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `modeles`, `huggingface`).
+`configmam.exe --page ia` ouvre directement une page (`direct`, `memoire`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `api`, `modeles`, `huggingface`).
 
 ### macOS
 
@@ -139,6 +148,7 @@ Dans le paquet, l'exécutable se trouve dans `configmam.app/Contents/MacOS/confi
 | `src/installed.rs` | Logiciels installés, tailles, désinstallation, nettoyage des restes |
 | `cstudio/` | Le moteur CStudio : lecture GGUF, calcul, cache, serveur local |
 | `src/studio/` | Moteurs téléchargés, installation des modèles, images, vidéos, voix, documents, connexions |
+| `src/api/` | Clés d'accès, droits, serveur HTTP local, serveur MCP et table des actions |
 | `src/win.rs` | Lancement de programmes, élévation, HTTPS par WinHTTP |
 | `src/essai.rs` | Rejoue les clics écrits dans un fichier (`CONFIGMAM_ESSAI`) pour filmer les démonstrations, absent de la version livrée |
 | `src/app*.rs`, `src/theme.rs` | Les pages, les couleurs, les composants |
@@ -163,6 +173,7 @@ Pour écrire un token, la machine relit les poids actifs du modèle. La vitesse 
 ## Limites connues
 
 - Les processus protégés (antivirus, système) ne peuvent pas être arrêtés.
+- Les droits d'une clé limitent ce qui passe par configmam. Un agent qui dispose aussi d'un terminal garde ce que ce terminal lui permet.
 - La page Mémoire ne montre ni les services ni les tâches planifiées qui se lancent avec Windows. Sous macOS, seuls les agents launchd des dossiers LaunchAgents et LaunchDaemons sont listés, pas les éléments d’ouverture de session des réglages Système.
 - Allumer ou éteindre une machine Hyper-V demande une autorisation administrateur. Les machines éteintes en dehors de configmam ne sont pas listées.
 - Les restes rangés sous un nom sans rapport avec le logiciel ne sont pas trouvés.

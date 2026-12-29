@@ -130,6 +130,7 @@
     <button role="tab" id="o3" aria-controls="v3" aria-selected="false" tabindex="-1">Installer</button>
     <button role="tab" id="o4" aria-controls="v4" aria-selected="false" tabindex="-1">Ma machine</button>
     <button role="tab" id="o5" aria-controls="v5" aria-selected="false" tabindex="-1">Hugging Face</button>
+    <button role="tab" id="o6" aria-controls="v6" aria-selected="false" tabindex="-1">API et agents</button>
   </div>
   <div class="vue" role="tabpanel" id="v1" aria-labelledby="o1">
     <img src="media/direct.webp" alt="Page En direct : processeur, mémoire, carte graphique et disque avec leurs courbes" width="1475" height="950">
@@ -151,6 +152,10 @@
     <img src="media/huggingface.webp" alt="Recherche Hugging Face avec le verdict de chaque modèle" width="1475" height="950" loading="lazy">
     <div><h3>Hugging Face, trié pour ta machine</h3><p>La recherche est en direct. Chaque modèle affiche sa vitesse estimée et la version à prendre. Le catalogue Ollama compte plus de 600 modèles, dont les abliterated, modifiés pour ne plus refuser de répondre.</p></div>
   </div>
+  <div class="vue" role="tabpanel" id="v6" aria-labelledby="o6" hidden>
+    <img src="media/api.webp" alt="Page API et agents : une fenêtre demande l'accord avant que Claude Code arrête un logiciel" width="1475" height="950" loading="lazy">
+    <div><h3>Confie configmam à un agent IA</h3><p>Crée une clé, choisis ses droits et sa date d'expiration, puis donne-la à Claude Code, à Codex ou à ton propre script. Pour les actions sensibles, configmam peut te demander ton accord à chaque fois. <a href="https://github.com/princebilogocode/configmam/blob/main/API.md">Lire le guide</a></p></div>
+  </div>
 </section>
 
 <section class="nettoyage">
@@ -169,7 +174,7 @@
 </section>
 
 <section class="leger">
-  <p class="enorme">Écrit en Rust, configmam occupe 11 Mo sur le disque, 60 Mo en mémoire et 0,3 % du processeur. Il&nbsp;ne&nbsp;collecte rien.</p>
+  <p class="enorme">Écrit en Rust, configmam occupe 14 Mo sur le disque, 60 Mo en mémoire et 0,3 % du processeur. Il&nbsp;ne&nbsp;collecte rien.</p>
   <p class="note" style="margin-top:1.4rem">Mesuré sur le portable de la démonstration, fenêtre ouverte et sans modèle lancé. Avec les bibliothèques partagées de Windows, la mémoire monte à 131 Mo. L'application va sur Internet seulement pour chercher dans Hugging Face, préparer CStudio à sa première ouverture et installer ce que tu demandes.</p>
 </section>
 

@@ -350,6 +350,7 @@ impl App {
         self.stop_dialog(ctx);
         self.removal_dialog(ctx);
         self.memory_dialog(ctx);
+        self.ask_dialog(ctx);
         let mut g = lock(&self.toast);
         if let Some((t, at)) = g.as_ref() {
             if at.elapsed() > Duration::from_secs(4) {

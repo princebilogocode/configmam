@@ -207,9 +207,26 @@ pub enum State {
     Failed(String),
 }
 
+thread_local! {
+    /// La clé d'accès pour qui ce fil lance une tâche ; vide quand c'est l'utilisateur.
+    static AUTHOR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+/// Les tâches lancées par `f` appartiennent à cette clé.
+pub fn on_behalf<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    AUTHOR.set(key.into());
+    let r = f();
+    AUTHOR.set(String::new());
+    r
+}
+pub fn author() -> String {
+    AUTHOR.with_borrow(String::clone)
+}
+
 #[derive(Clone)]
 pub struct Job {
     id: u64,
+    /// La clé d'accès qui l'a lancée, vide si c'est l'utilisateur.
+    pub by: String,
     pub key: String,
     pub title: String,
     pub note: String,
@@ -453,7 +470,7 @@ impl Studio {
                 return;
             }
             g.retain(|j| j.key != key);
-            g.push(Job { id, key: key.into(), title: title.into(), note: String::new(), done: 0, total: 0, rate: 0.0, state: State::Run, stop: stop.clone() });
+            g.push(Job { id, by: author(), key: key.into(), title: title.into(), note: String::new(), done: 0, total: 0, rate: 0.0, state: State::Run, stop: stop.clone() });
         }
         let me = self.clone();
         let _ = std::thread::Builder::new().name("tache".into()).spawn(move || {

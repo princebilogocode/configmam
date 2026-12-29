@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "configmam"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "cpal",
  "cstudio",

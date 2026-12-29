@@ -1493,7 +1493,7 @@ impl App {
     }
 }
 
-fn shown(p: &Path) -> String {
+pub fn shown(p: &Path) -> String {
     #[cfg(debug_assertions)]
     return crate::essai::anonymous(&p.to_string_lossy());
     #[cfg(not(debug_assertions))]

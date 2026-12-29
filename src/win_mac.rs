@@ -217,6 +217,12 @@ impl Sha {
     }
 }
 
+/// Remplit `b` de hasard, tiré par macOS pour les secrets. Faux s'il refuse.
+pub fn random(b: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b)).is_ok()
+}
+
 /// Télécharge vers `to`, en reprenant un téléchargement interrompu. Le fichier n'apparaît sous son nom
 /// qu'une fois complet et, si `sha` est connue, vérifié. `step` reçoit (reçu, total) et rend faux pour arrêter.
 pub fn download(url: &str, to: &Path, sha: Option<&str>, step: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {

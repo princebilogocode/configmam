@@ -13,6 +13,8 @@ use crate::icons::Icons;
 use crate::sys::{self, App as Soft, Shared, Snapshot};
 use crate::theme::*;
 
+#[path = "app_api.rs"]
+mod api_page;
 #[path = "app_installed.rs"]
 mod installed_page;
 #[path = "app_memory.rs"]
@@ -39,6 +41,7 @@ enum Page {
     Machine,
     Ai,
     Studio,
+    Api,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,6 +91,9 @@ pub struct App {
     jump: bool,
     desk: studio_page::Desk,
     ram: memory_page::Ram,
+    /// Accès par API et par MCP.
+    door: crate::api::Door,
+    api: api_page::ApiDesk,
 }
 
 const BTN: f32 = 148.0;
@@ -114,10 +120,13 @@ impl App {
             c.request_repaint();
         });
 
+        let (desk, local, setup) = (studio_page::Desk::new(ctx.clone()), Arc::<Mutex<Option<Local>>>::default(), crate::setup::Setup::default());
+        let door = crate::api::Door::new(desk.studio.clone(), hw.clone(), shared.clone(), local.clone(), setup.clone());
+        door.apply();
         let mut app = Self {
             shared,
             hw,
-            local: Arc::default(),
+            local,
             scanning: Arc::default(),
             scanned: Instant::now(),
             icons: Icons::new(ctx.clone()),
@@ -128,6 +137,7 @@ impl App {
                 Some("machine") => Page::Machine,
                 Some("installer") => Page::Installed,
                 Some("cstudio") => Page::Studio,
+                Some("api") => Page::Api,
                 Some("ia" | "modeles" | "huggingface") => Page::Ai,
                 _ => Page::Live,
             },
@@ -145,7 +155,7 @@ impl App {
             removal: None,
             stop: None,
             toast: Arc::default(),
-            setup: Default::default(),
+            setup,
             source: if page == Some("huggingface") { Source::Hugging } else { Source::Ollama },
             model_search: String::new(),
             cache: Cache::default(),
@@ -154,8 +164,10 @@ impl App {
             hub_typing: (String::new(), Instant::now()),
             hub_open: None,
             jump: matches!(page, Some("modeles" | "huggingface")),
-            desk: studio_page::Desk::new(ctx.clone()),
+            desk,
             ram: Default::default(),
+            door,
+            api: Default::default(),
         };
         app.scan(&ctx);
         app
@@ -204,6 +216,7 @@ impl App {
             (Page::Machine, "Ma machine"),
             (Page::Ai, "IA en local"),
             (Page::Studio, "CStudio"),
+            (Page::Api, "API et agents"),
         ] {
             let on = self.page == page;
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
@@ -559,6 +572,9 @@ impl eframe::App for App {
         let hidden = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.shared.idle.store(hidden, Ordering::Relaxed);
         self.icons.poll(ctx);
+        while let Some(f) = self.door.task() {
+            f(self);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -587,6 +603,7 @@ impl eframe::App for App {
                     Page::Live => self.live(ui, &s),
                     Page::Memory => self.memory_page(ui, &s),
                     Page::Machine => self.machine(ui),
+                    Page::Api => self.api_page(ui),
                     _ => self.ai(ui, &s),
                 }
             });

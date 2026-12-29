@@ -8,7 +8,7 @@ use std::process::Command;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{
-    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptGenRandom, BCryptHashData,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -211,6 +211,12 @@ impl Drop for Sha {
         // SAFETY: descripteur créé par `new`.
         let _ = unsafe { BCryptDestroyHash(self.0) };
     }
+}
+
+/// Remplit `b` de hasard, tiré par Windows pour les secrets. Faux s'il refuse.
+pub fn random(b: &mut [u8]) -> bool {
+    // SAFETY: tranche valide ; sans descripteur, Windows prend son propre générateur.
+    unsafe { BCryptGenRandom(None, b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok()
 }
 
 /// Télécharge vers `to`, en reprenant un téléchargement interrompu. Le fichier n'apparaît sous son nom

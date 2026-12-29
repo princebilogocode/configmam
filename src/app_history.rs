@@ -784,3 +784,60 @@ impl Hist {
         true
     }
 }
+
+// ---------------------------------------------------------------- demandes venues d'une clé d'accès
+
+const READING: &str = "L'historique se charge encore. Réessaie dans un instant.";
+
+impl App {
+    fn book_ready(&mut self) -> Result<&mut Book, String> {
+        let b = &mut self.desk.hist.book;
+        b.tick();
+        if b.loading() { Err(READING.into()) } else { Ok(b) }
+    }
+    pub fn list_talks(&mut self, query: &str, project: Option<u64>, n: usize) -> Result<serde_json::Value, String> {
+        let b = self.book_ready()?;
+        let mut v: Vec<(usize, String)> = if query.is_empty() {
+            (0..b.entries.len()).map(|i| (i, String::new())).collect()
+        } else {
+            b.rows(query).iter().filter_map(|r| if let Row::Talk { at, found, .. } = r { Some((*at, found.as_ref().map_or(String::new(), |f| f.0.clone()))) } else { None }).collect()
+        };
+        v.sort_by_key(|x| std::cmp::Reverse(b.entries[x.0].active));
+        let of = |e: &history::Entry| b.shelf.place(e.project, e.folder);
+        let v: Vec<_> = v.into_iter().map(|(i, t)| (&b.entries[i], t)).filter(|(e, _)| project.is_none_or(|p| of(e).0 == p)).collect();
+        Ok(serde_json::json!({"total": v.len(), "discussions": v.iter().take(n).map(|(e, t)| {
+            let (p, f) = of(e);
+            serde_json::json!({"id": e.id, "titre": e.name(), "projet": p, "dossier": f, "epinglee": e.pinned, "archivee": e.archived, "modele": e.model, "derniere_activite": history::date(e.active), "extrait": t})
+        }).collect::<Vec<_>>()}))
+    }
+    pub fn read_talk(&mut self, id: u64) -> Result<String, String> {
+        let b = self.book_ready()?;
+        b.entry(id).ok_or("Cette discussion n'existe pas.")?;
+        b.load(id).map(|t| history::markdown(&t, &b.shelf)).ok_or_else(|| "Cette discussion est illisible.".into())
+    }
+    pub fn talk_name(&self, id: u64) -> Option<String> {
+        self.desk.hist.book.entry(id).map(|e| e.name().to_owned())
+    }
+    pub fn shelf_projects(&self) -> Vec<history::Project> {
+        self.desk.hist.book.shelf.projects.clone()
+    }
+    pub fn edit_talks(&mut self, ids: &[u64], f: impl Fn(&mut Talk) + Send + 'static) {
+        self.desk.hist.book.edit(ids, &mut self.desk.talk, f);
+    }
+    /// Une discussion menée par une clé, gardée si l'utilisateur garde les siennes.
+    pub fn keep_talk(&mut self, t: &Talk) {
+        if self.desk.studio.settings().history {
+            self.desk.hist.book.put(t);
+        }
+    }
+    pub fn set_project(&mut self, p: history::Project) -> u64 {
+        self.desk.hist.book.set_project(p, &mut self.desk.talk)
+    }
+    pub fn drop_project(&mut self, id: u64) {
+        self.desk.hist.book.drop_project(id, &mut self.desk.talk);
+    }
+    pub fn drop_talks(&mut self, ids: &[u64]) -> Result<(), String> {
+        self.book_ready()?;
+        self.desk.hist.book.remove(ids, &mut self.desk.talk)
+    }
+}
