@@ -309,6 +309,14 @@ unsafe fn dot<const N: usize, const DENSE: bool>(w: *const u8, scales: *const u8
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn dot<const N: usize, const DENSE: bool>(w: *const u8, scales: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
     debug_assert!(n <= MAX);
+    #[cfg(target_arch = "aarch64")]
+    if !DENSE {
+        // SAFETY: mêmes conditions que cette fonction ; SDOT vérifié.
+        return unsafe {
+            let x = x.map(|x| (&x.q[..], &x.sums[..]));
+            if crate::neon::sdot() { crate::neon::ternary::<N, true>(w, scales, x, n) } else { crate::neon::ternary::<N, false>(w, scales, x, n) }
+        };
+    }
     let mut out = [0f32; N];
     for b in 0..n {
         unsafe {

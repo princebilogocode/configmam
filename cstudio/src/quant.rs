@@ -91,6 +91,10 @@ pub struct Input {
 }
 
 impl Input {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn bytes(&self) -> crate::neon::X<'_> {
+        crate::neon::X { q: &self.q, d: &self.d, pairs: &self.pairs }
+    }
     pub fn set(&mut self, ty: Ty, x: &[f32]) {
         match ty {
             Ty::F32 | Ty::F16 | Ty::BF16 => {
@@ -135,7 +139,7 @@ impl Input {
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
-        if !matches!(ty, Ty::F32 | Ty::F16 | Ty::BF16) {
+        if !matches!(ty, Ty::F32 | Ty::F16 | Ty::BF16 | Ty::T2 | Ty::T3) {
             // Les produits scalaires portables décodent les poids et s'appuient sur l'entrée d'origine.
             self.f.clear();
             self.f.extend_from_slice(x);
@@ -1050,6 +1054,10 @@ pub fn encode_q8(x: &[f32], out: &mut [u8]) {
 /// Sur une puce sans AVX2 (Apple Silicon), le décodage exact sert de version rapide.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn decode_fast(ty: Ty, w: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon::unpack(ty, w, out) {
+        return;
+    }
     decode(ty, w, out);
 }
 
@@ -1066,7 +1074,12 @@ pub fn encode_q8(x: &[f32], out: &mut [u8]) {
 }
 
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+unsafe fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
+    crate::neon::quantize(x, q)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
     let max = x.iter().fold(0f32, |a, &b| a.max(b.abs()));
     if max == 0.0 {
@@ -1125,7 +1138,10 @@ fn f32_to_f16(v: f32) -> u16 {
     sign | ((e as u16) << 10) | m
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub use crate::neon::{axpy_f16, dot_f16, dot_f32, to_f16};
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
     let mut r = 0f32;
     for i in 0..n {
@@ -1136,7 +1152,7 @@ pub unsafe fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
     r
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn dot_f16(a: *const u16, b: *const f32, n: usize) -> f32 {
     let mut r = 0f32;
     for i in 0..n {
@@ -1147,7 +1163,7 @@ pub unsafe fn dot_f16(a: *const u16, b: *const f32, n: usize) -> f32 {
     r
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn axpy_f16(y: &mut [f32], k: f32, a: *const u16) {
     for (i, y) in y.iter_mut().enumerate() {
         unsafe {
@@ -1156,7 +1172,7 @@ pub unsafe fn axpy_f16(y: &mut [f32], k: f32, a: *const u16) {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn to_f16(x: &[f32], out: *mut u16) {
     for (i, &v) in x.iter().enumerate() {
         unsafe {
@@ -1167,6 +1183,11 @@ pub unsafe fn to_f16(x: &[f32], out: *mut u16) {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon::knows(ty) {
+        // SAFETY: mêmes conditions.
+        return unsafe { dot_n(ty, w, [x], n)[0] };
+    }
     match ty {
         Ty::F32 => unsafe { dot_f32(w.cast(), x.f.as_ptr(), n) },
         Ty::F16 => unsafe { dot_f16(w.cast(), x.f.as_ptr(), n) },
@@ -1198,6 +1219,12 @@ pub unsafe fn dot(ty: Ty, w: *const u8, x: &Input, n: usize) -> f32 {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn dot_n<const N: usize>(ty: Ty, w: *const u8, x: [&Input; N], n: usize) -> [f32; N] {
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon::knows(ty) {
+        let v = x.map(Input::bytes);
+        // SAFETY: mêmes conditions que cette fonction ; SDOT vérifié.
+        return unsafe { if crate::neon::sdot() { crate::neon::dot::<N, true>(ty, w, v, n) } else { crate::neon::dot::<N, false>(ty, w, v, n) } };
+    }
     if matches!(ty, Ty::F32 | Ty::F16 | Ty::BF16) {
         let mut r = [0f32; N];
         for c in 0..N {

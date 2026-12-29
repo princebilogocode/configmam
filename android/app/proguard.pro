@@ -1,0 +1,1 @@
+-keep class io.github.princebilogocode.configmam.Coeur { native <methods>; }

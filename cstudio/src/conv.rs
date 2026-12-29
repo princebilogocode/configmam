@@ -295,7 +295,9 @@ fn widen(x: &[u16]) -> V {
         }
         go(x)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    return crate::neon::widen(x);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     x.map(crate::quant::f16_to_f32)
 }
 

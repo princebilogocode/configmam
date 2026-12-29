@@ -1,5 +1,6 @@
 [workspace]
-members = ["cstudio"]
+members = ["cstudio", "mobile"]
+default-members = [".", "cstudio"]
 
 [package]
 name = "configmam"
@@ -83,3 +84,8 @@ lto = "thin"
 codegen-units = 8
 panic = "abort"
 strip = true
+
+# Applications Android et iPhone : une erreur du moteur doit pouvoir être rattrapée, pas fermer l'application.
+[profile.mobile]
+inherits = "release"
+panic = "unwind"

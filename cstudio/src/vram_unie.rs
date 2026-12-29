@@ -1,4 +1,4 @@
-//! macOS : la mémoire est unifiée, il n'y a pas de cache graphique dédié à piloter.
+//! macOS, iOS et Android : la mémoire est unifiée, il n'y a pas de cache graphique dédié à piloter.
 //!
 //! L'API reste la même que sous Windows pour que le moteur ne change pas de chemin : `start` rend `None`,
 //! et les experts vivent alors en RAM et sur le SSD. Le reste est inatteignable mais garde les mêmes signatures.

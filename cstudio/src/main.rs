@@ -84,6 +84,44 @@ fn main() -> Result<(), String> {
                 );
             }
         }
+        (Some("peindre"), Some(path)) => {
+            use cstudio::paint::{Ask, Event, Way, paint};
+            let side = num("--cote", 512.0) as usize;
+            let way = if a.iter().any(|x| x == "--euler") { Way::Euler } else { Way::Lcm };
+            let ask = Ask { prompt: &opt("-p").unwrap_or("un chat".into()), avoid: "", size: (side, side), steps: num("--etapes", 6.0) as usize, guide: num("--guide", 1.5) as f32, seed: num("--graine", 1.0) as u64, way, from: None };
+            let t = std::time::Instant::now();
+            let img = paint(Path::new(path), &ask, threads, &mut |e| {
+                let (what, part) = match e {
+                    Event::Load => ("chargement", 0.0),
+                    Event::Draw(p) => ("dessin", p),
+                    Event::View(_) => return true,
+                    Event::Finish(p) => ("décodage", p),
+                };
+                eprintln!("{what} {:.0} % à {:.1} s, {:.2} Go libres", part * 100.0, t.elapsed().as_secs_f32(), cstudio::os::memory().0 as f64 / 1e9);
+                true
+            })?;
+            let mut f = format!("P6 {} {} 255\n", img.w, img.h).into_bytes();
+            f.extend(img.rgb);
+            std::fs::write(opt("-o").unwrap_or("image.ppm".into()), f).map_err(|e| e.to_string())?;
+            eprintln!("image en {:.1} s", t.elapsed().as_secs_f32());
+        }
+        (Some("parler"), Some(dir)) => {
+            use cstudio::speak::{Line, RATE, Speaker, VOICE};
+            let at = |n: &str| Path::new(dir).join(n);
+            let s = Speaker::open(&at("parole-modele.gguf"), &at("parole-decodeur.gguf"), Some(&at("parole-nuances.gguf")), threads)?;
+            let b = std::fs::read(at(&opt("--voix").unwrap_or("parole-gaspard.npy".into()))).map_err(|e| e.to_string())?;
+            let voice: Vec<f32> = b[b.len() - VOICE * 4..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let line = Line { text: opt("-p").unwrap_or("Bonjour, je suis ta voix.".into()), seed: 7, ..Default::default() };
+            let (t, mut out, mut first) = (std::time::Instant::now(), vec![], None);
+            s.say(&voice, &line, &mut |x| {
+                first.get_or_insert(t.elapsed());
+                out.extend_from_slice(x);
+                true
+            })?;
+            eprintln!("{:.1} s de son en {:.1} s, première parole après {:.1} s", out.len() as f32 / RATE as f32, t.elapsed().as_secs_f32(), first.unwrap_or_default().as_secs_f32());
+            let pcm: Vec<u8> = out.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+            std::fs::write(opt("-o").unwrap_or("voix.pcm".into()), pcm).map_err(|e| e.to_string())?;
+        }
         (Some("juger"), Some(path)) => {
             let limits = cstudio::experts::Limits { keep_free: (num("--libre", 1.0) * 1e9) as u64, max: (num("--cache", 0.0) * 1e9) as u64, vram: !a.iter().any(|x| x == "--sans-carte") };
             let text = std::fs::read_to_string(a.get(2).ok_or("texte ?")?).map_err(|e| e.to_string())?;

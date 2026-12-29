@@ -595,46 +595,7 @@ pub fn speak(s: &Studio, own: Own, text: String) {
 
 // ---------------------------------------------------------------- fichiers
 
-/// Son mono en 16 bits. `note` inscrit dans le fichier ce qu'il est : une voix imitée doit pouvoir se reconnaître.
-pub fn wav(s: &[i16], rate: u32, note: Option<&str>) -> Vec<u8> {
-    wav_of(s, rate, 1, note)
-}
-
-/// Le même, avec `channels` canaux entrelacés.
-pub fn wav_of(s: &[i16], rate: u32, channels: u16, note: Option<&str>) -> Vec<u8> {
-    let mut info = vec![];
-    if let Some(n) = note {
-        let mut b = n.as_bytes().to_vec();
-        b.push(0);
-        b.resize(b.len().next_multiple_of(2), 0);
-        info.extend(b"LIST");
-        info.extend((12 + b.len() as u32).to_le_bytes());
-        info.extend(b"INFOICMT");
-        info.extend((b.len() as u32).to_le_bytes());
-        info.extend(b);
-    }
-    let n = (s.len() * 2) as u32;
-    let mut o = Vec::with_capacity(44 + info.len() + s.len() * 2);
-    o.extend(b"RIFF");
-    o.extend((36 + n + info.len() as u32).to_le_bytes());
-    o.extend(b"WAVEfmt ");
-    o.extend(16u32.to_le_bytes());
-    o.extend([1, 0]);
-    o.extend(channels.to_le_bytes());
-    o.extend(rate.to_le_bytes());
-    o.extend((rate * 2 * u32::from(channels)).to_le_bytes());
-    o.extend((2 * channels).to_le_bytes());
-    o.extend([16, 0]);
-    o.extend(info);
-    o.extend(b"data");
-    o.extend(n.to_le_bytes());
-    s.iter().for_each(|x| o.extend(x.to_le_bytes()));
-    o
-}
-
-pub fn pcm(s: &[f32]) -> Vec<i16> {
-    s.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
-}
+pub use cstudio::reader::{pcm, wav, wav_of};
 
 /// Lit le son d'un fichier audio ou vidéo, en mono, `secs` secondes au plus.
 #[cfg(windows)]

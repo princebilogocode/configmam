@@ -98,6 +98,18 @@ Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md). Deux documents de
 
 Actions, exemples et limites : [API.md](API.md).
 
+### Sur téléphone
+
+configmam existe aussi en application native pour Android, et son code pour iPhone est prêt à compiler. Le moteur CStudio y tourne dans le téléphone : une fois le modèle installé, plus besoin de connexion.
+
+- **Discuter, faire lire un texte, dessiner.** Douze voix en six langues avec le ton et la vitesse au choix ; des images décrites en français, que le modèle de texte installé traduit pour le modèle d'images.
+- **Modèles.** Ceux que ton téléphone supporte sont conseillés en haut. La recherche Hugging Face se fait par nom, se trie (tendance, téléchargements, j'aime, plus récents) et se filtre : texte, sans censure, voix, images. Les modèles trop gros ou illisibles par CStudio sont masqués, et leur nombre est indiqué.
+- **Appareil et Logiciels.** La fiche du téléphone, sa mémoire, son stockage et, sur Android, ses applications (iOS ne les montre à aucun logiciel).
+
+Mesuré sur un téléphone Android à puce Helio G99 et 8 Go de RAM : 15,7 tokens/s avec Bonsai 2 2B, 5 secondes de voix en 11 secondes au premier lancement, une image de 384 × 384 en 1 min 09.
+
+Limites : la voix se limite à la famille ZONOS3 Mini et les images à Stable Diffusion 1.5. La musique, les chansons, la vidéo et le pilotage par API restent sur ordinateur.
+
 Les captures masquent les logiciels personnels de la machine de test.
 
 ## Compiler
@@ -133,6 +145,20 @@ Un exemple de workflow GitHub Actions pour construire le paquet macOS est rangé
 
 Dans le paquet, l'exécutable se trouve dans `configmam.app/Contents/MacOS/configmam` ; `--page ia` y fonctionne de la même façon.
 
+### Android
+
+Avec le NDK 28, un JDK 17, `cargo install cargo-ndk` et `rustup target add aarch64-linux-android` :
+
+```sh
+bash outils/android.sh
+```
+
+L'APK sort dans `android/app/build/outputs/apk/release/`. Il demande Android 9 ou plus récent et une puce ARM 64 bits.
+
+### iPhone
+
+Sur un Mac, avec Xcode 16 ou plus récent : `bash outils/ios.sh` compile l'application pour le simulateur. Pour l'installer sur un iPhone (iOS 17 ou plus récent), lance `bash outils/ios.sh --coeur`, ouvre `ios/configmam.xcodeproj` et choisis ton équipe de signature.
+
 ## Code
 
 | Fichier | Rôle |
@@ -148,12 +174,16 @@ Dans le paquet, l'exécutable se trouve dans `configmam.app/Contents/MacOS/confi
 | `src/installed.rs` | Logiciels installés, tailles, désinstallation, nettoyage des restes |
 | `cstudio/` | Le moteur CStudio : lecture GGUF, calcul, cache, serveur local |
 | `src/studio/` | Moteurs téléchargés, installation des modèles, images, vidéos, voix, documents, connexions |
+| `mobile/` | Le cœur commun aux téléphones : catalogue, recherche Hugging Face, discussions, voix, images |
+| `android/` | L'application Android, en Kotlin et Compose |
+| `ios/` | L'application iPhone, en SwiftUI |
 | `src/api/` | Clés d'accès, droits, serveur HTTP local, serveur MCP et table des actions |
 | `src/win.rs` | Lancement de programmes, élévation, HTTPS par WinHTTP |
 | `src/essai.rs` | Rejoue les clics écrits dans un fichier (`CONFIGMAM_ESSAI`) pour filmer les démonstrations, absent de la version livrée |
 | `src/app*.rs`, `src/theme.rs` | Les pages, les couleurs, les composants |
 | `src/*_mac.rs` | Portage macOS : mesures, fiche machine, mémoire, logiciels installés, processus, installation, réseau et icônes |
-| `cstudio/src/os_mac.rs`, `vram_mac.rs` | Portage macOS du moteur CStudio (mémoire, fichiers, cache VRAM absent sur mémoire unifiée) |
+| `cstudio/src/os_unix.rs`, `vram_unie.rs` | Moteur CStudio sur macOS, iOS et Android : mémoire, fichiers, pas de cache VRAM sur mémoire unifiée |
+| `cstudio/src/neon.rs` | Calculs du moteur pour les puces ARM |
 | `outils/aide_video.swift` | Écrit les vidéos MP4 avec AVFoundation sur macOS |
 | `outils/livrer_mac.sh`, `outils/macos-ci.yml` | Construction du paquet macOS et exemple de workflow GitHub Actions |
 | `assets/logo/build_logo.py` | Génère tous les SVG du logo |

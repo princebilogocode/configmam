@@ -1,12 +1,13 @@
-//! Ce que le moteur demande à macOS : mémoire, priorité, lectures sans tampon.
+//! Ce que le moteur demande à macOS, iOS et Android : mémoire, priorité, lectures sans tampon.
 
 use std::io::Read;
 use std::path::Path;
+#[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
 
 pub const PAGE: usize = 4096;
 
-/// Sur macOS, aucun mécanisme ne lie les enfants au processus père ; rien à garder.
+/// Ici, aucun mécanisme ne lie les enfants au processus père ; rien à garder.
 pub struct Bound;
 
 /// La date du jour, selon les quelques codes que demandent les gabarits de dialogue.
@@ -33,11 +34,15 @@ pub fn today(format: &str) -> String {
 pub fn background_priority() {
     // SAFETY: agit sur le fil courant ; un refus est sans conséquence.
     unsafe {
+        #[cfg(target_vendor = "apple")]
         let _ = libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+        // Sous Linux, 0 désigne le fil courant.
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
 }
 
-/// macOS ne fournit pas de travail par processus : les enfants ne sont pas liés.
+/// Pas de travail par processus : les enfants ne sont pas liés.
 pub fn kill_children_on_exit() -> Option<Bound> {
     None
 }
@@ -54,9 +59,10 @@ pub fn secret() -> Result<String, String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// Sans effet notable sur macOS : les processus lancés n'ouvrent pas de fenêtre.
+/// Sans effet ici : les processus lancés n'ouvrent pas de fenêtre.
 pub fn quiet(_c: &mut std::process::Command) {}
 
+#[cfg(target_vendor = "apple")]
 fn sysctl_u64(name: &str) -> Option<u64> {
     let c = std::ffi::CString::new(name).ok()?;
     let mut v = 0u64;
@@ -66,6 +72,7 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     (r == 0).then_some(v)
 }
 
+#[cfg(target_vendor = "apple")]
 fn sysctl_u32(name: &str) -> Option<u32> {
     let c = std::ffi::CString::new(name).ok()?;
     let mut v = 0u32;
@@ -76,6 +83,7 @@ fn sysctl_u32(name: &str) -> Option<u32> {
 }
 
 /// Le port de l'hôte Mach, gardé une fois pour toutes : chaque appel en créerait un nouveau droit d'envoi.
+#[cfg(target_vendor = "apple")]
 #[allow(deprecated)]
 fn host_port() -> libc::mach_port_t {
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
@@ -83,7 +91,33 @@ fn host_port() -> libc::mach_port_t {
 }
 
 /// (mémoire disponible, mémoire totale) en octets.
+#[cfg(not(target_vendor = "apple"))]
 pub fn memory() -> (u64, u64) {
+    let t = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let of = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10;
+    (of("MemAvailable:"), of("MemTotal:"))
+}
+
+/// (mémoire disponible, mémoire totale) en octets. iOS arrête une application qui dépasse sa part : c'est elle qui compte.
+#[cfg(target_os = "ios")]
+pub fn memory() -> (u64, u64) {
+    unsafe extern "C" {
+        fn os_proc_available_memory() -> usize;
+    }
+    // SAFETY: fonction du système, sans paramètre (iOS 13 et suivants). Le simulateur rend zéro.
+    let mine = unsafe { os_proc_available_memory() } as u64;
+    let (free, total) = whole();
+    (if mine == 0 { free } else { mine }, total)
+}
+
+/// (mémoire disponible, mémoire totale) en octets.
+#[cfg(target_os = "macos")]
+pub fn memory() -> (u64, u64) {
+    whole()
+}
+
+#[cfg(target_vendor = "apple")]
+fn whole() -> (u64, u64) {
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let mut st: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -99,6 +133,20 @@ pub fn memory() -> (u64, u64) {
     (free.min(total), total)
 }
 
+/// Tous les cœurs : mesuré sur une puce Helio G99 (deux rapides, six économes), les huit vont plus vite que les rapides seuls.
+#[cfg(not(target_vendor = "apple"))]
+pub fn physical_cores() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+#[cfg(target_os = "ios")]
+pub fn physical_cores() -> usize {
+    // Deux cœurs rapides et quatre économes sur la plupart des iPhone.
+    let n = sysctl_u32("hw.physicalcpu").unwrap_or(4) as usize;
+    n.clamp(1, 4)
+}
+
+#[cfg(target_os = "macos")]
 pub fn physical_cores() -> usize {
     sysctl_u32("hw.physicalcpu").map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |n| n as usize).max(1)
 }
@@ -160,8 +208,13 @@ impl Direct {
         use std::os::unix::io::AsRawFd;
         let f = std::fs::File::open(p)?;
         // SAFETY: descripteur vivant ; F_NOCACHE est propre aux fichiers ordinaires.
+        #[cfg(target_vendor = "apple")]
         if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
             return Err(std::io::Error::last_os_error());
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        unsafe {
+            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
         Ok(Direct(f))
     }
@@ -179,6 +232,13 @@ impl Direct {
             if n % PAGE != 0 {
                 break; // fin du fichier
             }
+        }
+        // Ce passage est copié dans notre mémoire : le système peut oublier la sienne.
+        #[cfg(not(target_vendor = "apple"))]
+        // SAFETY: descripteur vivant ; un refus est sans conséquence.
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::posix_fadvise(self.0.as_raw_fd(), at as _, done as _, libc::POSIX_FADV_DONTNEED);
         }
         Ok(done)
     }

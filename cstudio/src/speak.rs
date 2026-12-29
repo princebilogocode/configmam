@@ -1239,7 +1239,7 @@ const NEXT: usize = 30;
 
 impl Speaker {
     pub fn open(brain: &Path, mouth: &Path, tints: Option<&Path>, threads: usize) -> Result<Speaker, String> {
-        if !crate::ear::cpu_ok() {
+        if cfg!(target_arch = "x86_64") && !crate::ear::cpu_ok() {
             return Err("Ce processeur n'a pas les instructions AVX2 dont la voix a besoin.".into());
         }
         Ok(Speaker { brain: Brain::open(brain)?, mouth: Mouth::open(mouth)?, tints: tints.map(Tints::open).transpose()?, pool: Pool::new(threads) })

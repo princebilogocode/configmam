@@ -1,0 +1,51 @@
+# Compile l'application iPhone, l'ouvre dans le simulateur et garde une capture.
+name: iPhone
+
+on:
+  push:
+    branches: [mobile]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Application
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          bash outils/ios.sh --ipa 2>&1 | tee journal.txt | grep -E "error|warning: |Finished|BUILD|Compiling c" | cut -c1-400
+
+      - name: Essai dans le simulateur
+        run: |
+          APP=ios/build/Build/Products/Release-iphonesimulator/configmam.app
+          ID=$(xcrun simctl list devices available | grep -m1 "iPhone 16 (" | grep -oE "[0-9A-F-]{36}")
+          xcrun simctl boot "$ID"
+          xcrun simctl bootstatus "$ID" -b
+          xcrun simctl install "$ID" "$APP"
+          xcrun simctl launch "$ID" io.github.princebilogocode.configmam
+          sleep 25
+          xcrun simctl io "$ID" screenshot capture.png
+          xcrun simctl spawn "$ID" launchctl list | grep configmam
+
+      - name: Tests du moteur et du cœur
+        run: cargo test --release -p cstudio -p configmam-mobile --lib
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iphone
+          path: |
+            dist/configmam-iphone.ipa
+            capture.png
+            journal.txt

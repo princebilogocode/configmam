@@ -29,7 +29,9 @@ pub fn softmax(x: &mut [f32]) {
     // SAFETY: AVX2 vérifié au chargement du modèle.
     #[cfg(target_arch = "x86_64")]
     unsafe { exp_shifted(x, max) };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    crate::neon::exp_shifted(x, max);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     x.iter_mut().for_each(|v| *v = (*v - max).exp());
     for v in x.iter() {
         sum += *v;
@@ -80,6 +82,10 @@ pub fn log_softmax(x: &mut [f32]) {
 /// Le maximum de `k x`, et la somme de `exp(k x - max)`, écrite dans `x` si `KEEP`.
 #[cfg(not(target_arch = "x86_64"))]
 fn exp_sum_scalar<const KEEP: bool>(x: &mut [f32], k: f32) -> (f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    return crate::neon::exp_sum::<KEEP>(x, k);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
     let top = x.iter().fold(f32::NEG_INFINITY, |a, v| a.max(k * *v));
     let mut sum = 0.0;
     for v in x.iter_mut() {
@@ -90,6 +96,7 @@ fn exp_sum_scalar<const KEEP: bool>(x: &mut [f32], k: f32) -> (f32, f32) {
         }
     }
     (top, sum)
+    }
 }
 
 /// Le maximum de `k x`, et la somme de `exp(k x - max)`, écrite dans `x` si `KEEP`.
@@ -168,7 +175,9 @@ pub fn gelu(x: &mut [f32]) {
         // SAFETY: AVX2 vérifié au chargement du modèle.
         unsafe { go(x) }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    crate::neon::gelu(x);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     for v in x.iter_mut() {
         let a = *v;
         let z = a.abs() * std::f32::consts::FRAC_1_SQRT_2;
@@ -222,7 +231,9 @@ pub fn tanh(x: &mut [f32], k: f32) {
     unsafe {
         go(x, k)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    crate::neon::tanh(x, k);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     x.iter_mut().for_each(|v| *v = (*v * k).tanh());
 }
 
@@ -255,7 +266,9 @@ pub fn gelu_tanh(x: &mut [f32]) {
     unsafe {
         go(x)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    crate::neon::gelu_tanh(x);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     x.iter_mut().for_each(|v| *v = 0.5 * *v * (1.0 + (0.797_884_6 * *v * (1.0 + 0.044_715 * *v * *v)).tanh()));
 }
 
@@ -283,7 +296,9 @@ pub fn silu_mul(a: &mut [f32], b: &[f32]) {
         // SAFETY: AVX2 vérifié au chargement, longueurs égales.
         unsafe { go(a, b) }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    crate::neon::silu_mul(a, b);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     for (a, b) in a.iter_mut().zip(b) {
         *a = *a / (1.0 + (-*a).exp()) * *b;
     }

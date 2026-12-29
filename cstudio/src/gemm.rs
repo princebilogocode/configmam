@@ -169,7 +169,7 @@ unsafe fn turn(src: &[f32], row: usize, kc: usize, panel: &mut [f32]) {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn turn(src: &[f32], row: usize, kc: usize, panel: &mut [f32]) {
     for (k, o) in panel.chunks_exact_mut(NR).enumerate().take(kc) {
         (0..NR).for_each(|j| o[j] = src[j * row + k]);
@@ -218,8 +218,11 @@ unsafe fn tile<const M: usize>(kc: usize, x: *const f32, ldx: usize, w: *const f
     }
 }
 
-/// Version scalaire pour les puces sans AVX2 (Apple Silicon) : même produit, sans intrinsèques x86.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+use crate::neon::{kernel, turn};
+
+/// Version scalaire : même produit, sans intrinsèques.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn kernel(m: usize, kc: usize, x: *const f32, ldx: usize, w: *const f32, o: *mut f32, ldo: usize, add: bool) {
     unsafe {
