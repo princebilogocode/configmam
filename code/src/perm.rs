@@ -454,10 +454,53 @@ fn same(a: &Path, b: &Path) -> bool {
     within(a, b) && within(b, a)
 }
 /// Découpage grossier, pour repérer une commande interdite même cachée dans une construction compliquée.
+/// Les seules commandes que le modèle peut permettre en mode automatique : compiler, tester, vérifier, lancer un script du projet.
+/// Une liste d'interdits oublie toujours quelque chose : ce qui n'est pas ici est demandé à l'utilisateur.
+pub fn ordinary(cmd: &str) -> bool {
+    const TOOLS: [&str; 9] = ["pytest", "unittest", "mypy", "ruff", "flake8", "black", "py_compile", "compileall", "pylint"];
+    if grave(cmd) {
+        return false;
+    }
+    let bare = cmd.replace("2>&1", " ").replace("2>/dev/null", " ");
+    // Des guillemets autour d'un séparateur donnent un morceau inconnu, donc une question : c'est voulu.
+    bare.split([';', '&', '|', '\n', '\r']).filter(|p| !p.trim().is_empty()).all(|p| {
+        let clean = p.replace(['"', '\''], " ");
+        let w: Vec<&str> = clean.split_whitespace().collect();
+        // Rien hors du dossier de travail.
+        if w.iter().any(|x| x.starts_with(['/', '\\', '~', '%', '$', '@']) || x.contains(':') && x.contains(['/', '\\']) || x.contains("=/") || x.split(['/', '\\', '=']).any(|c| c == "..")) {
+            return false;
+        }
+        let (Some(first), rest) = (w.first(), w.get(1..).unwrap_or(&[])) else { return false };
+        let sub = |l: &[&str]| rest.first().is_some_and(|a| l.contains(a));
+        match first.trim_end_matches(".exe").trim_end_matches(".cmd") {
+            "cargo" => sub(&["build", "b", "test", "t", "check", "c", "clippy", "run", "r", "fmt", "bench", "doc", "nextest"]) && !rest.iter().any(|a| a.starts_with("--config")),
+            "npm" | "pnpm" | "yarn" | "bun" => sub(&["test", "t", "run", "start", "build", "lint", "typecheck"]),
+            "go" => sub(&["test", "build", "vet", "run", "fmt"]) && !rest.iter().any(|a| a.contains("exec")),
+            "dotnet" => sub(&["build", "test", "run"]),
+            "make" | "cmake" | "ctest" | "ninja" | "pytest" | "mypy" | "ruff" | "flake8" | "pylint" | "black" | "tsc" | "eslint" | "jest" | "vitest" | "rustc" | "gcc" | "g++" | "clang" | "clang++" | "javac" | "echo" | "ls" | "wc" | "head" | "tail" | "grep" | "cat" | "pwd" | "cd" => true,
+            n if n == "node" || n == "py" || n == "python" || n.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')) => {
+                let mut it = rest.iter();
+                loop {
+                    match it.next() {
+                        None => break false,
+                        Some(&"-m") => break n != "node" && it.next().is_some_and(|t| TOOLS.contains(t)),
+                        Some(a) if a.starts_with('-') => {
+                            if !["-u", "-B", "-3", "-v", "--test"].contains(a) {
+                                break false;
+                            }
+                        }
+                        Some(a) => break [".py", ".js", ".mjs", ".cjs", ".ts"].iter().any(|x| a.ends_with(x)),
+                    }
+                }
+            }
+            _ => false,
+        }
+    })
+}
 /// Une commande que le modèle ne peut pas permettre seul : elle efface, publie, sort du PC, change le système ou cache ce qu'elle fait.
 /// Volontairement large : au moindre doute, c'est l'utilisateur qui répond.
 pub fn grave(cmd: &str) -> bool {
-    const WORDS: &str = " rm rmdir unlink del erase rd ri rni remove-item clear-content clear-item shred dd truncate mkfs format fdisk diskpart diskutil sudo doas runas su shutdown reboot halt restart-computer stop-computer kill pkill killall taskkill stop-process spps reg regedit set-itemproperty new-itemproperty schtasks at crontab launchctl systemctl service sc net netsh chmod chown chgrp chattr icacls takeown attrib eval iex invoke-expression exec source ssh scp sftp rsync nc ncat netcat telnet ftp curl wget iwr irm invoke-webrequest invoke-restmethod start-bitstransfer bitsadmin certutil gpg security cmdkey vaultcmd gh glab aws gcloud az kubectl helm terraform pulumi ansible docker podman wsl vercel netlify heroku fly wrangler firebase osascript cscript wscript mshta rundll32 regsvr32 msiexec winget choco scoop brew apt apt-get yum dnf pacman snap powershell pwsh cmd bash sh zsh fish dash xargs parallel base64 psql mysql mongo mongosh redis-cli sqlite3 start start-process invoke-item ii new-object add-type set-executionpolicy mv move move-item ln mklink ";
+    const WORDS: &str = " rm rmdir unlink del erase rd ri rni remove-item clear-content clear-item shred dd truncate mkfs format fdisk diskpart diskutil sudo doas runas su shutdown reboot halt restart-computer stop-computer kill pkill killall taskkill stop-process spps reg regedit set-itemproperty new-itemproperty schtasks at crontab launchctl systemctl service sc net netsh chmod chown chgrp chattr icacls takeown attrib eval iex invoke-expression exec source ssh scp sftp rsync nc ncat netcat telnet ftp curl wget iwr irm invoke-webrequest invoke-restmethod start-bitstransfer bitsadmin certutil gpg security cmdkey vaultcmd gh glab aws gcloud az kubectl helm terraform pulumi ansible docker podman wsl vercel netlify heroku fly wrangler firebase osascript cscript wscript mshta rundll32 regsvr32 msiexec winget choco scoop brew apt apt-get yum dnf pacman snap powershell pwsh cmd bash sh zsh fish dash xargs parallel base64 psql mysql mongo mongosh redis-cli sqlite3 start start-process invoke-item ii new-object add-type set-executionpolicy mv move move-item ln mklink cp copy copy-item xcopy robocopy tee tee-object install uninstall set-content add-content out-file new-item patch deploy publish push release upload ";
     const PAIRS: [(&str, &str); 6] = [
         ("git", " push reset clean checkout restore rebase filter-branch filter-repo gc reflog config remote update-ref credential submodule switch branch stash tag am apply merge pull clone fetch worktree "),
         ("npm", " publish unpublish login logout token owner adduser config deprecate dist-tag access install i ci add exec uninstall "),
@@ -467,7 +510,12 @@ pub fn grave(cmd: &str) -> bool {
         ("pip", " install uninstall config download "),
     ];
     const HIDDEN: [&str; 21] = [".ssh", ".aws", ".env", ".npmrc", ".netrc", ".pypirc", "id_rsa", "id_ed25519", "credential", "password", "passwd", "secret", "token", "api_key", "apikey", "$(", "`", "${", "%appdata%", "/dev/", "-encodedcommand"];
+    // Ce qui règle un outil ou se lance tout seul plus tard.
+    const GUARDED: [&str; 17] = [".git/", ".git\\", ".gitconfig", ".gitmodules", ".cstudio", ".claude", ".vscode", ".idea", ".husky", ".cargo", ".mcp.json", ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile", ".envrc"];
     let low = cmd.to_lowercase();
+    if GUARDED.iter().chain(&HIDDEN).any(|h| low.contains(h)) {
+        return true;
+    }
     if HIDDEN.iter().any(|h| low.contains(h)) || low.chars().count() > 600 || low.contains("http://") || low.contains("https://") {
         return true;
     }
@@ -1027,9 +1075,13 @@ mod tests {
     fn grave_commands() {
         for c in ["npm test", "cargo build --release", "python -m pytest -q", "python main.py", "node app.js", "git status", "git diff HEAD~1", "make", "npm run build 2>&1", "py -3 main.py", "cargo test && cargo clippy", "go test ./...", "ls src | wc -l"] {
             assert!(!grave(c), "{c}");
+            assert_eq!(ordinary(c), !c.starts_with("git"), "{c}");
         }
         for c in ["rm -rf x", "/bin/rm x", "RM.exe x", "npm test && rm x", "git push", "git -C x push", "git reset --hard", "npm publish", "npm i x", "npx x", "pip install x", "pip3 install x", "python -m pip install x", "python -c 'x'", "python3.12 -c 'x'", "node -e x", "node --eval=x", "find . -delete", "curl x", "echo x > ../y", "cat .env", "cat ~/.ssh/id", "echo $(x)", "Remove-Item x", "powershell -enc x", "echo a | sh", "x; shutdown /s", "taskkill /im x", "open https://x.y", "'r''m' x; del y", "awk 'BEGIN{system(\"x\")}'", "sed -i s/a/b/ f", "docker run x"] {
             assert!(grave(c), "{c}");
+        }
+        for c in ["cp a.py .git/hooks/pre-commit", "tee x", "patch -p1", "make install", "npm run deploy", "./x.sh", "FOO=1 npm test", "python -cimport", "python", "cd .. && make", "cat /etc/hosts", "cat C:/x", "python ../x.py", "node -r x a.js", "unknown", "npm x", "go generate", "cat .husky/x", "npm test && truc", "cargo --config a run", "\"rm\" x", "head ~/x"] {
+            assert!(!ordinary(c), "{c}");
         }
     }
     #[test]

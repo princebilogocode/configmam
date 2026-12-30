@@ -99,14 +99,20 @@ pub struct Choice {
 fn choice(label: impl Into<String>, note: impl Into<String>, id: impl Into<String>) -> Choice {
     Choice { label: label.into(), note: note.into(), id: id.into() }
 }
+/// Les « @fichier » d'un texte.
+fn cites(t: &str) -> impl Iterator<Item = &str> {
+    t.split_whitespace().filter_map(|w| w.strip_prefix('@')).map(|w| w.trim_end_matches(['.', ',', ';', ':', ')', '?', '!']))
+}
 /// Les fichiers cités par « @ » : leur contenu pour le modèle, et une ligne chacun pour l'utilisateur.
-pub fn attach(core: &Core, text: &str, images: &mut Vec<String>) -> (String, Vec<String>) {
+/// `typed` : ce que l'utilisateur a écrit lui-même. Un fichier cité ailleurs, dans une skill ou par un serveur, n'est lu que si le modèle y a droit sans demander.
+pub fn attach(core: &Core, text: &str, typed: &str, images: &mut Vec<String>) -> (String, Vec<String>) {
     let cwd = core.conf.lock().unwrap().cwd.clone();
     let max = (core.context.load(Relaxed) as usize).max(8192) / 2;
     let mut add = String::new();
     let mut lines = vec![];
-    for w in text.split_whitespace().filter_map(|w| w.strip_prefix('@')) {
-        let w = w.trim_end_matches(['.', ',', ';', ':', ')', '?', '!']);
+    let (rules, mode) = (core.rules(), *core.mode.lock().unwrap());
+    let own: std::collections::HashSet<&str> = cites(typed).collect();
+    for w in cites(text) {
         // `@a.py#L3-8` : ces lignes seulement.
         let (name, part) = w.rsplit_once("#L").and_then(|(n, r)| {
             let (a, b) = r.split_once('-').unwrap_or((r, r));
@@ -114,7 +120,10 @@ pub fn attach(core: &Core, text: &str, images: &mut Vec<String>) -> (String, Vec
             Some((n, Some((a.max(1), b.max(a)))))
         }).unwrap_or((w, None));
         let p = conf::resolve(&cwd, name.trim_matches('"'));
-        if w.is_empty() || conf::remote(&p) || !p.exists() {
+        if w.is_empty() || conf::remote(&p) || rules.hidden(&p) || !p.exists() {
+            continue;
+        }
+        if !own.contains(w) && rules.judge(mode, "Read", &crate::perm::Touch::Read(p.clone()), &cwd) != crate::perm::Verdict::Yes {
             continue;
         }
         if tools::image_kind(&p).is_some() {
@@ -129,9 +138,9 @@ pub fn attach(core: &Core, text: &str, images: &mut Vec<String>) -> (String, Vec
         if let Some((from, to)) = part {
             (a["offset"], a["limit"]) = (from.into(), (to - from + 1).into());
         }
-        let o = tools::run("Read", &a, &tools::Ctx { desk: &core.desk, cwd: &cwd, stop: &stop, limit: max, hide: &|_| false, vision: false, env: &[], live: &|_| () });
+        let o = tools::run("Read", &a, &tools::Ctx { desk: &core.desk, cwd: &cwd, stop: &stop, limit: max, hide: &|p| rules.hidden(p), vision: false, env: &[], live: &|_| () });
         if o.ok {
-            add += &format!("\n\n<note>Content of {w}:\n{}</note>", o.text);
+            add += &format!("\n\n<note>Content of {w}:\n{}</note>", crate::agent::quote(&o.text));
             lines.push(match o.show {
                 Show::Read(n) => format!("Lu {w} ({})", plural(n, "ligne", "lignes")),
                 _ => format!("Lu {w}"),
@@ -1128,7 +1137,7 @@ impl App {
     /// Envoie une demande, avec le contenu des fichiers cités par @.
     fn send(&mut self, text: String, show: String, mut images: Vec<String>) {
         let cwd = self.core.conf.lock().unwrap().cwd.clone();
-        let (mut add, mut lines) = attach(&self.core, &text, &mut images);
+        let (mut add, mut lines) = attach(&self.core, &text, &show, &mut images);
         if let Some(l) = self.seen_in_editor()
             && !show.starts_with('/')
         {
@@ -1145,7 +1154,7 @@ impl App {
             }
             self.start();
         }
-        self.core.say(Input { text: text + &add, show: Some(show), images });
+        self.core.say(Input { text: text + &add, typed: show.clone(), show: Some(show), images });
     }
 
     /// Le fichier ouvert dans l'éditeur, si le modèle a le droit de le lire.
@@ -2025,6 +2034,23 @@ mod tests {
         (App::new(c, rx, false), d)
     }
 
+    #[test]
+    fn only_the_user_cites_files_freely() {
+        let (a, d) = open("cites", vec![json!({"texte": "ok"})]);
+        let out = d.with_file_name(format!("dehors-{}.txt", std::process::id()));
+        std::fs::write(&out, "dehors").unwrap();
+        std::fs::write(d.join(".env"), "CLE").unwrap();
+        std::fs::write(d.join("dedans.txt"), "dedans").unwrap();
+        a.core.conf.lock().unwrap().flags = json!({"permissions": {"deny": ["Read(.env)"]}});
+        let far = format!("@{}", out.display().to_string().replace('\\', "/"));
+        let read = |text: &str, typed: &str| attach(&a.core, text, typed, &mut vec![]).0;
+        assert!(!read("@.env", "@.env").contains("CLE"));
+        assert!(read(&far, &far).contains("dehors\n") || read(&far, &far).contains("dehors</note>") || read(&far, &far).contains("\tdehors"));
+        // Cité par une skill ou un serveur, pas par l'utilisateur.
+        assert_eq!(read(&far, "/skill"), "");
+        assert!(read("@dedans.txt", "/skill").contains("dedans"));
+        let _ = std::fs::remove_file(&out);
+    }
     #[test]
     fn a_whole_exchange_on_screen() {
         let (mut a, d) = open("ecran", vec![

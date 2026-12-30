@@ -47,7 +47,7 @@ Tu peux écrire pendant qu'il travaille : ton message est pris en compte dès l'
 | Automatique | oui | oui, dans le projet | le modèle juge les commandes ordinaires, le reste avec ton accord |
 | Tout accepter (`--dangerously-skip-permissions`) | oui | oui | oui |
 
-En mode automatique, le modèle dit si une commande ordinaire (tests, compilation, lancement du projet) sert ta demande. Il ne voit que tes messages, pas ce que contiennent les fichiers ou les pages lues. Effacer, installer, publier, télécharger, toucher au système ou lancer du code écrit sur la ligne de commande te reste toujours demandé, comme tout ce dont il doute. Un petit modèle peut se tromper : garde une copie de ton projet, avec Git par exemple.
+En mode automatique, le modèle dit si une commande ordinaire (tests, compilation, lancement du projet) sert ta demande. Il ne voit que tes messages, pas ce que contiennent les fichiers ou les pages lues. Il ne peut permettre que des outils connus de compilation et de test, et les scripts du projet (`npm test`, `cargo build`, `python -m pytest`, `python main.py`…). Tout le reste te reste demandé, comme tout ce dont il doute. Un petit modèle peut se tromper : garde une copie de ton projet, avec Git par exemple.
 
 « Ne plus demander » enregistre une règle pour ce projet, par exemple `Bash(npm test *)`. `/permissions` les montre et les retire. Une règle `deny` l'emporte toujours.
 

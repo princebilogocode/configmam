@@ -264,9 +264,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         s
     });
+    let typed = ask.clone();
     if print && input == "text" && !std::io::stdin().is_terminal() {
         let t = piped(!ask.trim().is_empty());
         if !t.trim().is_empty() {
+            // Un contenu versé par un autre programme ne vaut pas accord.
             ask = if ask.is_empty() { t } else { format!("{ask}\n\n{t}") };
         }
     }
@@ -275,7 +277,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         if ask.trim().is_empty() && input == "text" {
             return Err("Donne une demande : cscode -p \"…\"".into());
         }
-        return headless(core, rx, ask, How { format, verbose, partial, schema, lines: input == "stream-json" });
+        return headless(core, rx, ask, How { format, verbose, partial, schema, typed, lines: input == "stream-json" });
     }
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err("CStudio Code a besoin d'un terminal. Pour un script : cscode -p \"demande\"".into());
@@ -426,6 +428,8 @@ struct How {
     verbose: bool,
     partial: bool,
     schema: Option<Value>,
+    /// La demande donnée en argument, sans ce qui vient de l'entrée standard.
+    typed: String,
     /// Une demande par ligne de JSON sur l'entrée standard.
     lines: bool,
 }
@@ -465,7 +469,8 @@ fn headless(core: std::sync::Arc<Core>, rx: std::sync::mpsc::Receiver<Event>, as
         say(json!({"type": "system", "subtype": "init", "session_id": id, "cwd": cwd, "permissionMode": mode, "model": *core.model.lock().unwrap()}));
     }
     while let Some(ask) = asks.next() {
-    core.say(Input { text: ask, show: None, images: vec![] });
+    let typed = if how.lines { ask.clone() } else { how.typed.clone() };
+    core.say(Input { text: ask, show: None, typed, images: vec![] });
     let (mut last, mut cur, mut steps, mut err) = (String::new(), String::new(), 0, None);
     for e in rx.iter() {
         match e {

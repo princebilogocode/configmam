@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "configmam"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "cpal",
  "cscode",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "cscode"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "crossterm",
  "getrandom 0.4.4",

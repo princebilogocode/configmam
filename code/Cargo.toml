@@ -1,6 +1,6 @@
 [package]
 name = "cscode"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2024"
 description = "CStudio Code : l'outil de code de CStudio, dans un terminal ou dans la fenêtre de configmam"
 license = "MIT"
