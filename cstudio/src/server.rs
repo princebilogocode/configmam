@@ -5,14 +5,15 @@
 use crate::chat::{self, Event, Parser};
 use crate::experts::{Limits, Stats};
 use crate::http::{self, Request, Sse};
+use crate::places::{Baton, Places};
 use crate::session::{Engine, Mode, Options, Report, Setup};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
@@ -31,6 +32,8 @@ pub struct Config {
     pub idle_minutes: u64,
     /// Taille de conversation demandée à llama.cpp.
     pub context: usize,
+    /// Modèles gardés en mémoire à la fois.
+    pub models: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -123,15 +126,66 @@ struct Status {
     error: String,
 }
 
-pub struct Server {
-    cfg: Config,
+/// Une place pour un modèle.
+struct Slot {
     loaded: Mutex<Loaded>,
     status: Mutex<Status>,
     last: Mutex<Instant>,
-    active: AtomicU64,
     cancel: AtomicBool,
-    /// Demandes arrivées qui attendent le modèle.
-    waiting: AtomicUsize,
+    /// Numéro donné par configmam à la demande en cours, 0 si elle vient d'un autre outil.
+    serving: AtomicU64,
+}
+impl Slot {
+    fn new() -> Slot {
+        Slot { loaded: Mutex::new(Loaded { id: String::new(), run: Runner::None }), status: Mutex::default(), last: Mutex::new(Instant::now()), cancel: AtomicBool::new(false), serving: AtomicU64::new(0) }
+    }
+    fn hold(&self) -> MutexGuard<'_, Loaded> {
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn unload(&self, l: &mut Loaded) {
+        if let Runner::Llama { child, .. } = &mut l.run {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        l.run = Runner::None;
+        l.id.clear();
+        *self.status.lock().unwrap() = Status::default();
+    }
+}
+
+pub struct Server {
+    cfg: Config,
+    slots: Vec<Slot>,
+    /// Qui occupe quelle place, et qui attend.
+    places: Places,
+    /// Deux modèles qui répondent ensemble calculent chacun leur tour, un mot à la fois.
+    baton: Baton,
+    active: AtomicU64,
+}
+
+/// Une place obtenue, rendue à la fin de la demande.
+struct Seat<'a> {
+    server: &'a Server,
+    n: usize,
+}
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        *self.server.slots[self.n].last.lock().unwrap() = Instant::now();
+        self.server.places.leave(self.n);
+    }
+}
+
+/// Le client a-t-il fermé sa connexion ?
+fn gone(c: &TcpStream) -> bool {
+    if c.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let r = c.peek(&mut [0]);
+    let _ = c.set_nonblocking(false);
+    match r {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
 }
 
 /// Cartes vues par llama.cpp : « Vulkan0: Quadro M1000M (2213 MiB, 1910 MiB free) ».
@@ -147,6 +201,11 @@ fn strong(list: &str) -> bool {
     cards(list).1.iter().any(|d| d.2 >= 5000)
 }
 
+/// La question elle-même montre-t-elle une image ? Celles d'avant, ou rendues par un outil, ne comptent pas.
+fn asks_picture(b: &Value) -> bool {
+    let last = b["messages"].as_array().or(b["input"].as_array()).and_then(|a| a.last());
+    last.is_some_and(|m| m["role"] == "user" && m["content"].as_array().into_iter().flatten().any(|p| p["content"].is_null() && pictures(p)))
+}
 /// Une demande contient-elle une image, dans l'un des trois langages ?
 fn pictures(b: &Value) -> bool {
     match b {
@@ -236,22 +295,28 @@ trait Writer {
     fn begin(&mut self) -> bool;
     fn event(&mut self, e: Event) -> bool;
     fn ping(&mut self) -> bool;
+    /// Est-ce le moment de donner l'avancement ? Seulement aux clients qui l'ont demandé.
+    fn quick(&mut self) -> bool {
+        false
+    }
+    fn progress(&mut self, _read: usize, _total: usize, _written: usize) -> bool {
+        true
+    }
     fn end(&mut self, r: &Report, full: bool);
     fn fail(&mut self, m: &str);
 }
 
+/// Demandes en cours, et façon d'ajouter un programme qui se sert du moteur : il ne s'arrête qu'avec le dernier.
+pub static ACTIVE: AtomicU64 = AtomicU64::new(0);
+/// Plus aucun programme ne se sert du moteur : la lecture d'avance ne servirait à personne.
+pub static DESERTED: AtomicBool = AtomicBool::new(false);
+pub static JOIN: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
 pub fn run(cfg: Config) -> Result<(), String> {
     let l = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|e| format!("port {} occupé : {e}", cfg.port))?;
     let _job = crate::os::kill_children_on_exit();
-    let s = Arc::new(Server {
-        cfg,
-        loaded: Mutex::new(Loaded { id: String::new(), run: Runner::None }),
-        status: Mutex::default(),
-        last: Mutex::new(Instant::now()),
-        active: AtomicU64::new(0),
-        cancel: AtomicBool::new(false),
-        waiting: AtomicUsize::new(0),
-    });
+    let n = cfg.models.clamp(1, 4);
+    let s = Arc::new(Server { cfg, slots: (0..n).map(|_| Slot::new()).collect(), places: Places::new(n), baton: Baton::default(), active: AtomicU64::new(0) });
     let w = s.clone();
     std::thread::spawn(move || w.background());
     for c in l.incoming().flatten() {
@@ -259,8 +324,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             if let Some(q) = http::read(&c) {
                 s.active.fetch_add(1, Relaxed);
+                ACTIVE.fetch_add(1, Relaxed);
                 s.route(&c, &q);
                 s.active.fetch_sub(1, Relaxed);
+                ACTIVE.fetch_sub(1, Relaxed);
             }
         });
     }
@@ -274,36 +341,69 @@ impl Server {
         loop {
             std::thread::sleep(Duration::from_millis(if busy { 5 } else { 500 }));
             busy = false;
-            let Ok(mut l) = self.loaded.try_lock() else { continue };
-            let idle = self.last.lock().unwrap().elapsed();
-            if self.active.load(Relaxed) == 0 && self.cfg.idle_minutes > 0 && idle > Duration::from_secs(self.cfg.idle_minutes * 60) && !matches!(l.run, Runner::None) {
-                self.unload(&mut l);
-                continue;
-            }
-            if let Runner::Ours(e) = &mut l.run
-                && let Some(x) = &mut e.model.experts
-            {
-                busy = x.idle().unwrap_or(false);
-                self.status.lock().unwrap().stats = Some(x.stats);
+            for s in &self.slots {
+                let Ok(mut l) = s.loaded.try_lock() else { continue };
+                let idle = s.last.lock().unwrap().elapsed();
+                if self.active.load(Relaxed) == 0 && self.cfg.idle_minutes > 0 && idle > Duration::from_secs(self.cfg.idle_minutes * 60) && !matches!(l.run, Runner::None) {
+                    s.unload(&mut l);
+                    continue;
+                }
+                if let Runner::Ours(e) = &mut l.run
+                    && let Some(x) = &mut e.model.experts
+                {
+                    busy |= x.idle().unwrap_or(false);
+                    s.status.lock().unwrap().stats = Some(x.stats);
+                }
             }
         }
     }
 
-    fn unload(&self, l: &mut Loaded) {
-        if let Runner::Llama { child, .. } = &mut l.run {
-            let _ = child.kill();
-            let _ = child.wait();
+    /// Le modèle demandé. Les outils de code envoient parfois leur propre nom de modèle : on garde alors le dernier utilisé.
+    fn wanted(&self, id: &str) -> Result<Found, String> {
+        let mut list = models(&self.cfg.dirs);
+        let last = self.places.latest();
+        let i = list.iter().position(|m| m.id == id).or_else(|| list.iter().position(|m| last.as_ref() == Some(&m.id))).unwrap_or(0);
+        if list.is_empty() { Err("aucun modèle installé dans CStudio".into()) } else { Ok(list.swap_remove(i)) }
+    }
+
+    /// Attend son tour, premier arrivé premier servi : un outil qui enchaîne ses demandes ne doit pas passer devant.
+    /// Rend `None` si le client est parti entre-temps ; charger un gros modèle pour lui ne servirait à rien.
+    fn turn(&self, c: &TcpStream, m: &Found) -> Option<Seat<'_>> {
+        self.places.enter(&m.id, &|| gone(c)).map(|n| Seat { server: self, n })
+    }
+
+    /// Fait de la place en mémoire : les autres modèles inoccupés sortent, le plus ancien d'abord. S'ils travaillent
+    /// tous et que la mémoire manque, on attend qu'ils aient fini plutôt que de faire ramer le PC.
+    fn make_room(&self, me: usize, m: &Found, c: &TcpStream) -> Result<(), String> {
+        // Un modèle réparti sur le SSD s'adapte à la place qu'il trouve.
+        let need = if m.prepared { 3 << 30 } else { m.size + m.size / 8 } + self.cfg.keep_free;
+        loop {
+            if crate::os::memory().0 >= need {
+                return Ok(());
+            }
+            let mut others: Vec<usize> = (0..self.slots.len()).filter(|n| *n != me && !self.slots[*n].status.lock().unwrap().engine.is_empty()).collect();
+            if others.is_empty() {
+                return Ok(());
+            }
+            others.sort_by_key(|n| *self.slots[*n].last.lock().unwrap());
+            let freed = others.iter().any(|n| {
+                self.places.evict(*n, || {
+                    let s = &self.slots[*n];
+                    s.unload(&mut s.hold());
+                })
+            });
+            if !freed {
+                if gone(c) {
+                    return Err("client parti".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
-        l.run = Runner::None;
-        l.id.clear();
-        *self.status.lock().unwrap() = Status::default();
     }
 
     /// `sees` : la discussion contient une image.
-    fn load(&self, l: &mut Loaded, id: &str, sees: bool) -> Result<(), String> {
-        let list = models(&self.cfg.dirs);
-        // Les outils de code envoient parfois leur propre nom de modèle : on garde alors celui qui est chargé.
-        let m = list.iter().find(|m| m.id == id).or_else(|| list.iter().find(|m| m.id == l.id)).or(list.first()).ok_or("aucun modèle installé dans CStudio")?;
+    fn load(&self, n: usize, l: &mut Loaded, m: &Found, sees: bool, c: &TcpStream) -> Result<(), String> {
+        let slot = &self.slots[n];
         if l.id == m.id {
             let alive = if let Runner::Llama { child, .. } = &mut l.run { matches!(child.try_wait(), Ok(None)) } else { true };
             // Un modèle chargé pour ses images les garde : la question suivante en parlera sans doute encore.
@@ -311,10 +411,10 @@ impl Server {
                 return Ok(());
             }
         }
-        self.unload(l);
-        *self.status.lock().unwrap() = Status { model: m.id.clone(), phase: "chargement", ..Default::default() };
-        let r = self.start(m, sees);
-        let mut st = self.status.lock().unwrap();
+        slot.unload(l);
+        *slot.status.lock().unwrap() = Status { model: m.id.clone(), phase: "chargement", ..Default::default() };
+        let r = self.make_room(n, m, c).and_then(|()| self.start(m, sees));
+        let mut st = slot.status.lock().unwrap();
         st.phase = "";
         match r {
             Ok(run) => {
@@ -328,6 +428,7 @@ impl Server {
             }
             Err(e) => {
                 st.error = e.clone();
+                self.places.forget(n);
                 Err(e)
             }
         }
@@ -403,26 +504,39 @@ impl Server {
             ("GET", "/v1/models" | "/models") => {
                 let data: Vec<Value> = models(&self.cfg.dirs)
                     .iter()
-                    .map(|m| json!({"id": m.id, "object": "model", "type": "model", "display_name": m.id, "created": 0, "owned_by": "cstudio"}))
+                    .map(|m| json!({"id": m.id, "object": "model", "type": "model", "display_name": m.id, "created": 0, "owned_by": "cstudio", "size": m.size, "context": self.cfg.context, "vision": m.mmproj.is_some()}))
                     .collect();
                 http::json(c, 200, &json!({"object": "list", "data": data, "has_more": false}));
             }
+            ("POST", "/cstudio/compagnon") => {
+                let ok = body()["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).zip(JOIN.get()).map(|(p, f)| f(p)).is_some();
+                http::json(c, if ok { 200 } else { 400 }, &json!({"ok": ok}));
+            }
             ("GET", "/cstudio/etat") => http::json(c, 200, &self.state()),
             ("POST", "/cstudio/arreter") => {
-                self.cancel.store(true, Relaxed);
+                // Avec un numéro, on n'arrête que cette demande-là, pas celle d'un autre outil.
+                let id = body()["id"].as_u64().unwrap_or(0);
+                self.slots.iter().filter(|s| id == 0 || id == s.serving.load(Relaxed)).for_each(|s| s.cancel.store(true, Relaxed));
                 http::json(c, 200, &json!({"ok": true}));
             }
             ("POST", "/cstudio/liberer") => {
-                self.cancel.store(true, Relaxed);
-                self.unload(&mut self.loaded.lock().unwrap());
+                let only = body()["model"].as_str().map(str::to_owned);
+                for (n, s) in self.slots.iter().enumerate() {
+                    if only.as_ref().is_none_or(|m| *m == s.status.lock().unwrap().model) {
+                        s.cancel.store(true, Relaxed);
+                        s.unload(&mut s.hold());
+                        self.places.forget(n);
+                    }
+                }
                 http::json(c, 200, &json!({"ok": true}));
             }
             ("POST", "/cstudio/charger") => {
-                let r = {
-                    let b = body();
-                    self.load(&mut self.loaded.lock().unwrap(), b["model"].as_str().unwrap_or(""), b["images"] == true)
-                };
-                *self.last.lock().unwrap() = Instant::now();
+                let b = body();
+                let r = self.wanted(b["model"].as_str().unwrap_or("")).and_then(|m| {
+                    let Some(seat) = self.turn(c, &m) else { return Err("client parti".into()) };
+                    self.slots[seat.n].serving.store(0, Relaxed);
+                    self.load(seat.n, &mut self.slots[seat.n].hold(), &m, b["images"] == true, c)
+                });
                 match r {
                     Ok(()) => http::json(c, 200, &json!({"ok": true})),
                     Err(e) => err(500, &e),
@@ -437,21 +551,33 @@ impl Server {
     }
 
     fn state(&self) -> Value {
-        let s = self.status.lock().unwrap().clone();
-        let x = s.stats.unwrap_or_default();
-        json!({
-            "model": s.model, "engine": s.engine, "phase": s.phase, "error": s.error,
-            "tokens": s.done, "prompt": s.prompt, "speed": s.speed, "prompt_speed": s.prompt_speed,
-            "drafted": s.drafted, "accepted": s.accepted, "resident": s.resident,
-            "cache": {"used": x.used, "budget": x.budget, "total": x.total, "read": x.read, "hits": x.hits, "misses": x.misses, "sketched": x.sketched, "vram_used": x.vram_used, "vram_budget": x.vram_budget, "fetched": x.fetched},
-            "waiting": self.active.load(Relaxed).saturating_sub(1),
-        })
+        let all: Vec<Value> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let s = slot.status.lock().unwrap().clone();
+                let x = s.stats.unwrap_or_default();
+                json!({
+                    "model": s.model, "engine": s.engine, "phase": s.phase, "error": s.error,
+                    "tokens": s.done, "prompt": s.prompt, "speed": s.speed, "prompt_speed": s.prompt_speed,
+                    "drafted": s.drafted, "accepted": s.accepted, "resident": s.resident,
+                    "cache": {"used": x.used, "budget": x.budget, "total": x.total, "read": x.read, "hits": x.hits, "misses": x.misses, "sketched": x.sketched, "vram_used": x.vram_used, "vram_budget": x.vram_budget, "fetched": x.fetched},
+                    "serving": slot.serving.load(Relaxed),
+                })
+            })
+            .collect();
+        // En tête, le dernier modèle sollicité : c'est lui que montre l'interface.
+        let mut v = all[self.places.current()].clone();
+        v["waiting"] = self.places.waiting().into();
+        v["context"] = self.cfg.context.into();
+        v["models"] = all.into();
+        v
     }
 
     fn count(&self, c: &TcpStream, b: &Value) {
         let a = anthropic(b);
         let text = chat::render(None, &a.messages, &a.tools, false).unwrap_or_default().len() + a.tools.iter().map(|t| t.to_string().len()).sum::<usize>();
-        let n = match self.loaded.try_lock().as_deref() {
+        let n = match self.slots[self.places.current()].loaded.try_lock().as_deref() {
             Ok(Loaded { run: Runner::Ours(e), .. }) => chat::render(e.template.as_deref(), &a.messages, &a.tools, a.think).map_or(text / 4, |t| e.tok.encode(&t, true).len()),
             _ => text / 4,
         };
@@ -468,50 +594,59 @@ impl Server {
         if a.messages.is_empty() {
             return http::json(c, 400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": "aucun message"}}));
         }
-        self.waiting.fetch_add(1, Relaxed);
-        let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        self.waiting.fetch_sub(1, Relaxed);
-        self.cancel.store(false, Relaxed);
-        if let Err(e) = self.load(&mut l, &a.model, pictures(b)) {
+        let m = match self.wanted(&a.model) {
+            Ok(m) => m,
+            Err(e) => return fail(&e),
+        };
+        let Some(seat) = self.turn(c, &m) else { return };
+        let slot = &self.slots[seat.n];
+        slot.serving.store(b["cstudio_id"].as_u64().unwrap_or(0), Relaxed);
+        slot.cancel.store(false, Relaxed);
+        let mut l = slot.hold();
+        if let Err(e) = self.load(seat.n, &mut l, &m, pictures(b), c) {
             return fail(&e);
         }
         a.model = l.id.clone();
-        *self.last.lock().unwrap() = Instant::now();
+        *slot.last.lock().unwrap() = Instant::now();
         match &mut l.run {
             Runner::None => fail("aucun modèle chargé"),
             Runner::Llama { port, key, .. } => {
-                self.status.lock().unwrap().phase = "réponse";
-                match forward(c, q, *port, key, &self.cancel) {
+                slot.status.lock().unwrap().phase = "réponse";
+                match forward(c, q, *port, key, &slot.cancel) {
                     // La carte perdue ne revient pas dans ce processus : la prochaine demande en ouvrira un neuf.
-                    Ok(true) => self.unload(&mut l),
+                    Ok(true) => slot.unload(&mut l),
                     Ok(false) => {}
                     Err(e) => fail(&format!("llama.cpp ne répond plus : {e}")),
                 }
+            }
+            Runner::Ours(_) if asks_picture(b) => {
+                let why = if m.mmproj.is_some() { "La lecture d'images demande llama.cpp, qui n'est pas installé. CStudio l'installe à l'ouverture de l'application." } else { "Ce modèle ne lit pas les images. Choisis un modèle qui les lit." };
+                http::json(c, 400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": why}}));
             }
             Runner::Ours(e) => {
                 a.options.mode = if self.cfg.tolerance > 0.0 { Mode::Fluid } else { Mode::Faithful };
                 a.options.tolerance = self.cfg.tolerance;
                 let mut w: Box<dyn Writer> = match api {
-                    Api::Chat => Box::new(ChatOut::new(c, &a)),
+                    Api::Chat => Box::new(ChatOut { progress: b["return_progress"] == true, ..ChatOut::new(c, &a) }),
                     Api::Messages => Box::new(MessagesOut::new(c, &a)),
                     Api::Responses => Box::new(ResponsesOut::new(c, &a)),
                 };
-                let said = self.answer(e, &a, &mut *w);
+                let turn = self.baton.take();
+                let said = self.answer(c, slot, &turn, e, &a, &mut *w);
                 drop(w);
                 let _ = c.shutdown(std::net::Shutdown::Write); // la réponse est complète, le client n'attend pas la suite
-                self.status.lock().unwrap().phase = "";
+                slot.status.lock().unwrap().phase = "";
                 if let Some(said) = said {
-                    self.look_ahead(e, a, said);
+                    self.look_ahead(seat.n, e, a, said);
                 }
             }
         }
-        self.status.lock().unwrap().phase = "";
-        *self.last.lock().unwrap() = Instant::now();
+        slot.status.lock().unwrap().phase = "";
     }
 
     /// Au tour suivant, le gabarit réécrit souvent la réponse sans sa réflexion : un modèle à état doit alors la relire.
     /// Autant le faire pendant que la personne lit, et s'arrêter dès qu'une demande arrive.
-    fn look_ahead(&self, e: &mut Engine, a: Ask, said: String) {
+    fn look_ahead(&self, n: usize, e: &mut Engine, a: Ask, said: String) {
         if !e.model.recurrent() {
             return;
         }
@@ -523,7 +658,7 @@ impl Server {
         let Some(i) = text.find(MARK) else { return };
         let mut ids = e.tok.encode(&text[..i], true);
         ids.pop(); // le dernier token peut fusionner avec le début de la question
-        if let Err(e) = e.read_ahead(&ids, &|| self.waiting.load(Relaxed) == 0 && !self.cancel.load(Relaxed)) {
+        if let Err(e) = e.read_ahead(&ids, &|| !DESERTED.load(Relaxed) && self.places.waiting() == 0 && self.places.alone(n) && !self.slots[n].cancel.load(Relaxed)) {
             eprintln!("lecture d'avance : {e}");
         }
     }
@@ -540,7 +675,7 @@ impl Server {
     }
 
     /// Rend le texte de la réponse si elle est allée au bout sans appeler d'outil.
-    fn answer(&self, e: &mut Engine, a: &Ask, w: &mut dyn Writer) -> Option<String> {
+    fn answer(&self, c: &TcpStream, slot: &Slot, turn: &crate::places::Turn<'_>, e: &mut Engine, a: &Ask, w: &mut dyn Writer) -> Option<String> {
         let mut said = Some(String::new());
         let text = match chat::render(e.template.as_deref(), &a.messages, &a.tools, a.think) {
             Ok(t) => t,
@@ -553,7 +688,7 @@ impl Server {
         let mut o = a.options.clone();
         o.keep = self.constant(e, a, &ids);
         {
-            let mut s = self.status.lock().unwrap();
+            let mut s = slot.status.lock().unwrap();
             (s.phase, s.prompt, s.done, s.error) = ("lecture", ids.len(), 0, String::new());
         }
         if !w.begin() {
@@ -576,27 +711,34 @@ impl Server {
         let mut n = 0;
         let mut pinged = Instant::now();
         let r = e.generate(&ids, &o, &mut |t, rep| {
-            if self.cancel.load(Relaxed) {
+            if slot.cancel.load(Relaxed) {
+                return false;
+            }
+            turn.pass(); // un autre modèle attend peut-être de calculer
+            if !t.is_empty() {
+                n += 1;
+            }
+            if w.quick() && !w.progress(rep.read, ids.len(), n) {
                 return false;
             }
             if t.is_empty() && first.is_none() || pinged.elapsed() > Duration::from_secs(5) {
                 pinged = Instant::now();
-                if !w.ping() {
+                // Sans réponse au fil de l'eau, rien n'est écrit avant la fin : seule la connexion dit si le client est parti.
+                if !w.ping() || gone(c) {
                     return false;
                 }
             }
             if t.is_empty() {
-                let mut s = self.status.lock().unwrap();
+                let mut s = slot.status.lock().unwrap();
                 s.stats = rep.experts;
                 if first.is_none() {
                     s.done = rep.read; // avancement de la lecture
                 }
                 return true;
             }
-            n += 1;
             let f = *first.get_or_insert_with(Instant::now);
             {
-                let mut s = self.status.lock().unwrap();
+                let mut s = slot.status.lock().unwrap();
                 s.phase = "réponse";
                 s.done = n;
                 s.stats = rep.experts;
@@ -610,17 +752,17 @@ impl Server {
         match r {
             Ok(r) => {
                 p.push("", true).into_iter().all(|e| send(w, e));
-                let mut s = self.status.lock().unwrap();
+                let mut s = slot.status.lock().unwrap();
                 s.stats = r.experts;
                 (s.accepted, s.drafted) = (r.accepted, r.drafted);
                 s.resident = e.model.resident();
                 s.speed = r.tokens as f32 / r.time.as_secs_f32().max(1e-3);
                 drop(s);
                 w.end(&r, r.tokens >= a.options.max);
-                said.filter(|_| !self.cancel.load(Relaxed))
+                said.filter(|_| !slot.cancel.load(Relaxed))
             }
             Err(m) => {
-                self.status.lock().unwrap().error = m.clone();
+                slot.status.lock().unwrap().error = m.clone();
                 w.fail(&m);
                 None
             }
@@ -702,7 +844,11 @@ fn forward(mut c: &TcpStream, q: &Request, port: u16, key: &str, cancel: &Atomic
                     return Ok(lost); // le client est parti
                 }
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if gone(c) {
+                    return Ok(lost);
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -865,10 +1011,12 @@ struct ChatOut<'a> {
     text: String,
     think: String,
     calls: Vec<Value>,
+    progress: bool,
+    told: Instant,
 }
 impl<'a> ChatOut<'a> {
     fn new(c: &'a TcpStream, a: &Ask) -> Self {
-        ChatOut { c, sse: None, stream: a.stream, id: unique("chatcmpl-"), model: a.model.clone(), text: String::new(), think: String::new(), calls: vec![] }
+        ChatOut { c, sse: None, stream: a.stream, id: unique("chatcmpl-"), model: a.model.clone(), text: String::new(), think: String::new(), calls: vec![], progress: false, told: Instant::now() }
     }
     fn delta(&mut self, d: Value, finish: Value) -> bool {
         let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": now(), "model": self.model, "choices": [{"index": 0, "delta": d, "finish_reason": finish}]});
@@ -882,6 +1030,20 @@ impl Writer for ChatOut<'_> {
             return self.sse.is_some() && self.delta(json!({"role": "assistant", "content": ""}), Value::Null);
         }
         true
+    }
+    fn quick(&mut self) -> bool {
+        self.progress && self.stream && self.told.elapsed() > Duration::from_millis(200)
+    }
+    /// Mêmes noms que llama.cpp. Pendant qu'un long appel d'outil s'écrit, rien d'autre n'indique que ça avance.
+    fn progress(&mut self, read: usize, total: usize, written: usize) -> bool {
+        self.told = Instant::now();
+        let mut v = json!({"id": self.id, "object": "chat.completion.chunk", "created": now(), "model": self.model, "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": null}]});
+        if written == 0 {
+            v["prompt_progress"] = json!({"processed": read, "total": total});
+        } else {
+            v["timings"] = json!({"predicted_n": written});
+        }
+        self.sse.as_mut().is_none_or(|s| s.send(None, &v.to_string()))
     }
     fn ping(&mut self) -> bool {
         // Un vrai morceau, vide : beaucoup de clients ne comptent pas les commentaires et abandonnent une longue lecture.
@@ -1160,6 +1322,10 @@ mod tests {
         assert!(has(json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:"}]}]})));
         // En parler ne suffit pas, et un outil nommé « image » non plus.
         assert!(!has(json!({"messages": [{"role": "user", "content": "image_url"}], "tools": [{"type": "image"}]})));
+        let shot = json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:"}}, {"type": "text", "text": "?"}]});
+        let told = json!({"role": "user", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {}}]}]});
+        assert!(asks_picture(&json!({"messages": [shot]})) && asks_picture(&json!({"input": [shot]})));
+        assert!(!asks_picture(&json!({"messages": [shot, {"role": "user", "content": "et après ?"}]})) && !asks_picture(&json!({"messages": [told]})));
     }
 
     /// Une vraie demande de Claude Code 2.1, raccourcie.

@@ -452,6 +452,7 @@ impl App {
             "machine" => Page::Machine,
             "ia" => Page::Ai,
             "cstudio" => Page::Studio,
+            "benchmark" => Page::Bench,
             "api" => Page::Api,
             _ => Page::Live,
         };

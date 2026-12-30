@@ -89,6 +89,31 @@ gpt-oss-120b est quatre fois plus gros que la mémoire de ce PC. Il répond just
 
 Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md). Deux documents de Prince BILOGO présentent CStudio : un [article scientifique](https://princebilogocode.github.io/configmam/publications/article-cstudio.pdf) (7 pages) et une [fiche technique](https://princebilogocode.github.io/configmam/publications/fiche-technique-cstudio.pdf) (2 pages).
 
+### CStudio Code, l'outil de code
+
+Un outil de code avec tes propres modèles, dans l'onglet **Code** de CStudio ou dans un terminal avec `cscode`. Il lit ton projet, modifie les fichiers, lance les commandes et vérifie son travail. Chaque changement s'affiche avant d'être fait, et `/rewind` revient en arrière.
+
+![CStudio Code propose une modification](docs/media/code.webp)
+
+- Serveurs MCP (avec connexion par navigateur), skills, assistants, commandes, crochets, extensions, touches de vim, raccourcis à ton goût, dictée au micro, serveurs de langage, extension pour VS Code, agent pour JetBrains et Zed, tâches planifiées, pilotage de Chrome. Les formats habituels (`SKILL.md`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`) sont reconnus.
+- Cinq façons de demander ton accord, dont un mode plan qui prépare sans rien toucher et un mode où le modèle juge les commandes ordinaires.
+- Avec « Modèles à la fois », la discussion et l'outil de code gardent chacun leur modèle en mémoire, jusqu'à quatre.
+
+Commandes, réglages, mesures et limites : [CODE.md](CODE.md).
+
+### Benchmark
+
+Page **Benchmark** du menu : cent épreuves en 17 domaines, de la plus simple à la plus difficile, pour savoir ce que tes modèles valent sur ta machine.
+
+![Résultats d'un modèle dans la page Benchmark](docs/media/benchmark.webp)
+
+- Coche un ou plusieurs modèles et lance : les épreuves s'enchaînent sans toi. Tu peux mettre en pause, fermer et reprendre, ou lancer une seule épreuve.
+- Calcul, logique, code, outils et images à lire sont corrigés par le programme. Les textes, les jeux, les images et les vidéos se regardent côte à côte et se notent avec des étoiles.
+- Le code écrit par un modèle est exécuté à l'écart du PC, sans accès au réseau.
+- La note ne compare que les épreuves passées par tous les modèles choisis. Rapport en page web, PDF, CSV ou JSON.
+
+C'est une petite série faite pour configmam, pas un classement officiel.
+
 ### Le piloter par API ou par un agent IA
 
 - La page **API et agents** crée des clés pour tes programmes, tes scripts et tes agents IA. Chaque clé a ses droits, sa date d'expiration et son rythme ; tu la mets en pause ou la supprimes quand tu veux.
@@ -125,7 +150,7 @@ Pour produire l'installateur publié (Inno Setup 6 et Git Bash requis) : `bash o
 
 L'installateur sort dans `dist\`. Il s'installe pour l'utilisateur courant, sans droits administrateur.
 
-`configmam.exe --page ia` ouvre directement une page (`direct`, `memoire`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `api`, `modeles`, `huggingface`).
+`configmam.exe --page ia` ouvre directement une page (`direct`, `memoire`, `logiciels`, `installer`, `machine`, `ia`, `cstudio`, `code`, `benchmark`, `api`, `modeles`, `huggingface`).
 
 ### macOS
 
@@ -173,6 +198,8 @@ Sur un Mac, avec Xcode 16 ou plus récent : `bash outils/ios.sh` compile l'appli
 | `src/memory.rs` | Répartition de la mémoire, machines virtuelles, WSL, démarrage de Windows |
 | `src/installed.rs` | Logiciels installés, tailles, désinstallation, nettoyage des restes |
 | `cstudio/` | Le moteur CStudio : lecture GGUF, calcul, cache, serveur local |
+| `code/` | CStudio Code : agent, outils, droits, MCP, skills, affichage dans le terminal |
+| `src/app_code.rs` | Le même outil dans la fenêtre |
 | `src/studio/` | Moteurs téléchargés, installation des modèles, images, vidéos, voix, documents, connexions |
 | `mobile/` | Le cœur commun aux téléphones : catalogue, recherche Hugging Face, discussions, voix, images |
 | `android/` | L'application Android, en Kotlin et Compose |

@@ -10,17 +10,20 @@ R="$PWD"
 S=$'\x1f'
 # Ne pas laisser de chemin personnel dans l'exécutable livré.
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$H=~${S}--remap-path-prefix=$R=configmam"
-cargo build --release -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cargo build --release -p configmam -p cscode -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
-if grep -aqF "$H" target/release/configmam; then
-  echo "L'exécutable contient encore $H" >&2
-  exit 1
-fi
+for f in configmam cscode; do
+  if grep -aqF "$H" target/release/$f; then
+    echo "$f contient encore $H" >&2
+    exit 1
+  fi
+done
 
 APP=dist/configmam.app
 rm -rf "$APP" dist/configmam-mac.dmg dist/configmam-mac.zip
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/configmam "$APP/Contents/MacOS/configmam"
+cp target/release/cscode "$APP/Contents/MacOS/cscode"
 cp assets/configmam.icns "$APP/Contents/Resources/configmam.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 

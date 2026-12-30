@@ -16,6 +16,7 @@ pub mod os;
 #[path = "os_unix.rs"]
 pub mod os;
 pub mod paint;
+pub mod places;
 pub mod pool;
 pub mod quant;
 pub mod reader;

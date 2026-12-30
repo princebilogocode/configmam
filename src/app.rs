@@ -15,6 +15,8 @@ use crate::theme::*;
 
 #[path = "app_api.rs"]
 mod api_page;
+#[path = "app_bench.rs"]
+mod bench_page;
 #[path = "app_installed.rs"]
 mod installed_page;
 #[path = "app_memory.rs"]
@@ -27,6 +29,8 @@ mod voice_page;
 mod music_page;
 #[path = "app_song.rs"]
 mod song_page;
+#[path = "app_code.rs"]
+mod code_page;
 #[path = "app_studio.rs"]
 mod studio_page;
 use installed_page::{Act, By, Removal, Shelf, Stop, soft_menu};
@@ -41,6 +45,7 @@ enum Page {
     Machine,
     Ai,
     Studio,
+    Bench,
     Api,
 }
 
@@ -90,6 +95,7 @@ pub struct App {
     /// Descendre jusqu'aux modèles à l'ouverture (--page modeles ou huggingface).
     jump: bool,
     desk: studio_page::Desk,
+    trial: bench_page::BenchDesk,
     ram: memory_page::Ram,
     /// Accès par API et par MCP.
     door: crate::api::Door,
@@ -120,9 +126,13 @@ impl App {
             c.request_repaint();
         });
 
-        let (desk, local, setup) = (studio_page::Desk::new(ctx.clone()), Arc::<Mutex<Option<Local>>>::default(), crate::setup::Setup::default());
+        let (mut desk, local, setup) = (studio_page::Desk::new(ctx.clone()), Arc::<Mutex<Option<Local>>>::default(), crate::setup::Setup::default());
+        if page == Some("code") {
+            desk.view = studio_page::View::Code;
+        }
         let door = crate::api::Door::new(desk.studio.clone(), hw.clone(), shared.clone(), local.clone(), setup.clone());
         door.apply();
+        let trial = bench_page::BenchDesk::new(crate::bench::Bench::open(desk.studio.clone(), hw.clone()));
         let mut app = Self {
             shared,
             hw,
@@ -136,7 +146,8 @@ impl App {
                 Some("logiciels") => Page::Apps,
                 Some("machine") => Page::Machine,
                 Some("installer") => Page::Installed,
-                Some("cstudio") => Page::Studio,
+                Some("cstudio" | "code") => Page::Studio,
+                Some("benchmark") => Page::Bench,
                 Some("api") => Page::Api,
                 Some("ia" | "modeles" | "huggingface") => Page::Ai,
                 _ => Page::Live,
@@ -164,6 +175,7 @@ impl App {
             hub_typing: (String::new(), Instant::now()),
             hub_open: None,
             jump: matches!(page, Some("modeles" | "huggingface")),
+            trial,
             desk,
             ram: Default::default(),
             door,
@@ -216,6 +228,7 @@ impl App {
             (Page::Machine, "Ma machine"),
             (Page::Ai, "IA en local"),
             (Page::Studio, "CStudio"),
+            (Page::Bench, "Benchmark"),
             (Page::Api, "API et agents"),
         ] {
             let on = self.page == page;
@@ -603,6 +616,7 @@ impl eframe::App for App {
                     Page::Live => self.live(ui, &s),
                     Page::Memory => self.memory_page(ui, &s),
                     Page::Machine => self.machine(ui),
+                    Page::Bench => self.bench_page(ui),
                     Page::Api => self.api_page(ui),
                     _ => self.ai(ui, &s),
                 }

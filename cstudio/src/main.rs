@@ -171,7 +171,8 @@ fn main() -> Result<(), String> {
             keep_free: (num("--libre", 1.0) * 1e9) as u64,
             tolerance: num("--tolerance", 0.2) as f32,
             idle_minutes: 10,
-            context: 8192,
+            context: num("--contexte", 8192.0) as usize,
+            models: num("--modeles", 2.0) as usize,
         })?,
         _ => return Err("cstudio preparer <modele.gguf> <dossier> | cstudio dire <modele> -p <question>".into()),
     }

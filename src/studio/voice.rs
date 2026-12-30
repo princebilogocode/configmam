@@ -540,7 +540,7 @@ pub fn speak(s: &Studio, own: Own, text: String) {
             t.edit(|j| (j.note, j.done, j.total) = ("Lecture".into(), k as u64 + 1, if list.len() > 1 { list.len() as u64 } else { 0 }));
             // La même graine garde le même ton d'une phrase à l'autre.
             let ask = json!({"input": p, "speaker_ref_b64": sample, "stream": true, "response_format": "pcm16", "seed": 7});
-            let (code, mut r) = send_with(port, &key, "POST", "/tts", Some(&ask), Duration::from_secs(120))?;
+            let (code, mut r) = send_with(port, &key, "POST", "/tts", Some(&ask), Duration::from_secs(120), None)?;
             if code != 200 {
                 let mut m = String::new();
                 let _ = r.take(4096).read_to_string(&mut m);

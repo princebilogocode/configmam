@@ -25,7 +25,8 @@ fn guard(v: &mut Value) {
 pub fn content_text(c: &Value) -> String {
     match c {
         Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        // Notre moteur ne lit pas les images : le modèle doit le savoir, sinon il en invente le contenu.
+        Value::Array(a) => a.iter().filter_map(|p| p["text"].as_str().or_else(|| p["type"].as_str().filter(|t| ["image", "image_url", "input_image"].contains(t)).map(|_| "[image : ce modèle ne lit pas les images]"))).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     }
 }

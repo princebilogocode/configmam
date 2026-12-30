@@ -45,6 +45,8 @@ pub struct Talk {
 /// Une réponse en cours d'écriture.
 #[derive(Default)]
 pub struct Live {
+    /// Numéro de la question, pour la reconnaître parmi les demandes des autres outils.
+    pub id: u64,
     pub msg: Msg,
     pub busy: bool,
     pub note: String,
@@ -122,12 +124,13 @@ pub fn messages(t: &Talk, room: usize, guide: &str) -> (Vec<Value>, f32) {
 }
 
 /// Arrête tout de suite, même pendant la lecture de la question, quand aucun mot n'arrive encore.
-pub fn halt(s: &Studio, stop: &AtomicBool) {
+pub fn halt(s: &Studio, live: &Mutex<Live>, stop: &AtomicBool) {
     stop.store(true, Relaxed);
+    let id = lock(live).id;
     let s = s.clone();
     std::thread::spawn(move || {
         if let Some(port) = s.port() {
-            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({})), Duration::from_secs(5));
+            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({"id": id})), Duration::from_secs(5));
         }
     });
 }
@@ -138,8 +141,10 @@ pub fn ask(s: &Studio, t: &Talk, model: String, guide: &str, fast: bool, live: A
     let set = s.settings();
     let room = set.context * 2; // la moitié du contexte, à quatre caractères par morceau de mot
     let (msgs, part) = messages(t, room.min(if fast { 24_000 } else { 8_000 }), guide);
-    let body = request(&set, &model, msgs);
-    *lock(&live) = Live { busy: true, note: "Démarrage".into(), since: Some(Instant::now()), msg: Msg { model: model.clone(), part, ..Default::default() } };
+    let mut body = request(&set, &model, msgs);
+    let id = history::now();
+    body["cstudio_id"] = id.into();
+    *lock(&live) = Live { id, busy: true, note: "Démarrage".into(), since: Some(Instant::now()), msg: Msg { model: model.clone(), part, ..Default::default() } };
     let s = s.clone();
     std::thread::spawn(move || {
         let r = stream(&s, &body, &live, &stop);
@@ -168,13 +173,13 @@ fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Re
     let port = s.ensure()?;
     lock(live).note = "Chargement du modèle".into();
     s.0.ctx.request_repaint();
-    call(port, "POST", "/cstudio/charger", Some(&json!({"model": body["model"], "images": body["messages"].to_string().contains("\"image_url\"")})), Duration::from_secs(600))?;
+    // Le moteur charge le modèle puis répond d'un seul tenant : un autre outil ne peut pas s'intercaler et le décharger.
+    let r = question(port, body, stop);
     if stop.load(Relaxed) {
         return Ok(());
     }
+    let (code, r) = r?;
     lock(live).note = "Lecture de la question".into();
-    // La lecture d'un long document peut durer : le serveur envoie des signes de vie, ce délai n'est qu'un filet.
-    let (code, r) = send(port, "POST", "/v1/chat/completions", Some(body), Duration::from_secs(1800))?;
     if code >= 400 {
         let mut b = String::new();
         let _ = r.take(1 << 20).read_to_string(&mut b);
@@ -185,7 +190,7 @@ fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Re
     let mut told = Instant::now();
     for l in r.lines() {
         if stop.load(Relaxed) {
-            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({})), Duration::from_secs(5));
+            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({"id": body["cstudio_id"]})), Duration::from_secs(5));
             return Ok(());
         }
         let l = l.map_err(|e| format!("La réponse s'est interrompue : {e}"))?;

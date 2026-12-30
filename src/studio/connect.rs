@@ -59,6 +59,17 @@ fn quoted(p: &Path) -> Result<String, String> {
 /// fichiers. En anglais, la langue des autres consignes, et sans aucun signe particulier : le texte passe par un .cmd.
 const GUIDE: &str = "You are a coding assistant working on the computer of the user. The files of the user are in the current directory: use the tools to look at them before you answer. Never say that you cannot access them and never guess their content. For a greeting or a general question, just reply without any tool. Always write your answers in French, unless the user writes in another language.";
 
+/// `how` : la façon de créer un fichier avec les outils de ce programme. Sans elle, le modèle recopie le code dans sa
+/// réponse et laisse la personne l'enregistrer.
+fn guide(how: &str) -> String {
+    let file = format!(" When the user asks for a program, a page or a file, never write the code in your answer: {how}. Then say in one sentence what the file does. For a greeting");
+    GUIDE.replacen(" For a greeting", &file, 1)
+}
+/// Le mode allégé de Claude Code n'a pas d'outil « Write », même demandé : « Edit » crée aussi des fichiers.
+const WITH_EDIT: &str = "call the Edit tool to create the file in the current directory, with an empty old_string and the whole content in new_string";
+
+const WITH_TOOLS: &str = "create the file in the current directory with your tools";
+
 /// Le réglage de DeepSeek Harness : son profil habituel ajoute 31 outils et la liste de toutes les compétences du PC,
 /// soit 12 000 tokens avant la question. Celui-ci garde les fichiers, la recherche et le terminal.
 const PRESET: &str = "- insert:
@@ -138,7 +149,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             env.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS", (context + 11_000).to_string()));
             env.push(("CLAUDE_CODE_MAX_OUTPUT_TOKENS", output.to_string()));
             // Moins d'outils et de consignes à relire : un modèle local démarre bien plus vite.
-            format!("--bare --tools Bash,Read,Edit,Write --append-system-prompt \"{GUIDE}\"")
+            format!("--bare --tools Bash,Read,Edit,Write --append-system-prompt \"{}\"", guide(WITH_EDIT))
         }
         "opencode" => {
             // Son propre dossier : les serveurs MCP et greffons habituels rempliraient la mémoire du modèle.
@@ -184,7 +195,7 @@ fn script(name: &str, exe: &Path, port: u16, model: &str, folder: &Path, context
             } else {
                 format!("- insert:\n    - id: llm-pi-ai-cstudio\n      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n      config:\n        provider: cstudio\n{}", pad(8))
             };
-            files.push((home.join("cordis.patch.yml"), format!("{entry}{}- id: agent-default-model\n  config:\n    provider: cstudio\n    model: {model}\n", PRESET.replace("{GUIDE}", GUIDE))));
+            files.push((home.join("cordis.patch.yml"), format!("{entry}{}- id: agent-default-model\n  config:\n    provider: cstudio\n    model: {model}\n", PRESET.replace("{GUIDE}", &guide(WITH_TOOLS)))));
             env.push(("DSH_HOME", env_path(&home)));
             env.push(("CSTUDIO_API_KEY", "cstudio".into()));
             env.push(("DSH_TELEMETRY_DISABLED", "1".into()));
@@ -247,7 +258,7 @@ pub fn open(s: &Studio, a: &'static Agent, model: String, folder: PathBuf) {
             let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755));
         }
         t.note("Chargement du modèle");
-        call(port, "POST", "/cstudio/charger", Some(&json!({"model": model})), Duration::from_secs(600))?;
+        load(port, &model, t.flag())?;
         #[cfg(windows)]
         win::open("cmd.exe", &format!("/k \"\"{}\"\"", f.display()), false)?;
         #[cfg(target_os = "macos")]
@@ -289,12 +300,12 @@ mod tests {
             assert!(s.contains("cd /d \"D:\\mes projets\\100%%\""));
         }
         // La consigne traverse un .cmd et un fichier YAML entre apostrophes.
-        assert!(GUIDE.chars().all(|c| c.is_ascii_alphanumeric() || " .,:".contains(c)));
+        assert!(guide(WITH_EDIT).chars().all(|c| c.is_ascii_alphanumeric() || " .,:_".contains(c)));
         let (s, _) = go("Claude Code", "x", "C:\\").unwrap();
-        assert!(s.contains(&format!("--append-system-prompt \"{GUIDE}\"")));
+        assert!(guide(WITH_EDIT).contains("old_string") && s.contains(&format!("--append-system-prompt \"{}\"", guide(WITH_EDIT))));
         assert!(s.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS=27384") && s.contains("CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096"));
         let (_, f) = go("DeepSeek Harness", "x", "C:\\").unwrap();
-        assert!(f[0].1.contains("streamIdleTimeoutMs") && f[0].1.contains(GUIDE) && f[0].1.contains("default: cstudio"));
+        assert!(f[0].1.contains("streamIdleTimeoutMs") && f[0].1.contains(&guide(WITH_TOOLS)) && f[0].1.contains("default: cstudio"));
         assert!(older("0.2.2-rc.5\r\n") && !older("0.3.0-rc.4") && !older("1.0.0") && !older(""));
         assert!(go("Codex", "x & calc", "C:\\").is_err());
         assert!(go("Codex", "x", "C:\\a\" & calc").is_err());

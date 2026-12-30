@@ -7,7 +7,7 @@ use crate::memory::{self, VmAct};
 use crate::procs::{self, Target};
 use crate::studio::history::{Folder, Project};
 
-const PAGES: &[&str] = &["en_direct", "memoire", "logiciels", "installer", "machine", "ia", "cstudio", "api"];
+const PAGES: &[&str] = &["en_direct", "memoire", "logiciels", "installer", "machine", "ia", "cstudio", "benchmark", "api"];
 
 pub static ACTIONS: &[Action] = &[
     Action {

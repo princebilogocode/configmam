@@ -1,0 +1,36 @@
+{
+  "name": "cstudio-code",
+  "displayName": "CStudio Code",
+  "description": "L'outil de code de CStudio à côté de tes fichiers : il voit ce que tu as sélectionné et montre ses modifications dans l'éditeur.",
+  "version": "1.7.0",
+  "publisher": "princebilogocode",
+  "license": "MIT",
+  "icon": "icon.png",
+  "repository": { "type": "git", "url": "https://github.com/princebilogocode/configmam.git" },
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "extensionKind": ["ui", "workspace"],
+  "activationEvents": [],
+  "main": "./extension.js",
+  "capabilities": { "untrustedWorkspaces": { "supported": true }, "virtualWorkspaces": false },
+  "contributes": {
+    "commands": [
+      { "command": "cstudio-code.open", "title": "CStudio Code : ouvrir", "icon": "$(terminal)" },
+      { "command": "cstudio-code.mention", "title": "CStudio Code : citer la sélection" }
+    ],
+    "keybindings": [
+      { "command": "cstudio-code.open", "key": "ctrl+escape", "mac": "cmd+escape" },
+      { "command": "cstudio-code.mention", "key": "ctrl+alt+k", "mac": "cmd+alt+k", "when": "editorTextFocus" }
+    ],
+    "menus": {
+      "editor/title": [{ "command": "cstudio-code.open", "group": "navigation" }],
+      "editor/context": [{ "command": "cstudio-code.mention", "group": "9_cstudio" }]
+    },
+    "configuration": {
+      "title": "CStudio Code",
+      "properties": {
+        "cstudioCode.path": { "type": "string", "default": "", "scope": "machine", "description": "Programme cscode à lancer. Vide : celui qui a installé cette extension." }
+      }
+    }
+  }
+}

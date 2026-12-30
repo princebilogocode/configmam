@@ -1,10 +1,10 @@
 [workspace]
-members = ["cstudio", "mobile"]
-default-members = [".", "cstudio"]
+members = ["cstudio", "mobile", "code"]
+default-members = [".", "cstudio", "code"]
 
 [package]
 name = "configmam"
-version = "1.6.1"
+version = "1.7.0"
 edition = "2024"
 description = "Configuration de la machine, IA locales compatibles et ressources en temps réel"
 
@@ -13,6 +13,7 @@ eframe = { version = "0.38", default-features = false, features = ["glow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cstudio = { path = "cstudio" }
+cscode = { path = "code" }
 
 [target.'cfg(windows)'.dependencies]
 # Écriture des PNG : déjà compilé avec l'interface.

@@ -214,7 +214,32 @@ Morceaux longs, jusqu'à dix minutes :
 
 Les modèles Stable Audio 3 suivent la [licence communautaire de Stability AI](https://huggingface.co/stabilityai/stable-audio-3-small-music/blob/main/LICENSE.md) : gratuits pour un usage personnel, inscription demandée pour un usage commercial. Powered by Stability AI.
 
+## Plusieurs modèles à la fois
+
+Réglages de CStudio, **Modèles à la fois** : 1 au départ, jusqu'à 4. Avec 1, le moteur consacre tout le processeur à un seul modèle, comme avant.
+
+Avec 2 ou plus, chaque modèle garde sa place en mémoire et sa lecture de la discussion. Deux modèles de notre moteur calculent à tour de rôle, un token chacun ; un modèle confié à llama.cpp tourne à côté. Si la mémoire manque, le modèle inutilisé depuis le plus longtemps sort. Une demande pour un modèle absent attend une place libre, dans l'ordre d'arrivée.
+
+Mesuré avec Bonsai 2 4B et Qwen2.5-Coder 3B, deux places :
+
+| Demande | Seul | En même temps que l'autre |
+|---|---|---|
+| Bonsai 2 4B, notre moteur | 5,1 s | 6,6 s |
+| Qwen2.5-Coder 3B, llama.cpp | 5,6 s | 10,3 s |
+
+Trois places, trois réponses de 60 tokens demandées au même instant :
+
+| Modèle | Seul | Les trois ensemble |
+|---|---|---|
+| Bonsai 2 4B, notre moteur | 14,3 tokens/s | 5,8 tokens/s |
+| Une copie de Bonsai 2 4B, notre moteur | 14,9 tokens/s | 5,9 tokens/s |
+| Qwen2.5-Coder 3B, llama.cpp | 12,2 tokens/s | 6,0 tokens/s |
+
+Un moteur sert toutes les fenêtres : configmam et les outils de code ouverts dans des terminaux. Il s'arrête avec le dernier.
+
 ## Outils de code
+
+L'outil de CStudio a sa propre page : [CODE.md](CODE.md). Les autres se branchent depuis l'onglet Connexions.
 
 Essayés avec Bonsai 2 4B sur la machine de référence. Claude Code et DeepSeek Harness avec les réglages de la 1.6.1, opencode avec ceux d'avant :
 

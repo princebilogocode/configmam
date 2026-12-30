@@ -76,6 +76,8 @@ pub struct Settings {
     pub vram: bool,
     /// Minutes sans question avant de rendre la mémoire ; 0 : jamais.
     pub idle_minutes: u64,
+    /// Modèles de texte gardés en mémoire à la fois.
+    pub at_once: usize,
     /// Port du serveur local ; 0 : le premier libre à partir de 11500.
     pub port: u16,
     pub temperature: f32,
@@ -140,6 +142,7 @@ impl Settings {
         self.context = self.context.clamp(2048, 1 << 18);
         self.threads = self.threads.min(cstudio::os::physical_cores().max(std::thread::available_parallelism().map_or(1, |n| n.get())));
         self.idle_minutes = self.idle_minutes.min(240);
+        self.at_once = self.at_once.clamp(1, 4);
         if self.port < 1024 {
             self.port = 0;
         }
@@ -181,7 +184,7 @@ impl Default for Settings {
             others: vec![],
             threads: 0,
             vram: true,
-            idle_minutes: 10,
+            idle_minutes: 10, at_once: 1,
             port: 0,
             temperature: 0.7,
             top_p: 0.8,
@@ -595,7 +598,7 @@ impl Studio {
         let s = self.settings();
         json!({
             "dirs": self.dirs(), "llama": engines::exe("llama", "llama-server.exe"), "keep": s.keep, "tolerance": s.tolerance,
-            "context": s.context, "parent": std::process::id(), "threads": s.threads, "idle": s.idle_minutes, "port": s.port,
+            "context": s.context, "models": s.at_once, "parent": std::process::id(), "threads": s.threads, "idle": s.idle_minutes, "port": s.port,
             "compute": s.compute, "vram": s.vram, "llama_first": s.others.iter().any(|k| k == "llama"),
         })
     }
@@ -627,6 +630,9 @@ impl Studio {
         };
         for port in ports {
             if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
+                if set["port"] != 0 && call(port, "GET", "/health", None, Duration::from_secs(1)).is_ok_and(|v| v["app"] == "cstudio") {
+                    return Err(format!("Un outil de code ouvert dans un terminal se sert déjà du moteur sur le port {port}. Ferme-le, puis réessaie."));
+                }
                 if set["port"] != 0 {
                     return Err(format!("Le port {port} est déjà pris par un autre logiciel. Choisis-en un autre dans les réglages."));
                 }
@@ -687,14 +693,39 @@ pub fn parts(p: &Path) -> Vec<PathBuf> {
     (1..=n).map(|i| p.with_file_name(format!("{head}{i:05}-of-{n:05}.gguf"))).filter(|p| p.is_file()).collect()
 }
 
+/// Le moteur vit tant qu'un programme s'en sert : configmam, ou un outil de code dans un terminal. Le dernier fermé, il rend tout.
+fn follow(pid: u32) {
+    static USERS: Mutex<Vec<u32>> = Mutex::new(vec![]);
+    {
+        let mut l = lock(&USERS);
+        if l.contains(&pid) {
+            return;
+        }
+        l.push(pid);
+        cstudio::server::DESERTED.store(false, Relaxed);
+    }
+    std::thread::spawn(move || {
+        win::wait_exit(pid);
+        {
+            let mut l = lock(&USERS);
+            l.retain(|p| *p != pid);
+            cstudio::server::DESERTED.store(l.is_empty(), Relaxed);
+        }
+        // Une réponse demandée par un autre programme va à son terme.
+        while lock(&USERS).is_empty() {
+            if cstudio::server::ACTIVE.load(Relaxed) == 0 {
+                std::process::exit(0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
 /// Point d'entrée du processus serveur : `configmam --cstudio reglages.json port`.
 pub fn serve(file: &str, port: &str) -> i32 {
     let Some(v) = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return 2 };
     if let Some(parent) = v["parent"].as_u64() {
-        std::thread::spawn(move || {
-            win::wait_exit(parent as u32);
-            std::process::exit(0); // configmam fermé : le moteur rend tout
-        });
+        let _ = cstudio::server::JOIN.set(follow);
+        follow(parent as u32);
     }
     let cfg = cstudio::server::Config {
         port: port.parse().unwrap_or(11500),
@@ -708,6 +739,7 @@ pub fn serve(file: &str, port: &str) -> i32 {
         tolerance: v["tolerance"].as_f64().unwrap_or(0.1) as f32,
         idle_minutes: v["idle"].as_u64().unwrap_or(10),
         context: v["context"].as_u64().unwrap_or(16384) as usize,
+        models: v["models"].as_u64().unwrap_or(1) as usize,
     };
     cstudio::server::run(cfg).map_or(3, |()| 0)
 }
@@ -746,15 +778,41 @@ impl Read for Body {
 
 /// Envoie une demande à un serveur de cette machine ; rend le code et le corps à lire.
 pub fn send(port: u16, method: &str, path: &str, body: Option<&Value>, wait: Duration) -> Result<(u16, impl BufRead + use<>), String> {
-    send_with(port, "", method, path, body, wait)
+    send_with(port, "", method, path, body, wait, None)
 }
+/// Question au modèle de texte. Elle peut attendre longtemps qu'un autre outil ait fini, mais « Arrêter » agit aussitôt :
+/// fermer la connexion retire la demande de la file.
+pub fn question(port: u16, body: &Value, stop: &AtomicBool) -> Result<(u16, impl BufRead + use<>), String> {
+    send_with(port, "", "POST", "/v1/chat/completions", Some(body), PATIENCE, Some(stop))
+}
+/// Charge un modèle de texte, quand son tour vient.
+pub fn load(port: u16, model: &str, stop: &AtomicBool) -> Result<(), String> {
+    let (code, r) = send_with(port, "", "POST", "/cstudio/charger", Some(&json!({"model": model})), PATIENCE, Some(stop))?;
+    answer(code, r).map(|_| ())
+}
+/// Un gros modèle qui déborde sur le SSD met parfois plus d'une heure à finir la réponse d'avant.
+const PATIENCE: Duration = Duration::from_secs(6 * 3600);
+
 /// `key` : le mot de passe d'un moteur lancé par nous, vide s'il n'en a pas.
-fn send_with(port: u16, key: &str, method: &str, path: &str, body: Option<&Value>, wait: Duration) -> Result<(u16, impl BufRead + use<>), String> {
+fn send_with(port: u16, key: &str, method: &str, path: &str, body: Option<&Value>, wait: Duration, stop: Option<&AtomicBool>) -> Result<(u16, impl BufRead + use<>), String> {
     let fail = |e: std::io::Error| format!("Le moteur local ne répond pas : {e}");
     let mut c = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).map_err(fail)?;
     c.set_read_timeout(Some(wait)).map_err(fail)?;
     let b = body.map(|b| b.to_string()).unwrap_or_default();
     write!(c, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Api-Key: {key}\r\nConnection: close\r\n\r\n{b}", b.len()).map_err(fail)?;
+    if let Some(stop) = stop {
+        c.set_read_timeout(Some(Duration::from_millis(200))).map_err(fail)?;
+        let t = Instant::now();
+        while let Err(e) = c.peek(&mut [0]) {
+            if stop.load(Relaxed) {
+                return Err("Arrêté.".into());
+            }
+            if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) || t.elapsed() > wait {
+                return Err(fail(e));
+            }
+        }
+        c.set_read_timeout(Some(wait)).map_err(fail)?;
+    }
     let mut r = BufReader::new(c);
     let mut l = String::new();
     r.read_line(&mut l).map_err(fail)?;
@@ -773,6 +831,9 @@ fn send_with(port: u16, key: &str, method: &str, path: &str, body: Option<&Value
 
 pub fn call(port: u16, method: &str, path: &str, body: Option<&Value>, wait: Duration) -> Result<Value, String> {
     let (code, r) = send(port, method, path, body, wait)?;
+    answer(code, r)
+}
+fn answer(code: u16, r: impl BufRead) -> Result<Value, String> {
     let mut b = Vec::new();
     // Sans « Content-Length », la fin de connexion marque la fin ; un délai dépassé ne doit pas cacher le début.
     let _ = r.take(8 << 20).read_to_end(&mut b);
@@ -791,6 +852,23 @@ pub fn message(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_leaves_the_queue_at_once() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            flag.store(true, Relaxed); // la personne arrête alors que rien n'est encore arrivé
+            let _ = c.read_to_end(&mut Vec::new()); // se termine quand le client ferme
+        });
+        let t = Instant::now();
+        assert!(load(port, "x", &stop).is_err());
+        server.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn reads_chunked_answers() {

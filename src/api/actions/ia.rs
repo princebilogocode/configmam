@@ -282,7 +282,7 @@ pub static ACTIONS: &[Action] = &[
         takes: || takes(vec![
             ("modele", text("Modèle habituel, donné par modeles.")), ("modele_image", text("Modèle d'images habituel.")), ("voix", text("Voix habituelle.")), ("vitesse_voix", num("1 : naturelle.", 0.6, 1.6)), ("intonation", num("Intonation de la voix.", -1.0, 1.0)),
             ("reflechir", flag("Laisser le modèle réfléchir avant de répondre.")), ("calcul", one("Où calculer.", &crate::studio::COMPUTE)), ("coeurs", int("0 : tous.", 0, 1024)), ("tres_gros_modeles_sur_la_carte", flag("Placer une partie des très gros modèles sur la carte graphique.")),
-            ("minutes_avant_de_rendre_la_memoire", int("0 : jamais.", 0, 240)), ("memoire_laissee_go", num("Mémoire laissée aux autres logiciels.", 0.5, 64.0)), ("contexte", int("Longueur de conversation, en morceaux de mots.", 2048, 262_144)),
+            ("minutes_avant_de_rendre_la_memoire", int("0 : jamais.", 0, 240)), ("modeles_a_la_fois", int("Modèles de texte gardés en mémoire ensemble.", 1, 4)), ("memoire_laissee_go", num("Mémoire laissée aux autres logiciels.", 0.5, 64.0)), ("contexte", int("Longueur de conversation, en morceaux de mots.", 2048, 262_144)),
             ("erreur_admise", num("Très gros modèles seulement ; 0 : exact.", 0.0, 0.2)), ("temperature", num("Fantaisie des réponses.", 0.0, 2.0)), ("top_p", num("Part des mots probables gardés.", 0.05, 1.0)), ("top_k", int("Nombre de mots candidats.", 0, 200)),
             ("repetition", num("Frein aux répétitions.", 1.0, 1.5)), ("longueur_reponse", int("Morceaux de mots au plus par réponse.", 64, 32_768)), ("tirage", int("0 : différent à chaque fois.", 0, u32::MAX as i64)), ("consignes", text("Consignes ajoutées à toutes les discussions.")),
             ("garder_original", flag("Garder le fichier téléchargé une fois le modèle préparé.")), ("historique", flag("Enregistrer les discussions.")),
@@ -292,10 +292,10 @@ pub static ACTIONS: &[Action] = &[
 ];
 
 /// Un réglage que l'API montre et change : nom, champ, et phrase. Dossiers, numéro du serveur et moteurs n'y sont pas.
-const SET: [(&str, &str, &str); 22] = [
+const SET: [(&str, &str, &str); 23] = [
     ("modele", "model", "modèle habituel"), ("modele_image", "image", "modèle d'images"), ("voix", "voice", "voix"), ("vitesse_voix", "pace", "vitesse de la voix"), ("intonation", "tone", "intonation"),
     ("reflechir", "think", "réflexion"), ("calcul", "compute", "calcul"), ("coeurs", "threads", "cœurs"), ("tres_gros_modeles_sur_la_carte", "vram", "très gros modèles sur la carte graphique"),
-    ("minutes_avant_de_rendre_la_memoire", "idle_minutes", "minutes avant de rendre la mémoire"), ("memoire_laissee_go", "keep", "Go laissés aux autres logiciels"), ("contexte", "context", "longueur de conversation"),
+    ("minutes_avant_de_rendre_la_memoire", "idle_minutes", "minutes avant de rendre la mémoire"), ("modeles_a_la_fois", "at_once", "modèles à la fois"), ("memoire_laissee_go", "keep", "Go laissés aux autres logiciels"), ("contexte", "context", "longueur de conversation"),
     ("erreur_admise", "precision", "erreur admise"), ("temperature", "temperature", "température"), ("top_p", "top_p", "top p"), ("top_k", "top_k", "top k"), ("repetition", "repeat", "frein aux répétitions"),
     ("longueur_reponse", "max_tokens", "longueur des réponses"), ("tirage", "seed", "tirage"), ("consignes", "system", "consignes"), ("garder_original", "keep_original", "garder le fichier d'origine"), ("historique", "history", "enregistrer les discussions"),
 ];
@@ -1028,8 +1028,9 @@ mod tests {
         }
         assert_eq!(t["properties"].as_object().unwrap().len(), SET.len());
         assert!(!SET.iter().any(|x| ["models", "disks", "second", "port", "others", "out_images", "out_videos", "out_sounds"].contains(&x.1)));
-        let n = merge(&Settings::default(), &[(&SET[13], json!(0.2)), (&SET[12], json!(0.0))]).unwrap();
-        assert!(n.temperature == 0.2 && n.tolerance == 0.0 && n.top_k == Settings::default().top_k);
+        let named = |n: &str| SET.iter().find(|x| x.1 == n).unwrap();
+        let n = merge(&Settings::default(), &[(named("temperature"), json!(0.2)), (named("precision"), json!(0.0)), (named("at_once"), json!(2))]).unwrap();
+        assert!(n.temperature == 0.2 && n.tolerance == 0.0 && n.at_once == 2 && n.top_k == Settings::default().top_k);
         assert_eq!(tidy(&json!(0.1f32)), json!(0.1));
     }
 

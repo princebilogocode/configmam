@@ -3,6 +3,7 @@
 mod ai;
 mod api;
 mod app;
+mod bench;
 #[cfg(windows)]
 mod hw;
 #[cfg(target_os = "macos")]
@@ -89,6 +90,7 @@ fn main() {
         [a, x] if a == "--nettoyer" => std::process::exit(installed::run_elevated(x)),
         [a, x] if a == "--memoire" => std::process::exit(memory::run_elevated(x)),
         [a] if a == "--mcp" => std::process::exit(api::mcp::bridge()),
+        [a, lang] if a == "--cstudio-dictee" => std::process::exit(studio::speech::dictate(lang)),
         [a, file] if a == "--cstudio-voix" => std::process::exit(studio::media::speak_process(file)),
         #[cfg(debug_assertions)]
         [a, from, dir, second] if a == "--cstudio-repartir" => std::process::exit(studio::flux::spread_by_hand(from, dir, second)),

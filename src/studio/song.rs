@@ -214,12 +214,11 @@ fn only_words(t: &str) -> String {
 
 fn ask(t: &Ticket, model: &str, idea: &str, style: &str, language: &str, secs: u32, show: &dyn Fn(&str)) -> Result<String, String> {
     let port = t.studio.ensure()?;
-    call(port, "POST", "/cstudio/charger", Some(&json!({"model": model, "images": false})), Duration::from_secs(600))?;
-    if t.stopped() {
-        return Err("Arrêté.".into());
-    }
     t.note("Écriture");
-    let (code, mut r) = send(port, "POST", "/v1/chat/completions", Some(&request(model, idea, style, language, secs)), Duration::from_secs(1800))?;
+    let mut body = request(model, idea, style, language, secs);
+    let id = super::history::now();
+    body["cstudio_id"] = id.into();
+    let (code, mut r) = question(port, &body, t.flag())?;
     if code >= 400 {
         let mut b = String::new();
         let _ = r.by_ref().take(1 << 20).read_to_string(&mut b);
@@ -228,7 +227,7 @@ fn ask(t: &Ticket, model: &str, idea: &str, style: &str, language: &str, secs: u
     let mut text = String::new();
     for l in r.lines() {
         if t.stopped() {
-            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({})), Duration::from_secs(5));
+            let _ = call(port, "POST", "/cstudio/arreter", Some(&json!({"id": id})), Duration::from_secs(5));
             return Err("Arrêté.".into());
         }
         let l = l.map_err(|e| format!("L'écriture s'est interrompue : {e}"))?;

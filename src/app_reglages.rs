@@ -211,6 +211,7 @@ impl App {
         card(ui, |ui| {
             head(ui, "Calcul et mémoire", "Le moteur redémarre à la prochaine question après un changement ici, et recharge le modèle.", g, |g, d| {
                 (g.compute, g.threads, g.vram, g.tolerance, g.keep, g.context, g.idle_minutes) = (d.compute, d.threads, d.vram, d.tolerance, d.keep, d.context, d.idle_minutes);
+                g.at_once = d.at_once;
             });
             let mut at = studio::COMPUTE.iter().position(|c| *c == g.compute).unwrap_or(0);
             set(ui, "Où calculer", "Automatique choisit selon la place libre. Processeur laisse la carte à tes jeux. Hybride partage le modèle entre les deux.", 390.0, |ui| {
@@ -222,8 +223,9 @@ impl App {
             set(ui, "Carte graphique pour les très gros modèles", "Une partie du modèle vient sur la carte au lieu d'être relue sur le disque.", 160.0, |ui| pick(ui, &mut g.vram, &[(false, "Non"), (true, "Oui")]));
             set(ui, "Précision des très gros modèles", "Équilibré choisit presque toujours le même mot que le modèle complet. Rapide fait des fautes de temps en temps. Fidèle ne change rien, mais il est bien plus lent.", 270.0, |ui| pick(ui, &mut g.tolerance, &[(0.0, "Fidèle"), (0.1, "Équilibré"), (0.2, "Rapide")]));
             set(ui, "Mémoire laissée aux autres logiciels", "CStudio se fait plus petit dès qu'il reste moins que ça.", 270.0, |ui| pick(ui, &mut g.keep, &[(0.5, "0,5 Go"), (1.0, "1 Go"), (2.0, "2 Go"), (4.0, "4 Go")]));
-            set(ui, "Longueur de conversation", "Les outils de code demandent au moins 32K. Plus c'est long, plus il faut de mémoire.", 300.0, |ui| pick(ui, &mut g.context, &[(8192, "8K"), (16384, "16K"), (32768, "32K"), (65536, "64K"), (131072, "128K")]));
+            set(ui, "Longueur de conversation", "L'onglet Code marche dès 16K ; Claude Code et les autres outils branchés demandent au moins 32K. Plus c'est long, plus il faut de mémoire.", 300.0, |ui| pick(ui, &mut g.context, &[(8192, "8K"), (16384, "16K"), (32768, "32K"), (65536, "64K"), (131072, "128K")]));
             set(ui, "Rendre la mémoire après", "Sans question pendant ce temps, le modèle quitte la mémoire. Il se recharge à la question suivante.", 390.0, |ui| pick(ui, &mut g.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min"), (60, "1 h"), (0, "Jamais")]));
+            set(ui, "Modèles à la fois", "Plusieurs modèles restent prêts et répondent ensemble, par exemple la discussion et un outil de code. Ils se partagent le processeur, donc chacun ralentit. Si la mémoire manque, le plus ancien sort.", 270.0, |ui| pick(ui, &mut g.at_once, &[(1, "1"), (2, "2"), (3, "3"), (4, "4")]));
             if s.port().is_some() {
                 ui.add_space(6.0);
                 if ui.button("Libérer la mémoire maintenant").clicked() {

@@ -53,11 +53,11 @@ impl Speech {
     pub fn start(s: &Studio, model: String, ear: String, tongue: String, live: Arc<Mutex<Live>>) -> Speech {
         let me = Speech { stop: Default::default(), skip: Default::default(), level: Default::default(), shared: Default::default() };
         let (s, stop, skip, level, shared) = (s.clone(), me.stop.clone(), me.skip.clone(), me.level.clone(), me.shared.clone());
-        let early = s.clone();
+        let (early, quit) = (s.clone(), me.stop.clone());
         std::thread::spawn(move || {
             // Un échec se dira à la première question, qui recharge le modèle.
             if let Ok(port) = early.ensure() {
-                let _ = call(port, "POST", "/cstudio/charger", Some(&json!({"model": model})), Duration::from_secs(600));
+                let _ = load(port, &model, &quit);
             }
         });
         std::thread::spawn(move || {
@@ -237,6 +237,59 @@ fn phrase(stop: &AtomicBool, level: &AtomicU32) -> Result<Option<Vec<f32>>, Stri
     })?;
     level.store(0, Relaxed);
     Ok(done.then_some(kept))
+}
+
+/// La dictée pour l'outil de code, dans un processus à part : une ligne JSON par évènement. Fermée avec l'entrée.
+pub fn dictate(lang: &str) -> i32 {
+    fn say(v: Value) {
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        // Plus personne n'écoute : le micro se ferme.
+        if writeln!(o, "{v}").and_then(|()| o.flush()).is_err() {
+            std::process::exit(0);
+        }
+    }
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+    let run = || -> Result<(), String> {
+        let s = Studio::new(eframe::egui::Context::default());
+        s.refresh();
+        let list = media::ASSETS.iter().filter(|a| a.kind == Kind::Listen).map(|a| a.id);
+        let id = ["whisper-small", "whisper-base"].into_iter().chain(list).find(|id| s.has(id).is_some()).ok_or("Pour dicter, installe d'abord un modèle Whisper dans CStudio, onglet Voix.")?;
+        let mut ear = Ear::open(&s, id, "")?;
+        if lang.len() == 2 && lang.bytes().all(|c| c.is_ascii_lowercase()) {
+            ear.lang = lang.into();
+        }
+        let level: Arc<AtomicU32> = Arc::default();
+        let l = level.clone();
+        std::thread::spawn(move || {
+            let mut last = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(120));
+                let n = l.load(Relaxed);
+                if n != last {
+                    say(json!({"niveau": f32::from_bits(n)}));
+                    last = n;
+                }
+            }
+        });
+        let stop = AtomicBool::new(false);
+        loop {
+            say(json!({"etat": "ecoute"}));
+            let Some(x) = phrase(&stop, &level)? else { return Ok(()) };
+            say(json!({"etat": "transcrit"}));
+            say(json!({"texte": ear.write(&x)?}));
+        }
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            say(json!({"erreur": e}));
+            1
+        }
+    }
 }
 
 struct Ear {

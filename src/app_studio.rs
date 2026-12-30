@@ -17,6 +17,7 @@ use history_page::Hist;
 #[derive(Clone, Copy, PartialEq)]
 pub enum View {
     Chat,
+    Code,
     Image,
     Video,
     Voice,
@@ -70,6 +71,7 @@ pub struct Desk {
     pub own: super::voice_page::VoiceDesk,
     pub music: super::music_page::MusicDesk,
     pub song: super::song_page::SongDesk,
+    pub code: super::code_page::CodeDesk,
     listen: String,
     pics: std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<TextureHandle>)>,
     /// Destinations cochées pour le modèle dont le menu est ouvert.
@@ -118,6 +120,7 @@ impl Desk {
             own: Default::default(),
             music: Default::default(),
             song: Default::default(),
+            code: Default::default(),
             listen: String::new(),
             pics: Default::default(),
             dest: Default::default(),
@@ -323,6 +326,7 @@ impl App {
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for f in dropped.into_iter().map(|f| f.path().to_owned()).chain(self.desk.chosen()).filter(|f| f.is_file()) {
             match self.desk.view {
+                View::Code => {} // déposé dans l'écran de code
                 View::Voice => self.take_sound(f),
                 View::Music => self.take_tune(f),
                 View::Image if docs::is_image(&f) => self.desk.from = Some(f),
@@ -334,13 +338,17 @@ impl App {
             }
         }
         title(ui, "CStudio", "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet.");
+        self.desk.code.tick();
+        // Une question posée pendant qu'on regarde ailleurs se voit.
+        let code = if self.desk.code.waits() && self.desk.view != View::Code { "Code ●" } else { "Code" };
         ui.horizontal(|ui| {
-            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Music, "Musique"), (View::Voice, "Voix"), (View::Models, "Modèles"), (View::Connect, "Connexions"), (View::Settings, "Réglages")]);
+            segmented(ui, &mut self.desk.view, &[(View::Chat, "Discuter"), (View::Code, code), (View::Image, "Images"), (View::Video, "Vidéos"), (View::Music, "Musique"), (View::Voice, "Voix"), (View::Models, "Modèles"), (View::Connect, "Connexions"), (View::Settings, "Réglages")]);
         });
         ui.add_space(8.0);
         self.setup_card(ui, h);
         match self.desk.view {
             View::Chat => self.chat_view(ui),
+            View::Code => self.code_view(ui),
             v => {
                 ScrollArea::vertical().id_salt(("studio", v as u8)).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(ui.available_width() - 6.0);
@@ -557,12 +565,26 @@ impl App {
             }
             self.desk.talk.msgs = msgs;
             if busy {
-                let (m, note, since) = {
+                let (id, m, mut note, since) = {
                     let l = lock(&live);
-                    (l.msg.clone(), l.note.clone(), l.since)
+                    (l.id, l.msg.clone(), l.note.clone(), l.since)
                 };
                 if m.text.is_empty() && m.think.is_empty() {
                     let st = lock(&s.0.live).clone();
+                    let all = st["models"].as_array().cloned().unwrap_or_default();
+                    let mine = all.iter().find(|m| m["serving"].as_u64() == Some(id)).cloned();
+                    // La place libre prendra la question : elle n'attend que si toutes les autres travaillent.
+                    let other = all.iter().find(|m| ["lecture", "réponse"].contains(&m["phase"].as_str().unwrap_or("")));
+                    let wait = mine.is_none() && st["waiting"].as_u64() > Some(0);
+                    let st = mine.clone().unwrap_or(st);
+                    // Tant que le moteur n'a pas pris la question, elle attend : dire « chargement » ferait croire à une panne.
+                    if note.starts_with("Chargement") {
+                        if mine.is_some_and(|m| m["phase"] != "chargement") {
+                            note = "Lecture de la question".into();
+                        } else if let Some(m) = other.filter(|_| wait) {
+                            note = format!("{} répond à un autre outil. Ta question passe juste après", m["model"].as_str().unwrap_or("Le moteur"));
+                        }
+                    }
                     let (a, b) = (st["tokens"].as_u64().unwrap_or(0), st["prompt"].as_u64().unwrap_or(0));
                     let more = if note.starts_with("Lecture") && b > 0 && a > 0 { format!(", {a} sur {b} morceaux de mots") } else { String::new() };
                     ui.label(RichText::new(format!("{note}{more}, {} s", since.map_or(0, |t| t.elapsed().as_secs()))).color(p.dim));
@@ -625,7 +647,7 @@ impl App {
                     let ready = !model.is_empty() && !self.desk.input.trim().is_empty();
                     if busy {
                         if ui.button("Arrêter").clicked() {
-                            chat::halt(&s, &self.desk.stop);
+                            chat::halt(&s, &self.desk.live, &self.desk.stop);
                         }
                     } else {
                         let b = Button::new(RichText::new("Envoyer").color(p.bg)).fill(if ready { p.brand } else { p.dim });
@@ -682,7 +704,7 @@ impl App {
         });
         if skip || end {
             x.skip();
-            chat::halt(&self.desk.studio, &self.desk.stop);
+            chat::halt(&self.desk.studio, &self.desk.live, &self.desk.stop);
         }
         if end {
             self.desk.speech = None;
@@ -825,6 +847,8 @@ impl App {
                 (_, _, Some(_)) => "Le modèle se charge à la première question.".into(),
                 _ => String::new(),
             };
+            let also: Vec<&str> = st["models"].as_array().into_iter().flatten().filter(|m| m["engine"] != "" && m["model"] != st["model"]).filter_map(|m| m["model"].as_str()).collect();
+            let t = if also.is_empty() { t } else { format!("{t} Aussi en mémoire : {}.", also.join(", ")) };
             clipped(ui, pos2(r.left(), r.center().y), r.width(), &t, reg(12.5), p.dim);
         }
     }
