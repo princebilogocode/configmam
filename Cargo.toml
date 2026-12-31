@@ -4,12 +4,13 @@ default-members = [".", "cstudio", "code", "nuage"]
 
 [package]
 name = "configmam"
-version = "1.8.0"
+version = "1.8.1"
 edition = "2024"
 description = "Configuration de la machine, IA locales compatibles et ressources en temps réel"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow"] }
+# clipboard : copier et coller avec les autres logiciels ; links : ouvrir les pages dans le navigateur.
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "links"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cstudio = { path = "cstudio" }

@@ -256,6 +256,13 @@ pub fn pct(x: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Sans ces deux options, ctrl+v et les liens ne font rien, et rien ne le signale.
+    #[test]
+    fn pasting_and_links_are_built_in() {
+        let l = include_str!("../Cargo.toml").lines().find(|l| l.starts_with("eframe")).unwrap();
+        assert!(l.contains("\"clipboard\"") && l.contains("\"links\""));
+    }
+
     #[test]
     fn numbers_in_french() {
         assert_eq!(mem(1536 << 20), "1,5 Go");
