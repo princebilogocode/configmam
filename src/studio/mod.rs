@@ -10,6 +10,7 @@ pub mod hub;
 pub mod install;
 pub mod media;
 pub mod music;
+pub mod online;
 pub mod reader;
 pub mod song;
 pub mod speech;
@@ -308,6 +309,9 @@ impl Ticket {
         self.stop.load(Relaxed)
     }
     pub fn flag(&self) -> &AtomicBool {
+        &self.stop
+    }
+    pub fn halt(&self) -> &Arc<AtomicBool> {
         &self.stop
     }
     /// Télécharge et vérifie un fichier, s'il n'est pas déjà là.
@@ -741,6 +745,7 @@ pub fn serve(file: &str, port: &str) -> i32 {
         context: v["context"].as_u64().unwrap_or(16384) as usize,
         models: v["models"].as_u64().unwrap_or(1) as usize,
     };
+    let _ = cstudio::server::AFAR.set(Box::new(csnuage::gate::Gate::new(csnuage::Store::new(base()))));
     cstudio::server::run(cfg).map_or(3, |()| 0)
 }
 

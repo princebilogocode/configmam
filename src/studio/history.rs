@@ -226,6 +226,11 @@ pub fn date(ms: u64) -> String {
     format!("{} {} {y}", if d == 1 { "1er".into() } else { d.to_string() }, MONTHS[m - 1])
 }
 
+/// « 31 décembre 2026, 14:05 ».
+pub fn moment(ms: u64) -> String {
+    let min = (ms as i64 + offset()).rem_euclid(DAY) / 60_000;
+    format!("{}, {:02}:{:02}", date(ms), min / 60, min % 60)
+}
 fn period(d: i64, today: i64) -> String {
     let ((y, m, _), (ty, tm, _)) = (civil(d), civil(today));
     match today - d {

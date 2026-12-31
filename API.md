@@ -22,6 +22,7 @@ Un droit sensible a trois réponses : **Non**, **Avec mon accord**, **Oui**. Ave
 | Voir l'ordinateur | matériel, mémoire, logiciels ouverts et installés | |
 | Ouvrir configmam | l'ouvrir s'il est fermé, changer de page, le fermer | |
 | Discuter avec tes modèles | questions aux modèles de CStudio | |
+| Se servir de tes modèles en ligne | les mêmes questions, à un modèle payant : la demande sort de l'ordinateur, données personnelles cachées. Sans effet si l'option est fermée | oui |
 | Créer | images, vidéos, musiques, chansons, voix, transcriptions | |
 | Lire tes discussions | tout l'historique de CStudio | oui |
 | Lire tes fichiers | joindre un document, une image ou un son de l'ordinateur | oui |

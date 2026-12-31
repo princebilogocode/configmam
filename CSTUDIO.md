@@ -252,6 +252,40 @@ Essayés avec Bonsai 2 4B sur la machine de référence. Claude Code et DeepSeek
 
 La première question sert surtout à lire les consignes de l'outil. CStudio garde cette lecture sur le disque : les questions suivantes répondent bien plus vite. configmam allège aussi ces consignes : DeepSeek Harness passe de 12 200 à 2 500 tokens, Codex de 6 700 à 1 900. DeepSeek Harness ouvre toujours son propre dossier : choisis le tien avec « Add workspace ». Un modèle de 4 milliards de paramètres reste irrégulier sur les tâches longues.
 
+## Modèles en ligne
+
+Fermés par défaut. Ils s'ouvrent dans Réglages, carte « Modèles en ligne ». Tu y colles une clé créée sur le site du fournisseur, puis tu coches les modèles voulus. Ils apparaissent alors dans Discuter, Code, Benchmark et Connexions, sous « En ligne, payants ». Pour les créations, un choix « Sur ce PC » ou « Par API » s'affiche en haut d'Images, Vidéos, Musique et Voix.
+
+| Usage | Fournisseurs |
+|---|---|
+| Discuter et coder | DeepSeek, Claude, OpenAI, OpenRouter, Venice, Qwen, Kimi, Mistral, Gemini, Groq, Grok, et tout service qui parle le langage d'OpenAI |
+| Images | OpenAI, Venice, fal.ai, kie.ai |
+| Vidéos | Venice, fal.ai, kie.ai, Seedance |
+| Musique | Venice, fal.ai, kie.ai |
+| Voix | OpenAI, Venice, fal.ai, kie.ai |
+
+### Ce qui part, ce qui reste
+
+- Tout passe par une seule sortie, dans le serveur local. Fermée, elle ne lit même pas les clés ; la fermer pendant une réponse coupe la connexion.
+- Avant l'envoi, CStudio cherche les noms, e-mails, téléphones, adresses, dossiers personnels, cartes et comptes bancaires, numéros d'identité, dates de naissance, mots de passe, clés et adresses réseau. Il met à la place des repères comme `CACHE_NOM_1`, et les remet dans la réponse et dans les commandes des outils de code. Si cette recherche échoue, rien ne part.
+- Tu ajoutes tes propres mots à cacher, et tu retires ceux qui ne devaient pas l'être.
+- Les images que tu joins restent sur le PC, sauf si tu permets leur envoi. Leur date, leur lieu et le modèle d'appareil sont alors retirés, mais pas ce qu'elles montrent.
+- Pour une création, un repère serait dessiné ou lu à voix haute : si ta demande contient une donnée personnelle, rien ne part tant que tu n'as pas choisi.
+- Les clés sont chiffrées par Windows, ou rangées dans le trousseau du Mac.
+- Une copie du texte exact de chaque envoi reste sur ton PC. Elle se relit, s'efface et se désactive.
+
+### Ce que CStudio ne peut pas cacher
+
+Le fournisseur lit le sens de ta demande, connaît ton compte et voit ton adresse Internet. Un nom rare, un surnom ou une histoire reconnaissable peuvent passer. Chaque fournisseur a aussi ses propres règles : la carte dit, pour chacun, ce qu'il garde et s'il peut s'en servir pour l'entraînement.
+
+### Dépense
+
+La discussion entière repart à chaque question : une longueur maximale et une limite de tokens par jour bornent la dépense. La limite par jour ne compte pas les créations. Un modèle en ligne n'est jamais choisi à ta place, et CStudio Code ne lui envoie rien avant ta première demande.
+
+### Ce qui a été vérifié
+
+Le masquage, les protocoles et la fermeture ont été essayés avec de faux fournisseurs sur le PC de référence. Aucun essai n'a encore été fait avec un vrai compte.
+
 ## Limites
 
 - LM Studio 0.4.32 : un modèle installé depuis CStudio y a été reconnu, chargé et a répondu juste. Essai fait une fois, avec un modèle de 1,9 Go partagé avec Ollama sans copie.

@@ -316,7 +316,7 @@ impl Bench {
     /// Les modèles installés qui peuvent passer des épreuves.
     pub fn subjects(&self) -> Vec<Subject> {
         let s = &self.0.studio;
-        let mut l: Vec<Subject> = lock(&s.0.models).iter().map(|m| Subject { what: What::Text, id: m.id.clone(), name: m.id.clone(), sees: m.mmproj.is_some() }).collect();
+        let mut l: Vec<Subject> = s.choices().into_iter().map(|m| Subject { what: What::Text, id: m.id, name: m.name, sees: m.sees }).collect();
         let have = lock(&s.0.assets).clone();
         for id in have.keys() {
             let Some(a) = media::asset(id) else { continue };
@@ -516,6 +516,12 @@ impl Bench {
             return Ok(());
         }
         let port = st.ensure()?;
+        if studio::online::is(&s.subject.id) {
+            // Rien à charger ni à mesurer ici : on vérifie seulement que le modèle est joignable.
+            studio::load(port, &s.subject.id, t.flag())?;
+            self.edit(s.id, |x| (x.engine, x.version) = (format!("en ligne, {}", studio::online::host(&x.subject.id)), env!("CARGO_PKG_VERSION").into()));
+            return Ok(());
+        }
         let busy = || call(port, "GET", "/cstudio/etat", None, Duration::from_secs(5)).is_ok_and(|v| v["waiting"].as_u64().unwrap_or(0) > 0 || v["models"].as_array().into_iter().flatten().any(|m| m["phase"].as_str().is_some_and(|p| !p.is_empty())));
         while busy() && !t.stopped() {
             std::thread::sleep(Duration::from_millis(300));
@@ -550,7 +556,7 @@ impl Bench {
 
     fn answer(&self, t: &Ticket, s: &Sheet, test: &Test, minutes: u32, o: &mut Outcome) -> Result<(), End> {
         // Notre moteur répondrait sans voir l'image : ce serait compter des fautes que le modèle n'a pas faites.
-        if test.domain == Domain::Vision && engines::find("llama").is_none() {
+        if test.domain == Domain::Vision && !studio::online::is(&s.subject.id) && engines::find("llama").is_none() {
             return Err(End::Error("Lire une image demande le moteur llama.cpp, que CStudio installe à son premier démarrage.".into()));
         }
         let nonce = history::now();

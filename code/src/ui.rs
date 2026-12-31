@@ -28,12 +28,12 @@ pub use commands::{COMMANDS, add_server, server_json};
 pub const NAME: &str = "CStudio Code";
 const GLYPHS: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
 const WORDS: [&str; 72] = [
-    "Slithering", "Jitterbugging", "Tinkering", "Simmering", "Noodling", "Percolating", "Whittling", "Marinating", "Pondering", "Doodling", "Juggling", "Kneading", "Sketching", "Untangling", "Weaving", "Brewing", "Hatching", "Polishing", "Moseying", "Rummaging", "Composing", "Tiptoeing",
-    "Zigzagging", "Drumming", "Sprouting", "Stargazing", "Sculpting", "Foraging", "Paddling", "Humming", "Stitching", "Orbiting", "Beekeeping", "Unspooling", "Whisking", "Balancing", "Backflipping", "Cartwheeling", "Daydreaming", "Excavating", "Fermenting", "Galloping", "Hopscotching",
-    "Improvising", "Jamming", "Knitting", "Leapfrogging", "Mapmaking", "Navigating", "Origamiing", "Puzzling", "Quilting", "Ruminating", "Sashaying", "Tessellating", "Unfurling", "Ventriloquizing", "Waltzing", "Yodeling", "Zesting", "Baobabbing", "Djembeing", "Balafoning", "Mangoing",
-    "Harmattaning", "Storytelling", "Griotting", "Beadworking", "Dunewalking", "Lanternlighting", "Potterywheeling", "Savannahing",
+    "Mijotage", "Bricolage", "Réflexion", "Jonglage", "Pétrissage", "Tricotage", "Tissage", "Infusion", "Peaufinage", "Gribouillage", "Griffonnage", "Ciselage", "Sculpture", "Rêverie", "Cogitation", "Méditation", "Rumination", "Exploration",
+    "Fouille", "Navigation", "Pagayage", "Flânerie", "Zigzag", "Galopade", "Valse", "Improvisation", "Orchestration", "Composition", "Fredonnement", "Couture", "Broderie", "Rapiéçage", "Démêlage", "Dépliage", "Origami", "Poterie",
+    "Germination", "Éclosion", "Fermentation", "Macération", "Marinade", "Assaisonnement", "Dégustation", "Touillage", "Fouettage", "Distillation", "Percolation", "Butinage", "Cueillette", "Jardinage", "Semis", "Récolte", "Arpentage", "Cartographie",
+    "Excavation", "Spéléologie", "Astronomie", "Alchimie", "Acrobatie", "Équilibrisme", "Funambulisme", "Cabriole", "Farfouille", "Remue-méninges", "Casse-tête", "Palabre", "Djembé", "Balafon", "Kora", "Harmattan", "Baobab", "Savane",
 ];
-const DONE: [&str; 12] = ["Brewed", "Simmered", "Whittled", "Kneaded", "Stitched", "Tinkered", "Sculpted", "Waltzed", "Puzzled", "Noodled", "Polished", "Woven"];
+const DONE: [&str; 12] = ["Mijoté", "Bricolé", "Ciselé", "Pétri", "Cousu", "Tissé", "Sculpté", "Tricoté", "Infusé", "Peaufiné", "Démêlé", "Concocté"];
 
 fn random(n: usize) -> usize {
     use std::hash::{BuildHasher, Hasher};
@@ -707,7 +707,7 @@ impl App {
                     self.blocks.push(Block::Error(e));
                 } else if secs >= 1.0 {
                     let now = now_text();
-                    self.blocks.push(Block::End(format!("{} for {}{now}", DONE[random(DONE.len())], time(secs as u64))));
+                    self.blocks.push(Block::End(format!("{} en {}{now}", DONE[random(DONE.len())], time(secs as u64))));
                 }
                 if self.todos.iter().all(|t| t.state == 2) {
                     self.todos.clear();
@@ -1170,7 +1170,7 @@ impl App {
         }
         if let Some(q) = self.input.text.strip_prefix('/').filter(|q| !q.contains([' ', '\n', '/'])) {
             let q = q.to_lowercase();
-            let mut l: Vec<(usize, String, String)> = self.commands().into_iter().filter_map(|(n, w)| Some((rank(&n, &q)?, format!("/{n}"), w))).collect();
+            let mut l: Vec<(usize, String, String)> = self.commands().into_iter().chain(self.aliases(&q)).filter_map(|(n, w)| { let r = rank(&n, &q)?; Some((if n == "model" && !q.is_empty() && q.len() < 4 { 0 } else { r }, format!("/{n}"), w)) }).collect();
             l.sort_by_key(|x| x.0);
             near(&mut l);
             let list: Vec<_> = l.into_iter().map(|x| (x.1, x.2)).collect();
@@ -1574,7 +1574,7 @@ impl App {
         const PATH: [usize; 12] = [0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0];
         let g = GLYPHS[PATH[ms / 120 % PATH.len()]];
         let step = self.todos.iter().find(|t| t.state == 1).map(|t| t.text.clone());
-        let word = if self.compacting { "Compacting".to_owned() } else { step.unwrap_or_else(|| self.word.to_owned()) } + "…";
+        let word = if self.compacting { "Résumé de la discussion".to_owned() } else { step.unwrap_or_else(|| self.word.to_owned()) } + "…";
         let mut l = Line::of(format!("{g} "), Style::fg(th.accent));
         // Un reflet traverse le mot, puis une pause.
         let n = word.chars().count();
@@ -2142,6 +2142,35 @@ mod tests {
         }
     }
 
+    /// Les noms connus de Claude Code se trouvent dans la liste ouverte par « / », et répondent.
+    #[test]
+    fn slash_commands_are_listed_and_answer() {
+        let (mut a, d) = open("barre", vec![]);
+        let mut f = String::new();
+        until(&mut a, &mut f, |a, _| !a.core.model.lock().unwrap().is_empty());
+        let listed = |a: &mut App, t: &str| {
+            a.input.set(t);
+            a.complete();
+            a.menu.take().map(|m| m.list.into_iter().map(|x| x.0).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        let all = listed(&mut a, "/");
+        for n in ["usage", "model", "exit", "skills", "clear", "compact", "config", "context", "help", "init", "review", "resume", "mcp", "memory", "permissions", "tasks", "files", "agents", "pr-comments"] {
+            assert!(all.contains(&format!("/{n}")), "{n}");
+        }
+        assert!(!all.contains(&"/quit".to_owned()), "les synonymes n'alourdissent pas la liste entière");
+        for (t, n) in [("/usa", "/usage"), ("/qui", "/quit"), ("/cos", "/cost"), ("/sett", "/settings"), ("/mod", "/model")] {
+            assert_eq!(listed(&mut a, t).first().map(String::as_str), Some(n));
+        }
+        *a.core.spent.lock().unwrap() = Some((0.0123, true));
+        for (c, want) in [("/usage", "0,0123 $ au moins"), ("/cost", "Tokens écrits"), ("/files", "Aucun fichier"), ("/privacy", "n'en sortent pas"), ("/login", "Aucun compte"), ("/version", env!("CARGO_PKG_VERSION")), ("/terminal-setup", "shift+entrée"), ("/tasks", "Aucune commande"), ("/recap", "vide")] {
+            a.command(c);
+            assert!(until(&mut a, &mut f, |_, _| true).contains(want) || f.contains(want), "{c} : {f}");
+        }
+        assert!(!f.contains("Commande inconnue"), "{f}");
+        a.command("/quit");
+        assert!(a.quit);
+        let _ = std::fs::remove_dir_all(d);
+    }
     #[test]
     fn keys_vim_and_new_commands() {
         let (mut a, d) = open("touches", vec![json!({"texte": "réponse à part"}), json!({"texte": "un"}), json!({"texte": "deux"})]);

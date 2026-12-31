@@ -40,7 +40,7 @@ impl Agent {
 
 /// Une valeur placée dans un fichier .cmd : seuls des caractères sans effet passent.
 fn safe(s: &str) -> Result<&str, String> {
-    if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { Err("Nom de modèle invalide.".into()) } else { Ok(s) }
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+".contains(c)) { Err("Nom de modèle invalide.".into()) } else { Ok(s) }
 }
 /// Un chemin pour une variable d'environnement : `%` doublé dans un fichier .cmd.
 fn env_path(p: &Path) -> String {
@@ -239,8 +239,9 @@ pub fn open(s: &Studio, a: &'static Agent, model: String, folder: PathBuf) {
         t.note("Démarrage du moteur");
         let port = t.studio.ensure()?;
         let st = t.studio.settings();
-        let vision = lock(&t.studio.0.models).iter().any(|m| m.id == model && m.mmproj.is_some());
-        let (cmd, files) = script(a.name, &exe, port, &model, &folder, st.context, vision, a.bin == "dsh" && before_03(&exe))?;
+        let own = t.studio.choices().into_iter().find(|m| m.id == model).ok_or("Ce modèle n'est plus disponible.")?;
+        let context = if own.online { own.context } else { st.context };
+        let (cmd, files) = script(a.name, &exe, port, &model, &folder, context, own.sees, a.bin == "dsh" && before_03(&exe))?;
         let dir = base().join("connexions");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         for (p, b) in files {

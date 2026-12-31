@@ -161,6 +161,8 @@ pub struct Server {
     /// Deux modèles qui répondent ensemble calculent chacun leur tour, un mot à la fois.
     baton: Baton,
     active: AtomicU64,
+    /// Demandes parties en ligne : numéro donné par configmam, et de quoi les arrêter.
+    away: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
 }
 
 /// Une place obtenue, rendue à la fin de la demande.
@@ -302,9 +304,46 @@ trait Writer {
     fn progress(&mut self, _read: usize, _total: usize, _written: usize) -> bool {
         true
     }
+    /// Un mot pour configmam, à joindre à la fin.
+    fn note(&mut self, _v: Value) {}
     fn end(&mut self, r: &Report, full: bool);
     fn fail(&mut self, m: &str);
 }
+
+/// Début des noms des modèles en ligne. Aucun fichier installé ne peut s'appeler ainsi : pas de confusion possible.
+pub const ONLINE: &str = "api/";
+
+/// Une demande pour un modèle en ligne, réduite à ce dont il a besoin : ni en-têtes, ni identifiants du client.
+pub struct Errand {
+    pub model: String,
+    /// Au format d'OpenAI, images comprises.
+    pub messages: Vec<Value>,
+    pub tools: Vec<Value>,
+    pub max: Option<usize>,
+    pub temperature: Option<f32>,
+    pub stops: Vec<String>,
+    /// Réflexion demandée ou refusée ; `None` : au choix du modèle.
+    pub think: Option<bool>,
+    pub effort: Option<String>,
+    /// La demande vient des discussions de configmam.
+    pub ours: bool,
+}
+pub struct Return {
+    pub report: Report,
+    /// Coupée par la limite de longueur.
+    pub full: bool,
+    /// Ce que montre configmam : données cachées, prix.
+    pub note: Value,
+}
+/// Les modèles en ligne, quand l'utilisateur les a ouverts.
+pub trait Online: Send + Sync {
+    fn models(&self) -> Vec<Value>;
+    /// Pourquoi ce modèle ne peut pas servir maintenant.
+    fn refuse(&self, model: &str) -> Option<String>;
+    /// `out` reçoit la réponse au fil de l'eau, `None` pour signaler l'attente, et rend faux si le client est parti.
+    fn answer(&self, e: Errand, stop: &Arc<AtomicBool>, out: &mut dyn FnMut(Option<Event>) -> bool) -> Result<Return, String>;
+}
+pub static AFAR: std::sync::OnceLock<Box<dyn Online>> = std::sync::OnceLock::new();
 
 /// Demandes en cours, et façon d'ajouter un programme qui se sert du moteur : il ne s'arrête qu'avec le dernier.
 pub static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -316,7 +355,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let l = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|e| format!("port {} occupé : {e}", cfg.port))?;
     let _job = crate::os::kill_children_on_exit();
     let n = cfg.models.clamp(1, 4);
-    let s = Arc::new(Server { cfg, slots: (0..n).map(|_| Slot::new()).collect(), places: Places::new(n), baton: Baton::default(), active: AtomicU64::new(0) });
+    let s = Arc::new(Server { cfg, slots: (0..n).map(|_| Slot::new()).collect(), places: Places::new(n), baton: Baton::default(), active: AtomicU64::new(0), away: Mutex::default() });
     let w = s.clone();
     std::thread::spawn(move || w.background());
     for c in l.incoming().flatten() {
@@ -360,6 +399,10 @@ impl Server {
 
     /// Le modèle demandé. Les outils de code envoient parfois leur propre nom de modèle : on garde alors le dernier utilisé.
     fn wanted(&self, id: &str) -> Result<Found, String> {
+        // Un modèle en ligne n'est jamais remplacé en silence, ni l'inverse.
+        if id.starts_with(ONLINE) {
+            return Err("ce modèle est en ligne : il ne se charge pas sur ce PC".into());
+        }
         let mut list = models(&self.cfg.dirs);
         let last = self.places.latest();
         let i = list.iter().position(|m| m.id == id).or_else(|| list.iter().position(|m| last.as_ref() == Some(&m.id))).unwrap_or(0);
@@ -502,10 +545,11 @@ impl Server {
         match (q.method.as_str(), q.path.as_str()) {
             ("GET", "/health" | "/") => http::json(c, 200, &json!({"status": "ok", "app": "cstudio"})),
             ("GET", "/v1/models" | "/models") => {
-                let data: Vec<Value> = models(&self.cfg.dirs)
+                let mut data: Vec<Value> = models(&self.cfg.dirs)
                     .iter()
                     .map(|m| json!({"id": m.id, "object": "model", "type": "model", "display_name": m.id, "created": 0, "owned_by": "cstudio", "size": m.size, "context": self.cfg.context, "vision": m.mmproj.is_some()}))
                     .collect();
+                data.extend(AFAR.get().map(|a| a.models()).unwrap_or_default());
                 http::json(c, 200, &json!({"object": "list", "data": data, "has_more": false}));
             }
             ("POST", "/cstudio/compagnon") => {
@@ -517,6 +561,7 @@ impl Server {
                 // Avec un numéro, on n'arrête que cette demande-là, pas celle d'un autre outil.
                 let id = body()["id"].as_u64().unwrap_or(0);
                 self.slots.iter().filter(|s| id == 0 || id == s.serving.load(Relaxed)).for_each(|s| s.cancel.store(true, Relaxed));
+                self.away.lock().unwrap().iter().filter(|a| id == 0 || id == a.0).for_each(|a| a.1.store(true, Relaxed));
                 http::json(c, 200, &json!({"ok": true}));
             }
             ("POST", "/cstudio/liberer") => {
@@ -532,6 +577,13 @@ impl Server {
             }
             ("POST", "/cstudio/charger") => {
                 let b = body();
+                if let Some(m) = b["model"].as_str().filter(|m| m.starts_with(ONLINE)) {
+                    // Rien à charger : dire tout de suite si la porte est fermée.
+                    return match shut(m) {
+                        Some(why) => err(403, &why),
+                        None => http::json(c, 200, &json!({"ok": true})),
+                    };
+                }
                 let r = self.wanted(b["model"].as_str().unwrap_or("")).and_then(|m| {
                     let Some(seat) = self.turn(c, &m) else { return Err("client parti".into()) };
                     self.slots[seat.n].serving.store(0, Relaxed);
@@ -575,21 +627,84 @@ impl Server {
     }
 
     fn count(&self, c: &TcpStream, b: &Value) {
-        let a = anthropic(b);
+        let a = anthropic(b, false);
         let text = chat::render(None, &a.messages, &a.tools, false).unwrap_or_default().len() + a.tools.iter().map(|t| t.to_string().len()).sum::<usize>();
-        let n = match self.slots[self.places.current()].loaded.try_lock().as_deref() {
+        let n = match self.slots[if a.model.starts_with(ONLINE) { return http::json(c, 200, &json!({"input_tokens": text / 4})) } else { self.places.current() }].loaded.try_lock().as_deref() {
             Ok(Loaded { run: Runner::Ours(e), .. }) => chat::render(e.template.as_deref(), &a.messages, &a.tools, a.think).map_or(text / 4, |t| e.tok.encode(&t, true).len()),
             _ => text / 4,
         };
         http::json(c, 200, &json!({"input_tokens": n}));
     }
 
+    /// Une demande pour un modèle en ligne. Elle n'occupe aucune place : le modèle de ce PC continue à répondre.
+    fn send_away(&self, c: &TcpStream, b: &Value, api: Api) {
+        let a = match api {
+            Api::Chat => openai(b),
+            Api::Messages => anthropic(b, true),
+            Api::Responses => responses(b, true),
+        };
+        let refuse = |code, m: &str| http::json(c, code, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": m}}));
+        if let Some(why) = shut(&a.model) {
+            return refuse(403, &why);
+        }
+        let Some(far) = AFAR.get() else { return };
+        if a.messages.is_empty() {
+            return refuse(400, "aucun message");
+        }
+        let id = b["cstudio_id"].as_u64().unwrap_or(0);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.away.lock().unwrap().push((id, stop.clone()));
+        let mut w = writer(c, &a, b, api);
+        let effort = [&b["reasoning_effort"], &b["output_config"]["effort"], &b["reasoning"]["effort"]].into_iter().find_map(Value::as_str).map(str::to_owned);
+        let think = b["chat_template_kwargs"]["enable_thinking"].as_bool().or(match b["thinking"]["type"].as_str() {
+            Some("disabled") => Some(false),
+            Some("enabled") => Some(true),
+            _ => None,
+        });
+        let e = Errand {
+            max: ["max_completion_tokens", "max_tokens", "max_output_tokens"].iter().find_map(|k| b[*k].as_u64()).map(|n| n as usize),
+            temperature: b["temperature"].as_f64().map(|t| t as f32).filter(|_| id == 0),
+            ours: id != 0,
+            model: a.model,
+            messages: a.messages,
+            tools: a.tools,
+            stops: a.stops,
+            think,
+            effort,
+        };
+        // Tant que rien n'est écrit, une erreur garde son propre code ; ensuite elle passe dans la réponse.
+        let mut open = false;
+        let r = far.answer(e, &stop, &mut |x| {
+            if !std::mem::replace(&mut open, true) && !w.begin() {
+                return false;
+            }
+            !gone(c)
+                && match x {
+                    Some(e) => w.event(e),
+                    None => w.ping(),
+                }
+        });
+        self.away.lock().unwrap().retain(|x| !Arc::ptr_eq(&x.1, &stop));
+        match r {
+            Ok(r) => {
+                if open || w.begin() {
+                    w.note(r.note);
+                    w.end(&r.report, r.full);
+                }
+            }
+            Err(m) => w.fail(&m),
+        }
+    }
+
     fn ask(&self, c: &TcpStream, q: &Request, b: &Value, api: Api) {
+        if b["model"].as_str().is_some_and(|m| m.starts_with(ONLINE)) {
+            return self.send_away(c, b, api);
+        }
         let fail = |m: &str| http::json(c, 500, &json!({"type": "error", "error": {"type": "api_error", "message": m}}));
         let mut a = match api {
             Api::Chat => openai(b),
-            Api::Messages => anthropic(b),
-            Api::Responses => responses(b),
+            Api::Messages => anthropic(b, false),
+            Api::Responses => responses(b, false),
         };
         if a.messages.is_empty() {
             return http::json(c, 400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": "aucun message"}}));
@@ -626,11 +741,7 @@ impl Server {
             Runner::Ours(e) => {
                 a.options.mode = if self.cfg.tolerance > 0.0 { Mode::Fluid } else { Mode::Faithful };
                 a.options.tolerance = self.cfg.tolerance;
-                let mut w: Box<dyn Writer> = match api {
-                    Api::Chat => Box::new(ChatOut { progress: b["return_progress"] == true, ..ChatOut::new(c, &a) }),
-                    Api::Messages => Box::new(MessagesOut::new(c, &a)),
-                    Api::Responses => Box::new(ResponsesOut::new(c, &a)),
-                };
+                let mut w = writer(c, &a, b, api);
                 let turn = self.baton.take();
                 let said = self.answer(c, slot, &turn, e, &a, &mut *w);
                 drop(w);
@@ -767,6 +878,22 @@ impl Server {
                 None
             }
         }
+    }
+}
+
+/// Pourquoi ce modèle en ligne ne peut pas répondre.
+fn shut(model: &str) -> Option<String> {
+    match AFAR.get() {
+        Some(a) => a.refuse(model),
+        None => Some("Les modèles en ligne ne sont pas disponibles dans ce programme.".into()),
+    }
+}
+
+fn writer<'a>(c: &'a TcpStream, a: &Ask, b: &Value, api: Api) -> Box<dyn Writer + 'a> {
+    match api {
+        Api::Chat => Box::new(ChatOut { progress: b["return_progress"] == true, ..ChatOut::new(c, a) }),
+        Api::Messages => Box::new(MessagesOut::new(c, a)),
+        Api::Responses => Box::new(ResponsesOut::new(c, a)),
     }
 }
 
@@ -908,7 +1035,29 @@ fn openai(b: &Value) -> Ask {
     }
 }
 
-fn anthropic(b: &Value) -> Ask {
+/// Une image dans la forme d'OpenAI, d'où qu'elle vienne.
+fn image(p: &Value) -> Option<Value> {
+    let url = match p["type"].as_str()? {
+        "image" => match p["source"]["type"].as_str()? {
+            "base64" => format!("data:{};base64,{}", p["source"]["media_type"].as_str()?, p["source"]["data"].as_str()?),
+            _ => p["source"]["url"].as_str()?.to_owned(),
+        },
+        "input_image" => p["image_url"].as_str()?.to_owned(),
+        "image_url" => p["image_url"]["url"].as_str()?.to_owned(),
+        _ => return None,
+    };
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+/// Un contenu en texte simple, ou en morceaux si `see` et qu'il montre une image.
+fn content(c: &Value, see: bool) -> Value {
+    match c.as_array() {
+        Some(a) if see && a.iter().any(|p| image(p).is_some()) => a.iter().filter_map(|p| image(p).or_else(|| Some(json!({"type": "text", "text": p["text"].as_str()?})))).collect(),
+        _ => chat::content_text(c).into(),
+    }
+}
+
+/// `see` : garder les images, pour un modèle en ligne qui les lit.
+fn anthropic(b: &Value, see: bool) -> Ask {
     let mut out = vec![];
     let sys = match &b["system"] {
         Value::Array(a) => a.iter().filter_map(|p| p["text"].as_str()).filter(|t| !t.starts_with(BILLING)).collect::<Vec<_>>().join("\n"),
@@ -922,19 +1071,24 @@ fn anthropic(b: &Value) -> Ask {
             out.push(m.clone());
             continue;
         };
-        let (mut text, mut calls, mut thought) = (vec![], vec![], String::new());
+        let (mut text, mut calls, mut thought, mut shown) = (vec![], vec![], String::new(), vec![]);
         for p in parts {
             match p["type"].as_str() {
                 Some("text") => text.push(p["text"].as_str().unwrap_or("").to_owned()),
                 Some("thinking") => thought += p["thinking"].as_str().unwrap_or(""),
                 Some("tool_use") => calls.push(json!({"id": p["id"], "type": "function", "function": {"name": p["name"], "arguments": p["input"].to_string()}})),
-                Some("tool_result") => out.push(json!({"role": "tool", "tool_call_id": p["tool_use_id"], "content": chat::content_text(&p["content"])})),
+                Some("tool_result") => out.push(json!({"role": "tool", "tool_call_id": p["tool_use_id"], "content": content(&p["content"], see)})),
+                Some("image") if see => shown.extend(image(p)),
                 Some("image") => text.push("[image : ce modèle ne lit pas les images]".into()),
                 _ => {}
             }
         }
-        if !text.is_empty() || !calls.is_empty() {
+        if !text.is_empty() || !calls.is_empty() || !shown.is_empty() {
             let mut v = json!({"role": m["role"], "content": text.join("\n")});
+            if !shown.is_empty() {
+                shown.push(json!({"type": "text", "text": text.join("\n")}));
+                v["content"] = shown.into();
+            }
             if !calls.is_empty() {
                 v["tool_calls"] = calls.into();
             }
@@ -958,7 +1112,7 @@ fn anthropic(b: &Value) -> Ask {
     }
 }
 
-fn responses(b: &Value) -> Ask {
+fn responses(b: &Value, see: bool) -> Ask {
     let mut out = vec![];
     if let Some(s) = b["instructions"].as_str() {
         out.push(json!({"role": "system", "content": s}));
@@ -976,9 +1130,9 @@ fn responses(b: &Value) -> Ask {
                             None => out.push(json!({"role": "assistant", "content": "", "tool_calls": [call]})),
                         }
                     }
-                    Some("function_call_output") => out.push(json!({"role": "tool", "tool_call_id": i["call_id"], "content": chat::content_text(&i["output"])})),
+                    Some("function_call_output") => out.push(json!({"role": "tool", "tool_call_id": i["call_id"], "content": content(&i["output"], see)})),
                     Some("reasoning") => {}
-                    _ if i["role"].is_string() => out.push(json!({"role": i["role"], "content": chat::content_text(&i["content"])})),
+                    _ if i["role"].is_string() => out.push(json!({"role": i["role"], "content": content(&i["content"], see)})),
                     _ => {}
                 }
             }
@@ -1013,10 +1167,11 @@ struct ChatOut<'a> {
     calls: Vec<Value>,
     progress: bool,
     told: Instant,
+    note: Value,
 }
 impl<'a> ChatOut<'a> {
     fn new(c: &'a TcpStream, a: &Ask) -> Self {
-        ChatOut { c, sse: None, stream: a.stream, id: unique("chatcmpl-"), model: a.model.clone(), text: String::new(), think: String::new(), calls: vec![], progress: false, told: Instant::now() }
+        ChatOut { c, sse: None, stream: a.stream, id: unique("chatcmpl-"), model: a.model.clone(), text: String::new(), think: String::new(), calls: vec![], progress: false, told: Instant::now(), note: Value::Null }
     }
     fn delta(&mut self, d: Value, finish: Value) -> bool {
         let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": now(), "model": self.model, "choices": [{"index": 0, "delta": d, "finish_reason": finish}]});
@@ -1067,12 +1222,19 @@ impl Writer for ChatOut<'_> {
             }
         }
     }
+    fn note(&mut self, v: Value) {
+        self.note = v;
+    }
     fn end(&mut self, r: &Report, full: bool) {
         let why = if !self.calls.is_empty() { "tool_calls" } else if full { "length" } else { "stop" };
-        let usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.tokens, "total_tokens": r.prompt + r.tokens});
+        let mut usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.tokens, "total_tokens": r.prompt + r.tokens});
+        if !self.note.is_null() {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": r.reused});
+        }
         if self.stream {
             self.delta(json!({}), why.into());
             let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": now(), "model": self.model, "choices": [], "usage": usage});
+            let v = if self.note.is_null() { v } else { let mut v = v; v["cstudio"] = self.note.take(); v };
             if let Some(s) = &mut self.sse {
                 s.send(None, &v.to_string());
                 s.send(None, "[DONE]");
@@ -1339,13 +1501,13 @@ mod tests {
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "print(1)"}]},
             ],
             "tools": [{"name": "Read", "description": "lit", "input_schema": {"$schema": "https://json-schema.org/", "type": "object", "properties": {}}}],
-        }));
+        }), false);
         assert_eq!(a.messages[0], json!({"role": "system", "content": "Consigne"}));
         assert_eq!(a.messages[2]["reasoning_content"], "Je dois le lire.");
         assert_eq!(a.messages[3]["role"], "tool");
         assert_eq!(a.tools[0]["function"]["parameters"], json!({"type": "object", "properties": {}}));
         assert_eq!(a.options.repeat, 1.0);
-        assert_eq!(anthropic(&json!({"messages": [{"role": "user", "content": "x"}]})).options.repeat, Options::default().repeat);
+        assert_eq!(anthropic(&json!({"messages": [{"role": "user", "content": "x"}]}), false).options.repeat, Options::default().repeat);
     }
 
     #[test]

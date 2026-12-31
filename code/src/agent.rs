@@ -1,6 +1,6 @@
 //! La boucle de travail : demander au modèle, faire ce qu'il demande, lui rendre le résultat, recommencer.
 
-use crate::api::{Call, Client, Delta, STOPPED};
+use crate::api::{self, Call, Client, Delta, STOPPED};
 use crate::conf::{self, Conf, Scope};
 use crate::diff::{Diff, diff};
 use crate::lsp::{self, Def, Lsp};
@@ -203,6 +203,8 @@ pub struct Core {
     pub used: AtomicU64,
     /// Total lu et écrit depuis le début.
     pub total: [AtomicU64; 2],
+    /// Dépense des modèles en ligne, en dollars ; vrai si une partie du prix n'est pas connue.
+    pub spent: Mutex<Option<(f64, bool)>>,
     /// Consignes et outils envoyés en tête de chaque demande. Gardés tels quels : les relire coûte cher.
     head: Mutex<Option<(String, String, Vec<Value>)>>,
     extra: String,
@@ -265,6 +267,7 @@ impl Core {
             tx,
             used: AtomicU64::new(0),
             total: Default::default(),
+            spent: Default::default(),
             head: Mutex::default(),
             extra: o.extra,
             max_turns: o.max_turns,
@@ -412,6 +415,15 @@ impl Core {
     }
 
     /// Choisit le modèle et sa taille de contexte. Bloquant.
+    fn count(&self, r: &crate::api::Reply) {
+        self.total[0].fetch_add(r.prompt, Relaxed);
+        self.total[1].fetch_add(r.out, Relaxed);
+        if let Some(p) = r.paid {
+            let mut s = self.spent.lock().unwrap();
+            let (d, some) = s.unwrap_or_default();
+            *s = Some((d + p.unwrap_or(0.0), some || p.is_none()));
+        }
+    }
     pub fn meet(&self) -> Result<Client, String> {
         if let Some(e) = self.conf.lock().unwrap().refused.clone() {
             return Err(e);
@@ -423,13 +435,18 @@ impl Core {
         let list = c.models()?;
         let own = self.conf.lock().unwrap().user["context"].as_u64();
         let mut m = self.model.lock().unwrap();
-        let hit = [m.as_str(), &self.fallback].iter().find_map(|w| list.iter().find(|x| x.id == *w)).or(list.first()).ok_or("Aucun modèle installé. Installe-en un dans CStudio, onglet Modèles.")?;
+        let hit = [m.as_str(), &self.fallback].iter().find_map(|w| list.iter().find(|x| x.id == *w)).or(list.iter().find(|x| !api::online(&x.id)));
+        // Un modèle en ligne ne se choisit jamais tout seul.
+        let hit = hit.ok_or(if list.is_empty() { "Aucun modèle installé. Installe-en un dans CStudio, onglet Modèles." } else { "Choisis un modèle avec /model." })?;
         if !m.is_empty() && *m != hit.id {
             self.tell(Event::Warn(format!("Le modèle « {m} » n'est pas installé : {} prend sa place.", hit.id)));
         }
         *m = hit.id.clone();
         self.context.store(own.unwrap_or(if hit.context > 0 { hit.context } else { 16_384 }).max(4096), Relaxed);
         self.vision.store(hit.vision, Relaxed);
+        if let Some(who) = hit.id.strip_prefix("api/").and_then(|x| x.split('/').next()) {
+            self.tell(Event::Note(format!("Modèle en ligne : tes demandes et ce que l'outil lit de ton projet partent chez {who}, données personnelles cachées.")));
+        }
         Ok(c)
     }
     pub fn use_model(&self, id: &str) {
@@ -480,7 +497,8 @@ impl Core {
         std::thread::spawn(move || {
             let run = || -> Result<(), String> {
                 let link = c.meet()?;
-                if !link.local() || c.is_busy() || w.stop.load(Relaxed) {
+                // Un modèle en ligne ne reçoit rien avant une vraie demande.
+                if !link.local() || api::online(&c.model.lock().unwrap()) || c.is_busy() || w.stop.load(Relaxed) {
                     return Ok(());
                 }
                 let r = Run::main(&c)?;
@@ -817,8 +835,7 @@ impl<'a> Run<'a> {
                             self.c.used.store(r.prompt + r.out, Relaxed);
                         }
                     }
-                    self.c.total[0].fetch_add(r.prompt, Relaxed);
-                    self.c.total[1].fetch_add(r.out, Relaxed);
+                    self.c.count(&r);
                     return Ok(r);
                 }
                 Err(e) => {
@@ -1067,8 +1084,7 @@ impl<'a> Run<'a> {
             k.chat(&body, &c.stop, &mut |_| ())
         });
         let v: Value = r.ok().and_then(|r| {
-            c.total[0].fetch_add(r.prompt, Relaxed);
-            c.total[1].fetch_add(r.out, Relaxed);
+            c.count(&r);
             let (a, b) = r.text.find('{').zip(r.text.rfind('}')).filter(|(a, b)| a < b)?;
             serde_json::from_str(&r.text[a..=b]).ok()
         }).unwrap_or_default();

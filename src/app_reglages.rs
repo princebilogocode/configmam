@@ -4,7 +4,7 @@ use super::*;
 use studio::{Disk, Settings};
 
 /// Une ligne : nom et effet à gauche, commande à droite sur `right` points.
-fn set(ui: &mut Ui, name: &str, sub: &str, right: f32, add: impl FnOnce(&mut Ui)) {
+pub fn set(ui: &mut Ui, name: &str, sub: &str, right: f32, add: impl FnOnce(&mut Ui)) {
     let p = pal(ui);
     ui.add_space(5.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -23,7 +23,7 @@ fn set(ui: &mut Ui, name: &str, sub: &str, right: f32, add: impl FnOnce(&mut Ui)
 }
 
 /// Un choix parmi quelques-uns. L'alignement à droite dessine la liste à l'envers.
-fn pick<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, items: &[(T, &str)]) {
+pub fn pick<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, items: &[(T, &str)]) {
     let back: Vec<(T, &str)> = items.iter().rev().copied().collect();
     ui.horizontal(|ui| segmented(ui, v, &back));
 }
@@ -79,6 +79,7 @@ impl App {
         let mut g = self.desk.draft.take().unwrap_or_else(|| s.settings());
         let text = |g: &Settings| serde_json::to_string(g).unwrap_or_default();
         self.models_settings(ui, &mut g);
+        self.online_settings(ui);
         self.answers_settings(ui, &mut g);
         self.compute_settings(ui, &mut g);
         self.engine_settings(ui, &mut g);
@@ -106,14 +107,16 @@ impl App {
                 }
             });
             set(ui, "Modèle habituel", "Il répond aux nouvelles discussions, sauf dans un projet qui a le sien.", 300.0, |ui| {
-                if list.is_empty() {
+                let all = s.choices();
+                let now = crate::studio::online::usual(&all, &[&g.model]);
+                let Some(seen) = all.iter().find(|m| m.id == now) else {
                     small(ui, "Aucun modèle installé", p.dim);
                     return;
-                }
-                let now = list.iter().find(|m| m.id == g.model).unwrap_or(&list[0]).id.clone();
-                ComboBox::from_id_salt("modele habituel").selected_text(&now).width(284.0).truncate().show_ui(ui, |ui| {
-                    for m in &list {
-                        if ui.selectable_label(m.id == now, format!("{}, {}", m.id, mem(m.size))).clicked() {
+                };
+                ComboBox::from_id_salt("modele habituel").selected_text(&seen.name).width(284.0).truncate().show_ui(ui, |ui| {
+                    for m in &all {
+                        let t = if m.online { format!("{}, en ligne", m.name) } else { format!("{}, {}", m.name, mem(m.size)) };
+                        if ui.selectable_label(m.id == now, t).clicked() {
                             g.model = m.id.clone();
                         }
                     }

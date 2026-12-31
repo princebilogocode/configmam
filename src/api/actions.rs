@@ -173,8 +173,8 @@ mod tests {
             let t = (a.takes)();
             assert!(t["properties"].as_object().unwrap().values().all(|p| p["description"].is_string() && p["type"].is_string()), "{}", a.name);
         }
-        // Chaque droit sert à quelque chose ; « fichiers » s'ajoute aux autres.
-        assert!(keys::RIGHTS.iter().all(|r| r.id == "fichiers" || all().any(|a| a.rights.contains(&r.id))));
+        // Chaque droit sert à quelque chose ; « fichiers » et « en_ligne » s'ajoutent aux autres.
+        assert!(keys::RIGHTS.iter().all(|r| ["fichiers", "en_ligne"].contains(&r.id) || all().any(|a| a.rights.contains(&r.id))));
         // Rien ne touche aux clés ni au serveur.
         assert!(!all().any(|a| ["cle", "acces", "droit"].iter().any(|w| a.name.contains(w)) && a.name != "mes_droits"));
     }

@@ -1,5 +1,5 @@
 ﻿; Installation par utilisateur : aucun droit administrateur demandé.
-#define V "1.7.1"
+#define V "1.8.0"
 [Setup]
 AppId={{7C1E3B52-6A0D-4C55-9E57-C0F16A3A2B10}
 AppName=configmam

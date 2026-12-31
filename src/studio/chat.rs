@@ -22,6 +22,27 @@ pub struct Msg {
     pub error: String,
     /// Part des documents transmise, si elle est partielle.
     pub part: f32,
+    /// Ce qui a été caché, quand un modèle en ligne a répondu.
+    pub away: Option<Away>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Away {
+    pub to: String,
+    /// Valeur, repère envoyé à sa place, nature.
+    pub hidden: Vec<[String; 3]>,
+    /// Images restées sur ce PC.
+    pub kept: u64,
+    /// En dollars, quand le prix est connu.
+    pub cost: Option<f64>,
+}
+impl Away {
+    fn read(v: &Value) -> Option<Away> {
+        let to = v["provider"].as_str().filter(|t| !t.is_empty())?.to_owned();
+        let hidden = v["list"].as_array().into_iter().flatten().map(|l| [0, 1, 2].map(|i| l[i].as_str().unwrap_or("").to_owned())).collect();
+        Some(Away { to, hidden, kept: v["kept"].as_u64().unwrap_or(0), cost: v["cost"].as_f64() })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -139,8 +160,10 @@ pub fn halt(s: &Studio, live: &Mutex<Live>, stop: &AtomicBool) {
 /// à 30 morceaux de mots par seconde, 24 000 caractères demandent quatre minutes de lecture.
 pub fn ask(s: &Studio, t: &Talk, model: String, guide: &str, fast: bool, live: Arc<Mutex<Live>>, stop: Arc<AtomicBool>) {
     let set = s.settings();
-    let room = set.context * 2; // la moitié du contexte, à quatre caractères par morceau de mot
-    let (msgs, part) = messages(t, room.min(if fast { 24_000 } else { 8_000 }), guide);
+    let away = online::is(&model);
+    // La moitié du contexte, à quatre caractères par morceau de mot. En ligne, lire est rapide mais se paie.
+    let room = if away { (online::store().config().context * 2).min(96_000) } else { (set.context * 2).min(if fast { 24_000 } else { 8_000 }) };
+    let (msgs, part) = messages(t, room, guide);
     let mut body = request(&set, &model, msgs);
     let id = history::now();
     body["cstudio_id"] = id.into();
@@ -171,7 +194,8 @@ fn request(s: &Settings, model: &str, msgs: Vec<Value>) -> Value {
 
 fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Result<(), String> {
     let port = s.ensure()?;
-    lock(live).note = "Chargement du modèle".into();
+    let away = body["model"].as_str().is_some_and(online::is);
+    lock(live).note = if away { "Envoi, données personnelles cachées" } else { "Chargement du modèle" }.into();
     s.0.ctx.request_repaint();
     // Le moteur charge le modèle puis répond d'un seul tenant : un autre outil ne peut pas s'intercaler et le décharger.
     let r = question(port, body, stop);
@@ -179,7 +203,7 @@ fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Re
         return Ok(());
     }
     let (code, r) = r?;
-    lock(live).note = "Lecture de la question".into();
+    lock(live).note = if away { "Réponse en route" } else { "Lecture de la question" }.into();
     if code >= 400 {
         let mut b = String::new();
         let _ = r.take(1 << 20).read_to_string(&mut b);
@@ -203,6 +227,9 @@ fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Re
             lock(live).note = format!("Lecture de la question, {} %", a * 100 / b);
             s.0.ctx.request_repaint();
         }
+        if let Some(x) = Away::read(&v["cstudio"]) {
+            lock(live).msg.away = Some(x);
+        }
         let d = &v["choices"][0]["delta"];
         let (a, b) = (d["content"].as_str().unwrap_or(""), d["reasoning_content"].as_str().unwrap_or(""));
         if a.is_empty() && b.is_empty() {
@@ -213,7 +240,8 @@ fn stream(s: &Studio, body: &Value, live: &Mutex<Live>, stop: &AtomicBool) -> Re
         let mut g = lock(live);
         g.msg.text += a;
         g.msg.think += b;
-        if n > 3 {
+        // En ligne, un envoi contient plusieurs mots : les compter donnerait une fausse vitesse.
+        if n > 3 && !away {
             g.msg.speed = (n - 1) as f32 / t0.elapsed().as_secs_f32().max(0.01);
         }
         drop(g);

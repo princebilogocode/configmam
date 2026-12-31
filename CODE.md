@@ -2,6 +2,8 @@
 
 Un outil de code qui travaille avec les modèles installés sur ton ordinateur. Tu décris ce que tu veux ; il lit ton projet, écrit le code, lance les commandes et te montre chaque changement avant de le faire. Il est écrit en Rust, comme le moteur.
 
+Si tu as ouvert les [modèles en ligne](CSTUDIO.md#modèles-en-ligne), `/model` les propose aussi. Ce que l'outil lit de ton projet part alors chez le fournisseur, données personnelles cachées, à partir de ta première demande.
+
 ## L'ouvrir
 
 - **Dans configmam** : CStudio, onglet **Code**, puis choisis un dossier. Plusieurs dossiers peuvent être ouverts à la fois.
@@ -58,12 +60,16 @@ En mode automatique, le modèle dit si une commande ordinaire (tests, compilatio
 
 ## Les commandes
 
-`/help` les liste toutes. Les plus utiles :
+Tape `/` : la liste s'ouvre et se réduit à mesure que tu écris. `/help` les montre toutes. Les noms de Claude Code marchent aussi, comme `/cost`, `/new`, `/settings` ou `/quit`. Les plus utiles :
 
 - `/model` change de modèle, `/think` règle sa réflexion, `/theme` les couleurs.
+- `/usage` montre la durée, les tokens, la dépense et la place prise dans la mémoire du modèle.
+- `/skills`, `/agents`, `/mcp`, `/plugin`, `/hooks` et `/permissions` montrent et règlent ce qui est branché.
+- `/files` liste les fichiers lus et changés, `/tasks` les commandes en arrière-plan, `/recap` rappelle où tu en es.
+- `/privacy` dit ce qui reste sur ton ordinateur et ce qui en sort. `/exit` quitte.
 - `/compact` résume la discussion, `/context` montre ce qui remplit la mémoire du modèle. Le résumé se fait aussi tout seul quand la place manque.
 - `/resume` reprend une ancienne discussion, `/rewind` annule des étapes, `/diff` montre les fichiers changés, `/export` enregistre la discussion.
-- `/init` étudie le projet et écrit ses consignes, `/review` relit les changements, `/security-review` y cherche des failles, `/commit` prépare un commit.
+- `/init` étudie le projet et écrit ses consignes, `/review` relit les changements, `/security-review` y cherche des failles, `/commit` prépare un commit, `/pr-comments` lit les remarques d'une demande de fusion GitHub.
 - `/goal tous les tests passent` fixe un but : après chaque réponse, le modèle vérifie s'il est atteint et reprend sinon, trente fois au plus. Un petit modèle peut se tromper en jugeant.
 - `/btw question` pose une question à part, qui n'entre pas dans la discussion. `/fork` continue dans une copie.
 - `/loop 5m demande` répète une demande tant que la fenêtre est ouverte. `/loop stop` l'arrête.

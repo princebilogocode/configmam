@@ -245,6 +245,8 @@ pub struct Reply {
     pub out: u64,
     /// Coupé par la limite de longueur.
     pub cut: bool,
+    /// Réponse d'un modèle en ligne : son prix en dollars, s'il est connu.
+    pub paid: Option<Option<f64>>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -259,6 +261,10 @@ pub struct Model {
     pub context: u64,
     pub size: u64,
     pub vision: bool,
+}
+/// Un modèle en ligne de CStudio : chaque demande est payante et sort de l'ordinateur.
+pub fn online(id: &str) -> bool {
+    id.starts_with("api/")
 }
 impl Client {
     /// Notre serveur, ou un autre sur cet ordinateur.
@@ -317,6 +323,9 @@ impl Client {
             if let Some(n) = v["timings"]["predicted_n"].as_u64() {
                 seen = seen.max(n);
                 on(Delta::Count(seen));
+            }
+            if v["cstudio"].is_object() {
+                r.paid = Some(v["cstudio"]["cost"].as_f64());
             }
             if let Some(u) = v["usage"].as_object() {
                 let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);

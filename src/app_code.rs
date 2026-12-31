@@ -1,7 +1,7 @@
 //! Onglet « Code » de CStudio : CStudio Code dans la fenêtre, avec les mêmes écrans que dans un terminal.
 
 use super::*;
-use crate::studio::docs;
+use crate::studio::{docs, online};
 use cscode::agent::{Core, Options};
 use cscode::conf;
 use cscode::editor::{Key as K, Press};
@@ -316,7 +316,9 @@ impl App {
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card(ui, |ui| {
                 ui.label(RichText::new("CStudio Code").font(semi(18.0)));
-                ui.label("Décris ce que tu veux : l'outil lit ton projet, écrit le code, lance les commandes et te montre chaque changement avant de le faire. Tout reste sur ton ordinateur.");
+                ui.label("Décris ce que tu veux : l'outil lit ton projet, écrit le code, lance les commandes et te montre chaque changement avant de le faire.");
+                let usual = self.desk.studio.settings().model;
+                ui.label(RichText::new(if online::is(&usual) { format!("Avec {}, ce que l'outil lit de ton projet part chez {}, données personnelles cachées. /model choisit un autre modèle.", online::label(&usual), online::host(&usual)) } else { "Tout reste sur ton ordinateur.".into() }).color(p.dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.add(Button::new(RichText::new("Choisir un dossier").color(p.bg)).fill(p.brand)).clicked() && self.desk.code.asked.is_none() {

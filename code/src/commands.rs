@@ -8,24 +8,23 @@ use crate::skills;
 use serde_json::json;
 
 /// Nom, ce qu'elle fait, attend-elle une suite.
-pub const COMMANDS: [(&str, &str, bool); 50] = [
+pub const COMMANDS: [(&str, &str, bool); 52] = [
     ("add-dir", "Autoriser un autre dossier", true),
     ("agents", "Voir les assistants disponibles", false),
-    ("bashes", "Voir et arrêter les commandes en arrière-plan", false),
     ("clear", "Repartir d'une discussion vide", false),
     ("compact", "Résumer la discussion pour libérer de la place", false),
     ("config", "Réglages", false),
     ("context", "Voir ce qui remplit la mémoire du modèle", false),
     ("copy", "Copier la dernière réponse", false),
-    ("cost", "Durée et tokens de cette session", false),
     ("doctor", "Vérifier que tout fonctionne", false),
     ("exit", "Quitter", false),
     ("export", "Enregistrer la discussion dans un fichier", false),
-    ("extensions", "Installer et gérer les extensions", false),
+    ("files", "Voir les fichiers lus et changés dans cette discussion", false),
     ("help", "Aide", false),
     ("hooks", "Voir les crochets, lancés à chaque étape", false),
     ("chrome", "Piloter Chrome : ouvrir, lire et essayer des pages", false),
     ("ide", "Relier VS Code, JetBrains et leurs semblables", false),
+    ("login", "Comptes et clés : ce qu'il faut, ou pas", false),
     ("lsp", "Serveurs de langage : erreurs après chaque modification", false),
     ("mcp", "Serveurs MCP : outils venus d'ailleurs", false),
     ("memory", "Consignes que l'outil garde en tête", false),
@@ -34,6 +33,9 @@ pub const COMMANDS: [(&str, &str, bool); 50] = [
     ("permissions", "Voir et retirer les autorisations", false),
     ("plan", "Préparer un plan avant de toucher au code", false),
     ("plugin", "Installer et gérer les extensions", false),
+    ("privacy", "Ce qui reste sur ton ordinateur, ce qui en sort", false),
+    ("recap", "Rappeler en quelques lignes où on en est", false),
+    ("release-notes", "Version installée et nouveautés", false),
     ("rename", "Donner un nom à cette discussion", true),
     ("reload", "Relire réglages, skills et serveurs", false),
     ("resume", "Reprendre une ancienne discussion", false),
@@ -45,10 +47,10 @@ pub const COMMANDS: [(&str, &str, bool); 50] = [
     ("theme", "Couleurs", false),
     ("think", "Régler la réflexion : auto, on, off", false),
     ("todos", "Voir les étapes en cours", false),
-    ("usage", "Durée et tokens de cette session", false),
+    ("terminal-setup", "Aller à la ligne et coller une image, dans ce terminal", false),
+    ("usage", "Durée, tokens et dépense de cette session", false),
     ("verbose", "Tout afficher, ou l'essentiel", false),
     ("diff", "Voir les fichiers changés dans cette session", false),
-    ("quit", "Quitter", false),
     ("bug", "Où signaler un problème", false),
     ("btw", "Poser une question à part, sans toucher à la discussion", true),
     ("fork", "Continuer dans une copie de cette discussion", false),
@@ -59,6 +61,12 @@ pub const COMMANDS: [(&str, &str, bool); 50] = [
     ("keybindings", "Changer les raccourcis clavier", false),
     ("voice", "Dicter ta demande au micro (alt+m)", false),
     ("vim", "Écrire avec les touches de vim, ou normalement", false),
+];
+/// D'autres noms répandus pour les mêmes commandes.
+const ALIASES: [(&str, &str); 25] = [
+    ("quit", "exit"), ("cost", "usage"), ("stats", "usage"), ("bashes", "tasks"), ("extensions", "plugin"), ("plugins", "plugin"), ("reset", "clear"), ("new", "clear"), ("continue", "resume"), ("branch", "fork"), ("checkpoint", "rewind"), ("undo", "rewind"),
+    ("settings", "config"), ("allowed-tools", "permissions"), ("checkup", "doctor"), ("feedback", "bug"), ("effort", "think"), ("reload-plugins", "reload"), ("reload-skills", "reload"), ("commands", "help"), ("models", "model"), ("version", "release-notes"),
+    ("privacy-settings", "privacy"), ("logout", "login"), ("skill", "skills"),
 ];
 const MODES: [(Mode, &str, &str); 5] = [
     (Mode::Normal, "Demander", "Chaque modification et chaque commande"),
@@ -87,14 +95,22 @@ impl App {
     }
     /// Toutes les commandes proposées, les nôtres et celles des skills.
     pub(super) fn commands(&self) -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = COMMANDS.iter().filter(|c| !matches!(c.0, "quit" | "usage" | "tasks" | "extensions")).map(|c| (c.0.into(), c.1.into())).collect();
+        let mut v: Vec<(String, String)> = COMMANDS.iter().map(|c| (c.0.into(), c.1.into())).collect();
         v.extend(self.core.lib.lock().unwrap().skills.iter().filter(|s| s.menu).map(|s| (s.name.clone(), if s.from == "intégré" { s.what.clone() } else { format!("{} ({})", s.what, s.from) })));
         v.extend(self.core.mcp.prompts().into_iter().map(|p| (p.full, p.what + " (MCP)")));
         v
     }
+    /// Le nom principal d'une commande ; un skill de la personne garde le sien.
+    fn main_name<'a>(&self, n: &'a str) -> &'a str {
+        ALIASES.iter().find(|a| a.0 == n && self.core.lib.lock().unwrap().find(n).is_none()).map_or(n, |a| a.1)
+    }
+    /// Les autres noms qui commencent par `q`, pour la liste.
+    pub(super) fn aliases(&self, q: &str) -> Vec<(String, String)> {
+        ALIASES.iter().filter(|a| !q.is_empty() && a.0.starts_with(q) && !a.1.starts_with(q) && self.main_name(a.0) == a.1).map(|a| (a.0.into(), format!("{} (/{})", COMMANDS.iter().find(|c| c.0 == a.1).map_or("", |c| c.1), a.1))).collect()
+    }
     /// Après le choix dans le menu, faut-il laisser écrire la suite ?
     pub(super) fn wants_more(&self, c: &str) -> bool {
-        let n = c.trim_start_matches('/');
+        let n = self.main_name(c.trim_start_matches('/'));
         COMMANDS.iter().any(|c| c.0 == n && c.2) || self.core.lib.lock().unwrap().skills.iter().any(|s| s.name == n && !s.hint.is_empty())
     }
 
@@ -103,26 +119,12 @@ impl App {
         let (name, rest) = line[1..].split_once(char::is_whitespace).unwrap_or((&line[1..], ""));
         let rest = rest.trim();
         let dim = Style::fg(self.th.dim);
+        let name = self.main_name(name);
         let busy = self.busy();
         if busy && matches!(name, "clear" | "compact" | "resume" | "rewind" | "model" | "reload") {
             self.input.set(line);
             return self.say_hint("Attends la fin du travail en cours, ou échap pour l'interrompre");
         }
-        // D'autres noms répandus pour les mêmes commandes.
-        let name = match name {
-            "reset" | "new" => "clear",
-            "continue" => "resume",
-            "branch" => "fork",
-            "checkpoint" | "undo" => "rewind",
-            "settings" => "config",
-            "allowed-tools" => "permissions",
-            "stats" => "cost",
-            "checkup" => "doctor",
-            "feedback" => "bug",
-            "effort" => "think",
-            "reload-plugins" | "reload-skills" => "reload",
-            n => n,
-        };
         match name {
             "btw" => {
                 if rest.is_empty() {
@@ -229,7 +231,7 @@ impl App {
                 self.save(|v| v["editorMode"] = if on { "vim" } else { "normal" }.into());
                 self.say_hint(if on { "Touches de vim : échap pour NORMAL, i pour écrire" } else { "Saisie normale" });
             }
-            "exit" | "quit" => self.quit = true,
+            "exit" => self.quit = true,
             "clear" => {
                 self.core.bye("clear");
                 self.core.fresh();
@@ -279,7 +281,7 @@ impl App {
                         let now = a.core.model.lock().unwrap().clone();
                         let at = l.iter().position(|m| m.id == now).unwrap_or(0);
                         let size = |n: u64| if n > 0 { format!("{:.1} Go", n as f64 / 1e9).replace('.', ",") } else { String::new() };
-                        let mut d = Dialog::new(Kind::Model, "Choisir le modèle", l.iter().map(|m| choice(m.id.clone(), format!("{}{}{}", size(m.size), if m.vision { " · voit les images" } else { "" }, if m.id == now { " · en cours" } else { "" }), m.id.clone())).collect());
+                        let mut d = Dialog::new(Kind::Model, "Choisir le modèle", l.iter().map(|m| choice(m.id.clone(), format!("{}{}{}", if crate::api::online(&m.id) { "en ligne, payant".into() } else { size(m.size) }, if m.vision { " · voit les images" } else { "" }, if m.id == now { " · en cours" } else { "" }), m.id.clone())).collect());
                         d.sub = "Il sera gardé pour les prochaines fois.".into();
                         d.at = at;
                         a.open(d);
@@ -397,9 +399,32 @@ impl App {
                 let r = conf::write(&p, t.as_bytes());
                 self.tell(line, r.map_or_else(|e| format!("Non enregistré : {e}"), |()| format!("Enregistré dans {}", conf::tilde(&p))));
             }
-            "cost" | "usage" => {
-                let [a, b] = [0, 1].map(|i| self.core.total[i].load(Relaxed));
-                self.tell(line, format!("Session ouverte depuis {}\nTokens lus : {}\nTokens écrits : {}\nPrix : rien, si le modèle tourne sur ton ordinateur", time(self.begun.elapsed().as_secs()), count(a), count(b)));
+            "usage" => self.usage(line),
+            "files" => self.files_seen(line),
+            "login" => self.tell(line, "Aucun compte n'est nécessaire : les modèles installés tournent sur ton ordinateur.\nPour un modèle en ligne, enregistre ta clé dans configmam : CStudio, Réglages, Modèles en ligne. Le modèle apparaît ensuite dans /model.\nPour un serveur MCP qui demande un compte : /mcp login nom."),
+            "privacy" => {
+                let m = self.core.model.lock().unwrap().clone();
+                let now = if crate::api::online(&m) {
+                    format!("Modèle en ligne : {m}\nCe que l'outil lit de ton projet part chez ce fournisseur. Noms, e-mails, téléphones, adresses, mots de passe et clés sont remplacés par des repères avant l'envoi, puis remis dans la réponse. Relis chaque envoi dans configmam : CStudio, Réglages, Modèles en ligne, Relire.\n/model pour revenir à un modèle de cet ordinateur.")
+                } else {
+                    "Le modèle tourne sur cet ordinateur : tes demandes et ton projet n'en sortent pas.".into()
+                };
+                self.tell(line, format!("{now}\nSortent aussi, après ton accord : les recherches sur Internet, les pages ouvertes et ce que tu confies à un serveur MCP."));
+            }
+            "release-notes" => self.tell(line, concat!("CStudio Code ", env!("CARGO_PKG_VERSION"), "\nNouveautés : https://github.com/princebilogocode/configmam/releases")),
+            "terminal-setup" => self.tell(line, format!("Aller à la ligne : shift+entrée, ou \\ puis entrée si ton terminal ne transmet pas shift+entrée.\nJoindre une image : {}, ou glisse le fichier dans la fenêtre.\nRien d'autre à installer. /keybindings pour changer les touches.", if cfg!(windows) { "alt+v" } else { "ctrl+v" })),
+            "recap" => {
+                if self.core.session.lock().unwrap().messages.is_empty() {
+                    return self.tell(line, "La discussion est vide.");
+                }
+                let (c, l) = (self.core.clone(), line.to_owned());
+                self.aside("Rappel…", move || c.side("<note>In at most 5 short lines, in the user's language: what the user wants, what is done, what remains. No tool. This will not be kept.</note>"), move |a, r| {
+                    let v = match r {
+                        Ok(t) => markdown::render(&clean(&t), &a.th, a.size.0.saturating_sub(7).max(20)),
+                        Err(e) => vec![Line::of(e, PLAIN)],
+                    };
+                    a.out(&l, v);
+                });
             }
             "context" => self.context(line),
             "status" | "doctor" => self.doctor(line),
@@ -407,7 +432,7 @@ impl App {
                 let l = self.core.todos.lock().unwrap().iter().map(|t| format!("{} {}", if t.state == 2 { "☒" } else { "☐" }, t.text)).collect::<Vec<_>>();
                 self.tell(line, if l.is_empty() { "Aucune étape en cours.".into() } else { l.join("\n") });
             }
-            "bashes" | "tasks" => {
+            "tasks" => {
                 if let Some(id) = rest.strip_prefix("stop ").or(rest.strip_prefix("kill ")) {
                     let j = self.core.desk.jobs.lock().unwrap().iter().find(|j| j.id == id.trim()).cloned();
                     return match j {
@@ -419,7 +444,7 @@ impl App {
                     };
                 }
                 let l: Vec<String> = self.core.desk.jobs.lock().unwrap().iter().map(|j| format!("{}  {}  {}", j.id, j.code().map_or_else(|| format!("tourne depuis {}", time(j.since.elapsed().as_secs())), |c| format!("finie (code {c})")), j.cmd.lines().next().unwrap_or(""))).collect();
-                self.tell(line, if l.is_empty() { "Aucune commande en arrière-plan.".into() } else { l.join("\n") + "\n/bashes stop <nom> pour en arrêter une" });
+                self.tell(line, if l.is_empty() { "Aucune commande en arrière-plan.".into() } else { l.join("\n") + "\n/tasks stop <nom> pour en arrêter une" });
             }
             "memory" => {
                 let c = self.core.conf.lock().unwrap().clone();
@@ -513,7 +538,7 @@ impl App {
                 self.tell(line, "Chrome est relié, par le serveur MCP de l'équipe de Chrome. Il s'ouvre au premier besoin, dans un profil vide : tes comptes n'y sont pas.\nDemande par exemple : ouvre http://localhost:3000 et dis-moi les erreurs de la console.\n/chrome off pour arrêter.");
             }
             "skills" => self.skill_command(line, rest),
-            "plugin" | "extensions" => self.plugin_command(line, rest),
+            "plugin" => self.plugin_command(line, rest),
             "diff" => {
                 let s = self.core.session.lock().unwrap();
                 let mut seen = std::collections::BTreeMap::new();
@@ -865,6 +890,52 @@ impl App {
         ];
         let v = L.iter().map(|(a, b)| Line::of(format!("{a:<40}"), PLAIN).add(*b, dim)).collect();
         self.out(if line == "/shortcuts" { "?" } else { line }, v);
+    }
+    /// Durée, tokens et dépense, avec la place prise dans la mémoire du modèle.
+    fn usage(&mut self, line: &str) {
+        let th = self.th;
+        let [read, wrote, used, ctx] = [&self.core.total[0], &self.core.total[1], &self.core.used, &self.core.context].map(|x| x.load(Relaxed));
+        let model = self.core.model.lock().unwrap().clone();
+        let spent = *self.core.spent.lock().unwrap();
+        let price = match spent {
+            None if crate::api::online(&model) => "rien pour l'instant ; ce modèle est payant".into(),
+            None => "rien, le modèle tourne sur ton ordinateur".into(),
+            Some((0.0, true)) => "à voir sur ton compte chez le fournisseur".into(),
+            Some((d, some)) => format!("{} ${}", format!("{d:.4}").replace('.', ","), if some { " au moins" } else { "" }),
+        };
+        let row = |a: &str, b: String| Line::of(format!("{a:<20}"), Style::fg(th.dim)).add(b, PLAIN);
+        let mut l = vec![
+            row("Modèle", if model.is_empty() { "aucun, choisis-en un avec /model".into() } else { model }),
+            row("Session ouverte", format!("depuis {}", time(self.begun.elapsed().as_secs()))),
+            row("Tokens lus", count(read)),
+            row("Tokens écrits", count(wrote)),
+            row("Prix", price),
+        ];
+        if ctx > 0 {
+            let n = (used * 30).div_ceil(ctx).min(30) as usize;
+            l.push(Line::of(format!("{:<20}", "Mémoire du modèle"), Style::fg(th.dim)).add("█".repeat(n), Style::fg(th.accent)).add("░".repeat(30 - n), Style::fg(th.faint)).add(format!("  {} %", used * 100 / ctx), PLAIN));
+        }
+        l.push(Line::of("/context montre ce qui remplit cette mémoire.", Style::fg(th.dim)));
+        self.out(line, l);
+    }
+    fn files_seen(&mut self, line: &str) {
+        let cwd = self.core.conf.lock().unwrap().cwd.clone();
+        let mut l: Vec<(String, bool)> = vec![];
+        for c in self.core.session.lock().unwrap().messages.iter().filter_map(|m| m["tool_calls"].as_array()).flatten() {
+            let a: Value = c["function"]["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let Some(p) = a["file_path"].as_str().or(a["notebook_path"].as_str()) else { continue };
+            let (p, wrote) = (short(&cwd.join(p), &cwd), c["function"]["name"] != "Read");
+            match l.iter_mut().find(|x| x.0 == p) {
+                Some(x) => x.1 |= wrote,
+                None => l.push((p, wrote)),
+            }
+        }
+        if l.is_empty() {
+            return self.tell(line, "Aucun fichier lu ni changé dans cette discussion.");
+        }
+        let (dim, on) = (Style::fg(self.th.dim), Style::fg(self.th.accept));
+        let v = l.into_iter().map(|(p, w)| Line::of(clean(&p), PLAIN).add(if w { "  modification demandée" } else { "  lu" }, if w { on } else { dim })).collect();
+        self.out(line, v);
     }
     fn context(&mut self, line: &str) {
         let th = self.th;

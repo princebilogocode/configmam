@@ -11,7 +11,8 @@ use crate::studio::media::{self, Kind, Paint};
 use crate::studio::reader::{self, How};
 use crate::studio::song::{self, Singer};
 use crate::studio::voice;
-use crate::studio::{Found, Job, Settings, State as Doing, docs, engines, hub, music, video};
+use crate::api::keys;
+use crate::studio::{Found, Job, Settings, State as Doing, docs, engines, hub, music, online, video};
 
 const WAIT: u64 = 45;
 fn wait_prop() -> Prop {
@@ -477,12 +478,24 @@ pub fn task(c: &Cx, say: String, key: &str, wait: u64, start: impl FnOnce() -> R
 /// Le modèle de texte demandé, ou le modèle habituel.
 pub fn model(c: &Cx, want: &str) -> Result<String, Fail> {
     let s = &c.door.0.studio;
-    let all: Vec<String> = lock(&s.0.models).iter().map(|m| m.id.clone()).collect();
+    let choices = s.choices();
+    let usual = s.settings().model;
+    // Le modèle en ligne habituel ne sert qu'à une clé qui en a le droit ; les autres reçoivent un modèle de ce PC.
+    let far = if want.is_empty() { usual.as_str() } else { want };
+    if online::is(far) && (!want.is_empty() || c.key.level("en_ligne") != keys::NO) {
+        c.need("en_ligne")?;
+        if choices.iter().any(|m| m.id == *far) {
+            return Ok(far.into());
+        }
+        if !want.is_empty() {
+            return Err("Ce modèle en ligne n'est pas disponible : l'utilisateur doit ouvrir les modèles en ligne et le cocher dans CStudio, Réglages.".into());
+        }
+    }
+    let all: Vec<String> = choices.into_iter().filter(|m| !m.online).map(|m| m.id).collect();
     if all.is_empty() {
         return Err("Aucun modèle de texte n'est installé dans CStudio.".into());
     }
     if want.is_empty() {
-        let usual = s.settings().model;
         return Ok(all.iter().find(|m| **m == usual).unwrap_or(&all[0]).clone());
     }
     all.iter().find(|m| **m == want).cloned().ok_or_else(|| format!("Modèle inconnu. Installés : {}.", all.join(", ")).into())
@@ -514,9 +527,13 @@ fn kind_id(k: Kind) -> &'static str {
 }
 fn models(c: &Cx, _: &Value) -> Result<Plan, Fail> {
     let s = c.door.0.studio.clone();
+    let far = c.key.level("en_ligne") != keys::NO;
     read(move || {
         let set = s.settings();
         let mut v: Vec<Value> = lock(&s.0.models).iter().map(|m| json!({"id": m.id, "type": "texte", "taille_go": gb(m.size), "lit_les_images": m.mmproj.is_some(), "habituel": m.id == set.model})).collect();
+        if far {
+            v.extend(s.choices().iter().filter(|m| m.online).map(|m| json!({"id": m.id, "type": "texte", "nom": m.name, "en_ligne": true, "payant": true, "lit_les_images": m.sees, "habituel": m.id == set.model})));
+        }
         v.extend(media::all().filter(|a| s.has(a.id).is_some()).map(|a| json!({"id": a.id, "type": kind_id(a.kind), "nom": a.name, "description": a.what, "taille_go": gb(a.size()), "habituel": a.id == set.image})));
         Ok(json!({"modeles": v}))
     })
@@ -551,7 +568,8 @@ fn talk(c: &Cx, a: &Value) -> Result<Plan, Fail> {
     }
     let files = a["fichiers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| file(c, t)).collect::<Result<Vec<_>, _>>()?;
     let names: Vec<String> = files.iter().map(|f| brief(&f.to_string_lossy(), 150)).collect();
-    let say = if names.is_empty() { format!("Discuter avec {m}") } else { format!("Discuter avec {m} en lisant {}", names.join(", ")) };
+    let say = if names.is_empty() { format!("Discuter avec {}", online::label(&m)) } else { format!("Discuter avec {} en lisant {}", online::label(&m), names.join(", ")) };
+    let say = if online::is(&m) { format!("{say}, en ligne et payant") } else { say };
     let fast = c.door.0.hw.get().is_some_and(|h| h.gpus.iter().any(|g| g.discrete && g.vram > 5 << 30));
     let (d, key, guide, save, wait) = (c.door.clone(), c.key.id.clone(), a["consignes"].as_str().map(|t| t.chars().take(8000).collect::<String>()), a["enregistrer"].as_bool(), u(a, "attendre", WAIT));
     Plan::new(say, move |gone| {

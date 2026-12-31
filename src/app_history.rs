@@ -446,7 +446,7 @@ impl App {
 
     pub fn history_dialogs(&mut self, ctx: &Context) {
         let Some(mut d) = self.desk.hist.dialog.take() else { return };
-        let models: Vec<String> = lock(&self.desk.studio.0.models).iter().map(|m| m.id.clone()).collect();
+        let models: Vec<String> = self.desk.studio.choices().into_iter().map(|m| m.id).collect();
         let Desk { hist: h, talk, live, .. } = &mut self.desk;
         let (mut close, mut go, mut next) = (false, false, None);
         let outside = modal("historique", ctx, |ui| {
@@ -482,9 +482,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.set_min_height(31.0);
                         ui.label("Modèle");
-                        ComboBox::from_id_salt("modele du projet").selected_text(if x.model.is_empty() { "Celui des réglages" } else { &x.model }).width(280.0).show_ui(ui, |ui| {
+                        ComboBox::from_id_salt("modele du projet").selected_text(if x.model.is_empty() { "Celui des réglages".to_owned() } else { studio::online::label(&x.model) }).width(280.0).show_ui(ui, |ui| {
                             for m in std::iter::once(&String::new()).chain(&models) {
-                                if ui.selectable_label(*m == x.model, if m.is_empty() { "Celui des réglages" } else { m }).clicked() {
+                                if ui.selectable_label(*m == x.model, if m.is_empty() { "Celui des réglages".to_owned() } else { studio::online::label(m) }).clicked() {
                                     x.model = m.clone();
                                 }
                             }

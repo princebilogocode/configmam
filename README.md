@@ -4,7 +4,7 @@ Quelles IA ton PC peut-il lancer ? configmam lit la configuration de ta machine,
 
 Applications natives Windows, macOS et Android, avec un moteur écrit en Rust. Gratuites, sous licence MIT.
 
-**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (6 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) ou **[télécharger pour Android](https://github.com/princebilogocode/configmam/releases/download/v0.1.0-mobile/configmam-android.apk)** (7 Mo, Android 9 ou plus récent) · [voir le site](https://princebilogocode.github.io/configmam/)
+**[Télécharger pour Windows 10 et 11](https://github.com/princebilogocode/configmam/releases/latest/download/configmam-setup.exe)** (9 Mo, sans droits administrateur) ou **[télécharger pour macOS](https://github.com/princebilogocode/configmam/releases/download/v1.3.1-macos/configmam-mac.dmg)** (6 Mo, Mac à puce Apple, version initiale) ou **[télécharger pour Android](https://github.com/princebilogocode/configmam/releases/download/v0.1.0-mobile/configmam-android.apk)** (7 Mo, Android 9 ou plus récent) · [voir le site](https://princebilogocode.github.io/configmam/)
 
 L'installateur Windows et le paquet macOS ne sont pas signés par un développeur. Si Windows affiche « Windows a protégé votre ordinateur », clique sur « Informations complémentaires », puis « Exécuter quand même ». Sous macOS, au premier lancement d'une version téléchargée, fais un clic droit sur l'application, puis « Ouvrir ».
 
@@ -58,7 +58,7 @@ Un modèle aussi petit répond vite et se trompe souvent. Ici, la fonction Pytho
 ![Page IA en local](docs/media/ia.webp)
 ![Recherche dans Hugging Face](docs/media/huggingface.webp)
 
-**CStudio.** Discuter, coder, lire des images et des documents, créer des images, des vidéos, des chansons, de la musique et des bruitages, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet.
+**CStudio.** Discuter, coder, lire des images et des documents, créer des images, des vidéos, des chansons, de la musique et des bruitages, faire lire un texte et transcrire un enregistrement, sans rien envoyer sur Internet. Des modèles en ligne peuvent s'y ajouter si tu les ouvres : voir plus bas.
 
 ![Discussion avec un modèle de 30 milliards de paramètres](docs/media/cstudio.webp)
 ![Création d'une image](docs/media/cstudio-images.webp)
@@ -89,6 +89,17 @@ gpt-oss-120b est quatre fois plus gros que la mémoire de ce PC. Il répond just
 
 Fonctionnement, mesures et limites : [CSTUDIO.md](CSTUDIO.md). Deux documents de Prince BILOGO présentent CStudio : un [article scientifique](https://princebilogocode.github.io/configmam/publications/article-cstudio.pdf) (7 pages) et une [fiche technique](https://princebilogocode.github.io/configmam/publications/fiche-technique-cstudio.pdf) (2 pages).
 
+### Modèles en ligne, si tu le veux
+
+Pour ne pas dépendre de la puissance de ton PC, CStudio sait aussi se servir de modèles par API, avec ta propre clé : DeepSeek, Claude, OpenAI, OpenRouter, Venice, Qwen, Kimi, Mistral, Gemini, Groq et Grok pour discuter et coder ; fal.ai, kie.ai, Seedance, Venice et OpenAI pour créer des images, des vidéos, de la musique ou des voix.
+
+- **Fermé par défaut.** Un seul bouton, dans CStudio, Réglages, ouvre ou ferme tout. Fermé, aucune demande ne part.
+- **Tes données personnelles restent sur ton PC.** Noms, e-mails, téléphones, adresses, dossiers, comptes, mots de passe et clés sont remplacés par des repères avant l'envoi, puis remis dans la réponse. Chaque réponse montre ce qui a été caché, et tu peux relire le texte exact de chaque envoi.
+- Le fournisseur lit quand même le sens de ta demande, et connaît ton compte chez lui et ton adresse Internet. Un détail personnel que rien ne signale peut passer : une liste de mots à cacher sert à ça.
+- C'est payant, facturé par le fournisseur. CStudio compte les tokens et peut s'arrêter à une limite par jour.
+
+Détails et limites : [CSTUDIO.md](CSTUDIO.md#modèles-en-ligne).
+
 ### CStudio Code, l'outil de code
 
 Un outil de code avec tes propres modèles, dans l'onglet **Code** de CStudio ou dans un terminal avec `cscode`. Il lit ton projet, modifie les fichiers, lance les commandes et vérifie son travail. Chaque changement s'affiche avant d'être fait, et `/rewind` revient en arrière.
@@ -117,7 +128,7 @@ C'est une petite série faite pour configmam, pas un classement officiel.
 ### Le piloter par API ou par un agent IA
 
 - La page **API et agents** crée des clés pour tes programmes, tes scripts et tes agents IA. Chaque clé a ses droits, sa date d'expiration et son rythme ; tu la mets en pause ou la supprimes quand tu veux.
-- Quatorze droits, de « Voir l'ordinateur » à « Désinstaller des logiciels ». Les plus sensibles se règlent sur **Non**, **Avec mon accord** ou **Oui** : avec ton accord, une fenêtre montre l'action exacte et attend ta réponse.
+- Quinze droits, de « Voir l'ordinateur » à « Désinstaller des logiciels ». Les plus sensibles se règlent sur **Non**, **Avec mon accord** ou **Oui** : avec ton accord, une fenêtre montre l'action exacte et attend ta réponse.
 - `configmam --mcp` est un serveur MCP : Claude Code, Codex et les autres agents s'y branchent avec le texte que la page prépare. La même clé sert à l'API HTTP locale.
 - L'accès est éteint au départ, ne répond qu'à cette machine, et un journal garde ce que chaque clé a demandé.
 

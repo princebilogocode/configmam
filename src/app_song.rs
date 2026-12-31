@@ -147,6 +147,9 @@ impl App {
                     let edit = TextEdit::singleline(&mut d.idea).desired_width(f32::INFINITY).background_color(p.bg).char_limit(600);
                     ui.add(edit.hint_text(RichText::new("De quoi parle la chanson ?").color(p.dim)));
                 });
+                if let Some(m) = chat.as_ref().filter(|m| crate::studio::online::is(m)) {
+                    small(ui, format!("Les paroles seront écrites en ligne par {}, données personnelles cachées.", crate::studio::online::label(m)), p.dim);
+                }
             }
             self.job_line(ui, "paroles");
             let d = &mut self.desk.song;

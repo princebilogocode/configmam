@@ -8,11 +8,14 @@ use chat::{Join, Live, Msg, Talk};
 use std::path::{Path, PathBuf};
 use studio::lock;
 
+#[path = "app_en_ligne.rs"]
+mod online_page;
 #[path = "app_history.rs"]
 mod history_page;
 #[path = "app_reglages.rs"]
 mod settings_page;
 use history_page::Hist;
+use studio::online::{self, Choice};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum View {
@@ -72,6 +75,7 @@ pub struct Desk {
     pub music: super::music_page::MusicDesk,
     pub song: super::song_page::SongDesk,
     pub code: super::code_page::CodeDesk,
+    pub online: online_page::Online,
     listen: String,
     pics: std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<TextureHandle>)>,
     /// Destinations cochées pour le modèle dont le menu est ouvert.
@@ -121,6 +125,7 @@ impl Desk {
             music: Default::default(),
             song: Default::default(),
             code: Default::default(),
+            online: Default::default(),
             listen: String::new(),
             pics: Default::default(),
             dest: Default::default(),
@@ -134,10 +139,10 @@ impl Desk {
         }
     }
     /// Le modèle de la discussion : le sien, celui du projet, puis celui des réglages.
-    fn model(&self, list: &[studio::Found]) -> String {
+    fn model(&self, list: &[Choice]) -> String {
         let own = self.hist.book.shelf.project(self.talk.project).map(|x| x.model.clone()).unwrap_or_default();
         let set = self.studio.settings().model;
-        [&self.talk.model, &own, &set].into_iter().find(|id| list.iter().any(|m| m.id == **id)).cloned().or(list.first().map(|m| m.id.clone())).unwrap_or_default()
+        online::usual(list, &[&self.talk.model, &own, &set])
     }
     /// Un choix fait dans un projet qui a son modèle ne vaut que pour cette discussion.
     fn use_model(&mut self, id: &str) {
@@ -193,7 +198,7 @@ impl Desk {
 
 /// Le modèle de la discussion ouverte, s'il y en a un.
 pub fn chosen_model(d: &Desk) -> Option<String> {
-    let list = lock(&d.studio.0.models).clone();
+    let list = d.studio.choices();
     Some(d.model(&list)).filter(|m| !m.is_empty())
 }
 fn open_path(p: &Path) {
@@ -325,6 +330,9 @@ impl App {
         }
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for f in dropped.into_iter().map(|f| f.path().to_owned()).chain(self.desk.chosen()).filter(|f| f.is_file()) {
+            if self.online_file(&f) {
+                continue;
+            }
             match self.desk.view {
                 View::Code => {} // déposé dans l'écran de code
                 View::Voice => self.take_sound(f),
@@ -337,7 +345,8 @@ impl App {
                 }
             }
         }
-        title(ui, "CStudio", "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet.");
+        let open = online::store().config().open;
+        title(ui, "CStudio", if open { "Des IA puissantes sur ton propre ordinateur, et des modèles en ligne quand tu les choisis." } else { "Des IA puissantes sur ton propre ordinateur, sans rien envoyer sur Internet." });
         self.desk.code.tick();
         // Une question posée pendant qu'on regarde ailleurs se voit.
         let code = if self.desk.code.waits() && self.desk.view != View::Code { "Code ●" } else { "Code" };
@@ -352,7 +361,9 @@ impl App {
             v => {
                 ScrollArea::vertical().id_salt(("studio", v as u8)).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(ui.available_width() - 6.0);
+                    let away = self.online_panel(ui);
                     match v {
+                        _ if away => {}
                         View::Image => self.image_view(ui, h),
                         View::Video => self.video_view(ui, h),
                         View::Voice => self.voice_view(ui, h),
@@ -463,8 +474,7 @@ impl App {
 
     fn chat_view(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        let s = self.desk.studio.clone();
-        let list = lock(&s.0.models).clone();
+        let list = self.desk.studio.choices();
         let model = self.desk.model(&list);
         let live = self.desk.live.clone();
         // La réponse finie rejoint la discussion.
@@ -499,7 +509,7 @@ impl App {
     }
 
     /// La discussion ouverte, ses commandes et le champ de saisie.
-    fn thread(&mut self, ui: &mut Ui, list: &[studio::Found], model: String, busy: bool) {
+    fn thread(&mut self, ui: &mut Ui, list: &[Choice], model: String, busy: bool) {
         let p = pal(ui);
         let s = self.desk.studio.clone();
         let live = self.desk.live.clone();
@@ -508,9 +518,15 @@ impl App {
             if list.is_empty() {
                 ui.label(RichText::new("Aucun modèle installé").color(p.dim));
             } else {
-                ComboBox::from_id_salt("modele").selected_text(&model).width((ui.available_width() - if self.desk.hist.open { 270.0 } else { 460.0 }).clamp(110.0, 300.0)).truncate().show_ui(ui, |ui| {
-                    for m in list {
-                        if ui.selectable_label(m.id == model, format!("{}, {}", m.id, mem(m.size))).clicked() {
+                let shown = if model.is_empty() { "Choisir un modèle".to_owned() } else { online::label(&model) };
+                ComboBox::from_id_salt("modele").selected_text(shown).width((ui.available_width() - if self.desk.hist.open { 270.0 } else { 460.0 }).clamp(110.0, 300.0)).height(420.0).truncate().show_ui(ui, |ui| {
+                    for (i, m) in list.iter().enumerate() {
+                        if m.online && i.checked_sub(1).is_none_or(|k| !list[k].online) {
+                            ui.add_space(4.0);
+                            small(ui, "En ligne, payants", p.dim);
+                        }
+                        let t = if m.online { m.name.clone() } else { format!("{}, {}", m.id, mem(m.size)) };
+                        if ui.selectable_label(m.id == model, t).clicked() {
                             self.desk.use_model(&m.id);
                         }
                     }
@@ -542,6 +558,7 @@ impl App {
         let height = (ui.available_height() - bottom).max(80.0);
         let mut copied = None;
         let mut goto = false;
+        let away = online::is(&model);
         ScrollArea::vertical().id_salt(("fil", self.desk.talk.id)).max_height(height).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             ui.set_width(ui.available_width() - 8.0);
             if self.desk.talk.msgs.is_empty() && !busy {
@@ -549,14 +566,22 @@ impl App {
                 if list.is_empty() {
                     ui.label(RichText::new("Choisis d'abord un modèle").font(semi(18.0)));
                     ui.label(RichText::new("CStudio te propose ceux que ta machine peut faire tourner, même plus gros que ta mémoire.").color(p.dim));
-                    goto = ui.button("Voir les modèles").clicked();
+                    ui.horizontal(|ui| {
+                        goto = ui.button("Voir les modèles").clicked();
+                        if ui.button("Modèles en ligne").clicked() {
+                            self.open_online();
+                        }
+                    });
                 } else {
                     if let Some(x) = self.desk.hist.book.shelf.project(self.desk.talk.project) {
                         let more = if x.system.trim().is_empty() { "" } else { ". Ses consignes s'appliquent." };
                         ui.label(RichText::new(format!("Dans le projet {}{more}", x.name)).color(p.dim));
                     }
                     ui.label(RichText::new("Pose ta première question").font(semi(18.0)));
-                    ui.label(RichText::new("Glisse ici un document, du code ou une image pour travailler dessus. Tout reste sur ton PC.").color(p.dim));
+                    ui.label(RichText::new("Glisse ici un document, du code ou une image pour travailler dessus.").color(p.dim));
+                    if !model.is_empty() {
+                        ui.label(RichText::new(if away { format!("Ta demande part chez {}, sans tes données personnelles.", online::host(&model)) } else { "Tout reste sur ton PC.".into() }).color(p.dim));
+                    }
                 }
             }
             let msgs = std::mem::take(&mut self.desk.talk.msgs);
@@ -620,8 +645,10 @@ impl App {
                 if let Some(i) = out {
                     self.desk.joined.remove(i);
                 }
-                let sees = list.iter().any(|m| m.id == model && m.mmproj.is_some());
-                if !sees && self.desk.joined.iter().any(|j| matches!(j, Join::Image(_))) {
+                let sees = list.iter().any(|m| m.id == model && m.sees);
+                if !sees && away && self.desk.joined.iter().any(|j| matches!(j, Join::Image(_))) {
+                    small(ui, if online::store().config().pictures { "Ce modèle ne voit pas les images. Elle restera ici." } else { "L'image restera sur ton PC. Réglages, Modèles en ligne, permet de l'envoyer." }, p.warn);
+                } else if !sees && self.desk.joined.iter().any(|j| matches!(j, Join::Image(_))) {
                     small(ui, "Ce modèle ne voit pas les images. Choisis un modèle de vision.", p.warn);
                 }
             });
@@ -640,7 +667,7 @@ impl App {
                     self.desk.errors.clear();
                     self.desk.choose(false);
                 }
-                if ui.add_enabled(!busy && !model.is_empty(), Button::new("Parler")).on_hover_text("Pose ta question à voix haute et écoute la réponse. Rien ne sort de ton PC.").clicked() {
+                if ui.add_enabled(!busy && !model.is_empty(), Button::new("Parler")).on_hover_text(if away { "Pose ta question à voix haute et écoute la réponse. Ta voix reste ici ; le texte part au modèle en ligne." } else { "Pose ta question à voix haute et écoute la réponse. Rien ne sort de ton PC." }).clicked() {
                     self.talk_aloud(&model);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -781,7 +808,7 @@ impl App {
                 ui.label(RichText::new(&m.error).color(p.bad));
             }
             ui.horizontal(|ui| {
-                let mut t = m.model.clone();
+                let mut t = online::label(&m.model);
                 if m.speed > 0.0 {
                     t += &format!(", {} tokens/s", format!("{:.1}", m.speed).replace('.', ","));
                 }
@@ -793,13 +820,22 @@ impl App {
                     *copied = Some(m.text.clone());
                 }
             });
+            if let Some(a) = &m.away {
+                self.away_line(ui, a, i);
+            }
         }
         ui.add_space(8.0);
     }
 
     /// Où se trouve le modèle en ce moment : carte graphique, RAM, SSD.
-    fn split_bar(&self, ui: &mut Ui, list: &[studio::Found], model: &str) {
+    fn split_bar(&self, ui: &mut Ui, list: &[Choice], model: &str) {
         let p = pal(ui);
+        if online::is(model) {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            let t = format!("{} calcule sur ses serveurs. Tes données personnelles sont cachées avant l'envoi.", online::host(model));
+            clipped(ui, pos2(r.left(), r.center().y), r.width(), &t, reg(12.5), p.dim);
+            return;
+        }
         let st = lock(&self.desk.studio.0.live).clone();
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let c = &st["cache"];
@@ -1264,6 +1300,7 @@ impl App {
         let s = self.desk.studio.clone();
         let b = Budget::new(h, self.shared.get().ram_total.saturating_sub(self.shared.get().ram_used));
         self.text_jobs(ui);
+        self.online_card(ui);
         let list = lock(&s.0.models).clone();
         if !list.is_empty() {
             card(ui, |ui| {
@@ -1435,14 +1472,11 @@ impl App {
     fn connect_view(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let s = self.desk.studio.clone();
-        let list = lock(&s.0.models).clone();
-        let mut model = s.settings().model;
-        if !list.iter().any(|m| m.id == model) {
-            model = list.first().map(|m| m.id.clone()).unwrap_or_default();
-        }
+        let list = s.choices();
+        let model = online::usual(&list, &[&s.settings().model]);
         card(ui, |ui| {
             ui.label(RichText::new("Outils de code").font(semi(15.0)));
-            ui.label(RichText::new("Chaque outil s'ouvre branché sur ton modèle local, pour cette session seulement. Sa configuration habituelle ne change pas.").color(p.dim));
+            ui.label(RichText::new("Chaque outil s'ouvre branché sur le modèle choisi ici, pour cette session seulement. Sa configuration habituelle ne change pas.").color(p.dim));
             ui.horizontal(|ui| {
                 ui.set_min_height(31.0);
                 ui.label("Dans le dossier");
@@ -1450,8 +1484,22 @@ impl App {
                 if ui.button(t).clicked() {
                     self.desk.choose(true);
                 }
-                small(ui, if model.is_empty() { "Installe d'abord un modèle.".to_owned() } else { format!("avec {model}") }, p.dim);
+                if list.is_empty() {
+                    small(ui, "Installe d'abord un modèle.", p.dim);
+                    return;
+                }
+                ui.label("avec");
+                ComboBox::from_id_salt("modele des outils").selected_text(if model.is_empty() { "Choisir un modèle".to_owned() } else { online::label(&model) }).width(260.0).truncate().show_ui(ui, |ui| {
+                    for m in &list {
+                        if ui.selectable_label(m.id == model, &m.name).clicked() {
+                            s.change(|x| x.model = m.id.clone());
+                        }
+                    }
+                });
             });
+            if online::is(&model) {
+                small(ui, format!("En ligne et payant : ce que l'outil lit de ton projet part chez {}, données personnelles cachées.", online::host(&model)), p.warn);
+            }
             self.job_line(ui, "connexion");
             if let Some(j) = s.job("connexion").filter(|j| j.state == State::Done) {
                 ui.label(RichText::new(j.note).color(p.ok));

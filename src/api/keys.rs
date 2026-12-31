@@ -27,6 +27,7 @@ pub static RIGHTS: &[Right] = &[
     r("etat", "Voir l'ordinateur", "Matériel, mémoire, logiciels ouverts et installés, démarrage automatique.", false),
     r("fenetre", "Ouvrir configmam", "L'ouvrir s'il est fermé, changer de page, le fermer.", false),
     r("discuter", "Discuter avec tes modèles", "Poser des questions aux modèles installés dans CStudio.", false),
+    r("en_ligne", "Se servir de tes modèles en ligne", "Payants, et la demande sort de l'ordinateur, données personnelles cachées. Sans effet si l'option est fermée dans CStudio.", true),
     r("creer", "Créer", "Images, vidéos, musiques, chansons, voix et transcriptions.", false),
     r("historique", "Lire tes discussions", "Tout ce que tu as écrit à tes modèles, et leurs réponses.", true),
     r("fichiers", "Lire tes fichiers", "Joindre à une demande un document, une image ou un son de l'ordinateur.", true),

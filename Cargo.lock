@@ -417,10 +417,11 @@ dependencies = [
 
 [[package]]
 name = "configmam"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "cpal",
  "cscode",
+ "csnuage",
  "cstudio",
  "eframe",
  "image",
@@ -637,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "cscode"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "crossterm",
  "getrandom 0.4.4",
@@ -648,6 +649,20 @@ dependencies = [
  "sha2",
  "unicode-width",
  "ureq 3.6.1",
+]
+
+[[package]]
+name = "csnuage"
+version = "0.1.0"
+dependencies = [
+ "cscode",
+ "cstudio",
+ "regex",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+ "windows-registry",
 ]
 
 [[package]]
